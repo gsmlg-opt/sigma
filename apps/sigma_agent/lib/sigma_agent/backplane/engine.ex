@@ -372,6 +372,7 @@ defmodule Sigma.Agent.Backplane.Engine do
       host: host,
       owner: self(),
       provider_lifecycle_store: if(state.native_tools, do: state.backplane_store),
+      provider_isolation: Sigma.Agent.Backplane.ProviderIsolation.candidate(state),
       permission_options: permission_options,
       permission_interaction: state.native_tools
     }

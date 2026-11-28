@@ -165,6 +165,18 @@ defmodule Sigma.Agent.Backplane.GoalIntegration do
       {:ok, %{status: :ready}} ->
         GoalCoordinator.runtime_context(coordinator)
 
+      {:error,
+       %Error{
+         class: :resource_conflict,
+         details: %{reason: :isolated_provider_loss, run_id: source}
+       }} = error ->
+        if Keyword.get(opts, :allow_pending_continuation, false) do
+          with {:ok, context} <- GoalCoordinator.runtime_context(coordinator),
+               do: {:ok, Map.put(context, :provider_loss_source, source)}
+        else
+          error
+        end
+
       {:error, %Error{class: :resource_conflict, details: %{reason: reason}}} = error
       when reason in [:missing_tool_result, :interrupted_tool_intent] ->
         if Keyword.get(opts, :allow_pending_continuation, false),

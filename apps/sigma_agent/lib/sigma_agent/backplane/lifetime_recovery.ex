@@ -15,7 +15,7 @@ defmodule Sigma.Agent.Backplane.LifetimeRecovery do
 
   alias Backplane.AgentRuntime.{Conversation, Error}
   alias Backplane.AgentRuntime.Codex.Reconciliation.Evidence
-  alias Sigma.Agent.Backplane.Store
+  alias Sigma.Agent.Backplane.{ProviderIsolation, Store}
   alias Sigma.Agent.Backplane.Store.FileSystem
 
   def start_link(opts) do
@@ -46,6 +46,7 @@ defmodule Sigma.Agent.Backplane.LifetimeRecovery do
 
   def configuration(pid), do: {__MODULE__, pid}
   def scope(pid), do: GenServer.call(pid, :scope)
+  def root_agent(pid), do: GenServer.call(pid, :root_agent)
   def ready(pid), do: GenServer.call(pid, :ready)
 
   @doc "Transfers an exact recovered Store to its linked child host for retirement."
@@ -156,6 +157,64 @@ defmodule Sigma.Agent.Backplane.LifetimeRecovery do
   end
 
   @impl true
+  def load_provider_loss_isolation(pid, "provider-isolation:" <> run_id) do
+    with {:ok, {Store, store}} <- runtime_store(pid, "root"),
+         {:ok, proof} <- Store.provider_isolation(store, run_id, :read),
+         {:ok, ledger} <- Store.host_retirement(store, :all),
+         %{identity: %{root_header_id: header}, bindings: bindings} <-
+           ledger.hosts[proof.scope.host_lifetime],
+         ^header <- scope(pid),
+         {:ok, provider} <- Evidence.public(proof.scope.provider),
+         source = %{
+           "run_id" => run_id,
+           "original_incarnation" => provider["incarnation"],
+           "store_ref" => "root"
+         },
+         [binding] <-
+           bindings
+           |> Map.values()
+           |> Enum.filter(fn binding ->
+             binding.run_id == run_id and binding.run_incarnation == provider["incarnation"]
+           end),
+         admission_ref = "root-admission:" <> run_id,
+         {:ok, admission} <- load_evidence(pid, admission_ref),
+         true <-
+           admission == %{
+             "run_id" => run_id,
+             "incarnation" => provider["incarnation"],
+             "store_ref" => "root"
+           } do
+      {:ok,
+       %{
+         "schema_version" => 1,
+         "source" => source,
+         "subject" => %{
+           "kind" => "session",
+           "scope_id" => header,
+           "owner_id" => binding.native_owner_id,
+           "incarnation" => binding.native_session_incarnation
+         },
+         "root_agent_id" => root_agent(pid),
+         "source_revision" => proof.revision,
+         "provider" => provider,
+         "root_admission_ref" => admission_ref,
+         "runtime_fence_ref" => proof.fence_ref,
+         "effect_isolation_ref" => proof.effect_ref
+       }}
+    else
+      {:error, _} = error ->
+        error
+
+      _ ->
+        ProviderIsolation.unavailable(
+          "Provider isolation does not match the original root admission"
+        )
+    end
+  end
+
+  def load_provider_loss_isolation(_pid, _reference), do: missing()
+
+  @impl true
   def load_receipt(pid, reference), do: GenServer.call(pid, {:receipt, reference}, :infinity)
   @impl true
   def compare_and_swap_receipt(pid, reference, revision, next),
@@ -211,6 +270,7 @@ defmodule Sigma.Agent.Backplane.LifetimeRecovery do
 
   @impl true
   def handle_call(:scope, _from, state), do: {:reply, state.data.root_header_id, state}
+  def handle_call(:root_agent, _from, state), do: {:reply, state.data.root_agent_id, state}
 
   def handle_call(:manifests, _from, state), do: {:reply, {:ok, state.data.manifests}, state}
 

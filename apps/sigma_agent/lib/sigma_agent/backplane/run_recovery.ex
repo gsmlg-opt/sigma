@@ -337,8 +337,9 @@ defmodule Sigma.Agent.Backplane.RunRecovery do
   defp exact_provider_intent?(_intent, _provider, _key, _statuses), do: false
 
   defp retired_root(store, identity) do
-    # TODO(upstream): gsmlg-opt/backplane#199 — provider-only recovery after
-    # host loss needs a Runtime decision when the original receipts are absent.
+    # The isolated Provider-loss decision in gsmlg-opt/backplane#199 requires
+    # durable generation exclusion and independent evidence of effect isolation.
+    # A historical ledger missing the original receipts supplies neither proof.
     with {:ok, ledger} <- Store.host_retirement(store, :all) do
       hosts =
         ledger.hosts

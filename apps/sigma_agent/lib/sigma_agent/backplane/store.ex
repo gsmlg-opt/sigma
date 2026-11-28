@@ -27,7 +27,7 @@ defmodule Sigma.Agent.Backplane.Store do
 
   alias Backplane.AgentRuntime.Error
   alias Backplane.AgentRuntime.Store, as: RuntimeStore
-  alias Sigma.Agent.Backplane.{HostRetirement, ProviderLifecycle, StoreJournal}
+  alias Sigma.Agent.Backplane.{HostRetirement, ProviderIsolation, ProviderLifecycle, StoreJournal}
 
   @behaviour RuntimeStore
 
@@ -165,8 +165,11 @@ defmodule Sigma.Agent.Backplane.Store do
     do: GenServer.call(context, {:host_retirement, binding}, :infinity)
 
   @doc "Registers this actual provider worker before the Provider adapter starts its request."
-  def observe_provider(context, identity),
-    do: GenServer.call(context, {:observe_provider, identity}, :infinity)
+  def observe_provider(context, identity, host_lifetime \\ nil),
+    do: GenServer.call(context, {:observe_provider, identity, host_lifetime}, :infinity)
+
+  def provider_isolation(context, run_id, action),
+    do: GenServer.call(context, {:provider_isolation, run_id, action}, :infinity)
 
   @doc "Reads observed worker lifecycle facts, independently of Runtime settlement."
   def provider_lifecycle(context, identity),
@@ -266,7 +269,8 @@ defmodule Sigma.Agent.Backplane.Store do
          provider_observer:
            "provider-observer-" <> Base.url_encode64(:crypto.strong_rand_bytes(18)),
          provider_monitors: %{},
-         provider_pending: %{}
+         provider_pending: %{},
+         provider_isolation_lease: nil
        }}
     else
       {:error, reason} -> {:stop, reason}
@@ -374,7 +378,7 @@ defmodule Sigma.Agent.Backplane.Store do
     {:reply, result, state}
   end
 
-  def handle_call({:observe_provider, identity}, {worker, _tag}, state) do
+  def handle_call({:observe_provider, identity, host_lifetime}, {worker, _tag}, state) do
     state = drain_provider_downs(state)
 
     case Enum.find(state.provider_monitors, fn {_ref, item} ->
@@ -399,6 +403,7 @@ defmodule Sigma.Agent.Backplane.Store do
           :ok ->
             ref = Process.monitor(worker)
             item = %{identity: identity, worker: worker}
+            state = capture_provider_effect_scope(state, identity, host_lifetime)
 
             {:reply, :ok,
              %{state | provider_monitors: Map.put(state.provider_monitors, ref, item)}}
@@ -410,6 +415,32 @@ defmodule Sigma.Agent.Backplane.Store do
           error ->
             {:reply, error, state}
         end
+    end
+  end
+
+  def handle_call({:provider_isolation, run_id, action}, _from, state)
+      when action in [:probe, :seal, :read] do
+    with {:ok, scope} <- provider_effect_scope(state, run_id),
+         true <- ProviderIsolation.excluded?(scope.owner),
+         {:ok, leased} <- acquire_provider_isolation(state) do
+      result =
+        with {:ok, ^scope} <- provider_effect_scope(leased, run_id),
+             {:ok, snapshot} <- read_snapshot(leased, run_id),
+             true <-
+               snapshot.run.state == :running and snapshot.run.active_provider == scope.provider do
+          provider_isolation_evidence(leased, snapshot, scope, action)
+        else
+          {:error, _} = error -> error
+          _ -> isolation_not_established()
+        end
+
+      {:reply, result, leased}
+    else
+      false ->
+        {:reply, isolation_not_established(), state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
     end
   end
 
@@ -468,7 +499,8 @@ defmodule Sigma.Agent.Backplane.Store do
         state
       ) do
     result =
-      with {:ok, snapshot, journal} <- read_record(state, run_id),
+      with :ok <- writable_provider_generation(state, run_id),
+           {:ok, snapshot, journal} <- read_record(state, run_id),
            :ok <- compare_fence(snapshot, expected_revision, current_incarnation) do
         revision = expected_revision + 1
 
@@ -568,10 +600,148 @@ defmodule Sigma.Agent.Backplane.Store do
 
   defp commit(context, stage), do: GenServer.call(context, {:commit, stage}, :infinity)
 
+  defp capture_provider_effect_scope(state, _identity, nil), do: state
+
+  defp capture_provider_effect_scope(state, identity, host_lifetime) do
+    with {:ok, ledger} <- read_host_retirement(state),
+         %{bindings: bindings} = host <- ledger.hosts[host_lifetime],
+         true <- map_size(bindings) > 0 and is_nil(host.identity.child_session_id),
+         true <-
+           Enum.any?(bindings, fn {_key, binding} ->
+             binding.run_id == identity.run_id and binding.run_incarnation == identity.incarnation
+           end),
+         true <-
+           Enum.all?(bindings, fn {_key, binding} ->
+             provider_only_binding?(state, binding.run_id)
+           end),
+         {:ok, owner} <- ProviderIsolation.owner(),
+         {:ok, locked} <- acquire_provider_isolation(state) do
+      scope = %{provider: identity, owner: owner, host_lifetime: host_lifetime}
+
+      # Losing this optional record leaves ordinary execution and recovery intact.
+      _ =
+        fs(locked.filesystem, :write_atomic, [
+          ProviderIsolation.effect_path(locked.path, identity.run_id),
+          :erlang.term_to_binary(scope)
+        ])
+
+      locked
+    else
+      _ -> state
+    end
+  end
+
+  # Settled tool results can retain terminal jobs or external work. A host with
+  # any tool intent needs another source of proof for that effect domain.
+  defp provider_only_binding?(state, run_id) do
+    case read_snapshot(state, run_id) do
+      {:ok, %{run: %{execution_intents: intents, tool_results: results}}}
+      when is_map(intents) and results == %{} ->
+        Enum.all?(intents, fn {_id, intent} -> intent[:type] == :provider end)
+
+      _ ->
+        false
+    end
+  end
+
+  defp provider_effect_scope(state, run_id) do
+    case fs(state.filesystem, :read, [ProviderIsolation.effect_path(state.path, run_id)]) do
+      {:ok, bytes} ->
+        case :erlang.binary_to_term(bytes, [:safe]) do
+          %{provider: %{run_id: ^run_id}, owner: owner, host_lifetime: lifetime} = scope
+          when is_map(owner) and is_binary(lifetime) ->
+            {:ok, scope}
+
+          _ ->
+            malformed_record()
+        end
+
+      {:error, :enoent} ->
+        {:error, Error.new(:not_found, "Provider effect scope was not recorded")}
+
+      {:error, reason} ->
+        storage_error("Provider effect scope read failed", reason)
+    end
+  rescue
+    ArgumentError -> malformed_record()
+  end
+
+  defp isolation_not_established,
+    do: {:error, Error.new(:not_found, "Provider isolation is not established")}
+
+  defp acquire_provider_isolation(state) do
+    case state[:provider_isolation_lease] do
+      nil ->
+        with {:ok, port} <- ProviderIsolation.acquire(state.path),
+             do: {:ok, Map.put(state, :provider_isolation_lease, port)}
+
+      port ->
+        if ProviderIsolation.held?(port),
+          do: {:ok, state},
+          else: conflict("Provider-loss recovery lease was lost")
+    end
+  end
+
+  defp provider_isolation_evidence(_state, snapshot, scope, :probe),
+    do: {:ok, %{scope: scope, revision: snapshot.revision}}
+
+  defp provider_isolation_evidence(state, snapshot, scope, action) do
+    reference = ProviderIsolation.proof_ref("provider-effect", scope)
+    fence = %{run_id: scope.provider.run_id, revision: snapshot.revision, effect_ref: reference}
+    path = ProviderIsolation.fence_path(state.path, fence.run_id)
+    bytes = :erlang.term_to_binary(fence)
+
+    result =
+      case fs(state.filesystem, :read, [path]) do
+        {:ok, ^bytes} ->
+          :ok
+
+        {:error, :enoent} when action == :seal ->
+          case fs(state.filesystem, :write_atomic, [path, bytes]) do
+            :ok -> :ok
+            {:error, reason} -> storage_error("Provider generation exclusion failed", reason)
+          end
+
+        {:error, :enoent} ->
+          {:error, Error.new(:not_found, "Provider generation exclusion is absent")}
+
+        _ ->
+          conflict("Provider generation exclusion changed")
+      end
+
+    with :ok <- result do
+      {:ok,
+       %{
+         scope: scope,
+         revision: snapshot.revision,
+         effect_ref: reference,
+         fence_ref: ProviderIsolation.proof_ref("provider-exclusion", fence)
+       }}
+    end
+  end
+
+  defp writable_provider_generation(state, run_id) do
+    cond do
+      state[:provider_isolation_lease] &&
+          not ProviderIsolation.held?(state.provider_isolation_lease) ->
+        conflict("Provider-loss recovery lease was lost")
+
+      true ->
+        case fs(state.filesystem, :read, [ProviderIsolation.fence_path(state.path, run_id)]) do
+          {:error, :enoent} -> :ok
+          {:ok, _} -> conflict("Provider generation has been durably excluded")
+          {:error, reason} -> storage_error("Provider generation exclusion read failed", reason)
+        end
+    end
+  end
+
   @impl GenServer
   def handle_info({:DOWN, ref, :process, _worker, reason}, state) do
     {:noreply, provider_down(state, ref, reason)}
   end
+
+  def handle_info({port, {:exit_status, _}}, state) when is_port(port),
+    do: {:noreply, state}
 
   @impl GenServer
   def terminate(_reason, state) do
@@ -686,6 +856,7 @@ defmodule Sigma.Agent.Backplane.Store do
 
   defp persist_stage(state, stage) do
     with :ok <- validate_stage(stage),
+         :ok <- writable_provider_generation(state, stage.run.run_id),
          {:ok, current, journal} <- current_record(state, stage.run.run_id),
          :ok <- compare_stage(current, stage),
          snapshot = Map.take(stage, @record_keys),

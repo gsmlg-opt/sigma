@@ -10,18 +10,19 @@ defmodule Sigma.Agent.Backplane.Provider do
 
   @impl true
   def stream(request, %{host: host, owner: owner} = context) do
-    case observe_worker(context[:provider_lifecycle_store], request) do
+    case observe_worker(context[:provider_lifecycle_store], request, context[:provider_isolation]) do
       :ok -> stream_observed(request, host, owner, context[:provider_emit])
       {:error, error} -> [%{type: :response_failed, error: error}]
     end
   end
 
-  defp observe_worker(nil, _request), do: :ok
+  defp observe_worker(nil, _request, _scope), do: :ok
 
-  defp observe_worker(store, request) do
+  defp observe_worker(store, request, scope) do
     Sigma.Agent.Backplane.Store.observe_provider(
       store,
-      Sigma.Agent.Backplane.ProviderLifecycle.identity(request)
+      Sigma.Agent.Backplane.ProviderLifecycle.identity(request),
+      scope
     )
   catch
     :exit, reason ->

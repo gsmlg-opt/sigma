@@ -21,15 +21,20 @@ defmodule Sigma.Agent.Backplane.RootContinuation do
 
       case identity && Store.load(state.backplane_store, source_run_id) do
         {:ok, %{run: run} = snapshot} ->
-          if RunRecovery.missing_tool_result?(run, identity) or
-               RunRecovery.interrupted_tool_intent?(run, identity) do
-            record_started(state, identity, run)
-            on_started.(%{source_run_id: source_run_id})
+          cond do
+            run.state == :running and is_map(run.active_provider) ->
+              continue_provider(state, identity, on_started)
 
-            with {:ok, _} <- prepare_source(state, identity, snapshot),
-                 do: continue(state, identity)
-          else
-            {:ok, nil}
+            RunRecovery.missing_tool_result?(run, identity) or
+                RunRecovery.interrupted_tool_intent?(run, identity) ->
+              record_started(state, identity, run)
+              on_started.(%{source_run_id: source_run_id})
+
+              with {:ok, _} <- prepare_source(state, identity, snapshot),
+                   do: continue(state, identity)
+
+            true ->
+              {:ok, nil}
           end
 
         {:error, _} = error ->
@@ -38,6 +43,56 @@ defmodule Sigma.Agent.Backplane.RootContinuation do
         _ ->
           {:ok, nil}
       end
+    end
+  end
+
+  defp continue_provider(state, identity, on_started) do
+    case Store.provider_isolation(state.backplane_store, identity.run_id, :probe) do
+      {:ok, _} ->
+        on_started.(%{source_run_id: identity.run_id})
+
+        with {:ok, decision} <- provider_decision(state, identity),
+             do: admit(state, identity, decision, nil)
+
+      {:error, %Error{class: :not_found}} ->
+        {:ok, nil}
+
+      error ->
+        error
+    end
+  end
+
+  defp provider_decision(state, identity) do
+    item = state.pending_host_prompt.item
+
+    instruction = :erlang.term_to_binary({item.content, item.attachments})
+
+    reference =
+      "sigma-provider-continue:" <>
+        Base.encode16(:crypto.hash(:sha256, instruction), case: :lower)
+
+    case LifetimeEvidence.read_continuation(state.transcript_path, identity) do
+      {:ok, %{"instruction_ref" => ^reference} = decision} ->
+        {:ok, decision}
+
+      {:ok, decision} ->
+        case Store.load(state.backplane_store, decision["target"]["run_id"]) do
+          {:ok, _} ->
+            {:ok, decision}
+
+          {:error, %Error{class: :not_found}} ->
+            {:error,
+             Error.new(:resource_conflict, "another instruction owns Provider continuation")}
+
+          other ->
+            other
+        end
+
+      {:error, %Error{class: :not_found}} ->
+        LifetimeEvidence.prepare_provider_continuation(state.transcript_path, identity, reference)
+
+      error ->
+        error
     end
   end
 
@@ -193,12 +248,7 @@ defmodule Sigma.Agent.Backplane.RootContinuation do
 
     result =
       with {:error, %Error{class: :not_found}} <- Store.load(state.backplane_store, target),
-           :ok <-
-             Sigma.Agent.Subagents.release_continued_generation(
-               state.subagents,
-               identity,
-               decision
-             ),
+           :ok <- release_generation(state, identity, decision),
            {:ok, %{status: :ready}} <- GoalIntegration.recover_retired(state.goal_integration),
            {:ok, context} <- fresh_host(state, facts) do
         {:ok, decision, facts, context}
@@ -218,4 +268,9 @@ defmodule Sigma.Agent.Backplane.RootContinuation do
 
   defp fresh_host(_state, nil), do: {:ok, nil}
   defp fresh_host(state, _facts), do: RootRetirement.context(state)
+
+  defp release_generation(_state, _identity, %{"mode" => "isolated_provider_loss"}), do: :ok
+
+  defp release_generation(state, identity, decision),
+    do: Sigma.Agent.Subagents.release_continued_generation(state.subagents, identity, decision)
 end

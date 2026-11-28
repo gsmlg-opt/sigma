@@ -149,6 +149,42 @@ defmodule Sigma.Agent.Backplane.LifetimeEvidence do
     end)
   end
 
+  def prepare_provider_continuation(transcript, identity, instruction_ref) do
+    identity = Map.take(identity, [:thread_id, :run_id, :incarnation])
+
+    with_writer(transcript, identity.thread_id, fn writer ->
+      evidence_ref = "provider-isolation:" <> identity.run_id
+
+      with {:ok, {Store, store}} <- LifetimeRecovery.runtime_store(writer, "root"),
+           {:ok, _} <- Store.provider_isolation(store, identity.run_id, :seal),
+           {:ok, proof} <- LifetimeRecovery.load_provider_loss_isolation(writer, evidence_ref),
+           request =
+             proof
+             |> Map.take(~w(schema_version subject source root_agent_id))
+             |> Map.merge(%{
+               "mode" => "isolated_provider_loss",
+               "evidence_ref" => evidence_ref,
+               "instruction_ref" => instruction_ref
+             }),
+           :ok <-
+             LifetimeRecovery.put_evidence(
+               writer,
+               "continuation-candidate:" <> Evidence.digest(request),
+               request
+             ),
+           {:ok, decision} <-
+             Continuation.prepare(LifetimeRecovery.configuration(writer), request),
+           :ok <-
+             LifetimeRecovery.put_evidence(
+               writer,
+               "continuation-request:" <> Evidence.digest(identity),
+               request
+             ) do
+        {:ok, decision}
+      end
+    end)
+  end
+
   @doc "Reads an already accepted continuation without creating a decision or repeating work."
   def read_continuation(transcript, identity) when is_binary(transcript) do
     identity = Map.take(identity, [:thread_id, :run_id, :incarnation])
@@ -870,6 +906,12 @@ defmodule Sigma.Agent.Backplane.LifetimeEvidence do
   end
 
   defp continued_manifest?(_writer, _manifest), do: {:ok, false}
+
+  defp retained_continuation(_writer, manifest, %{"mode" => "isolated_provider_loss"} = decision) do
+    if decision["subject"] == manifest["subject"],
+      do: {:ok, true},
+      else: fail("isolated Provider continuation refers to another Session")
+  end
 
   defp retained_continuation(writer, manifest, decision) do
     with true <- decision["subject"] == manifest["subject"],

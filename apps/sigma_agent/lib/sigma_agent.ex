@@ -79,6 +79,8 @@ defmodule Sigma.Agent do
     :host_retirement_stage,
     :host_recovery_task,
     :pending_host_prompt,
+    :provider_loss_source,
+    :provider_loss_target,
     :delete_operation,
     :incident_context,
     :goal_integration,
@@ -1598,9 +1600,15 @@ defmodule Sigma.Agent do
                 Map.merge(item.metadata, %{
                   continuation_id: decision["continuation_id"],
                   continuation_notice: decision["model_notice"],
-                  continuation_tools: decision["unresolved_tools"]
+                  continuation_tools: decision["unresolved_tools"],
+                  continuation_provider: get_in(decision, ["unresolved_provider", "identity"])
                 })
           }
+
+          state =
+            if decision["mode"] == "isolated_provider_loss",
+              do: %{state | provider_loss_target: item.turn_id},
+              else: state
 
           state = %{state | pending_host_prompt: %{state.pending_host_prompt | item: item}}
 
@@ -1629,6 +1637,8 @@ defmodule Sigma.Agent do
 
           if pending[:reply_to], do: GenServer.reply(pending.reply_to, {:already_admitted, info})
           release_resources(pending.item.prepared_resources)
+
+          state = clear_provider_loss_source(state, pending.item)
 
           %{state | pending_host_prompt: nil, turn_state: pending.previous_turn_state}
           |> finish_delete_reservation()
@@ -2244,6 +2254,22 @@ defmodule Sigma.Agent do
     end
   end
 
+  defp clear_provider_loss_source(state, item) do
+    if item.continuation_source == Map.get(state, :provider_loss_source),
+      do: Map.merge(state, %{provider_loss_source: nil, provider_loss_target: nil}),
+      else: state
+  end
+
+  defp clear_admitted_provider_loss(%{provider_loss_target: target} = state)
+       when is_binary(target) do
+    case Sigma.Agent.Backplane.Store.load(state.backplane_store, target) do
+      {:ok, _} -> %{state | provider_loss_source: nil, provider_loss_target: nil}
+      {:error, _} -> state
+    end
+  end
+
+  defp clear_admitted_provider_loss(state), do: state
+
   defp cancel_host_prompt(state) do
     state
     |> fence_goal_admission(:cancelled)
@@ -2472,7 +2498,14 @@ defmodule Sigma.Agent do
   end
 
   defp admit_prompt(state, content, opts, requested_mode) do
+    state = clear_admitted_provider_loss(state)
     expected_turn_id = Keyword.get(opts, :expected_turn_id)
+
+    opts =
+      case Map.get(state, :provider_loss_source) do
+        source when is_binary(source) -> Keyword.put_new(opts, :continuation_source, source)
+        nil -> opts
+      end
 
     case new_prompt_item(content, opts) do
       {:error, reason} ->
@@ -3282,8 +3315,17 @@ defmodule Sigma.Agent do
            host_context: callbacks
          ) do
       {:ok, handle} ->
-        state = %{state | goal_integration: handle}
-        {:ok, %{state | goal_resume_pending: goal_pending?(state)}}
+        state = %{
+          state
+          | goal_integration: handle,
+            provider_loss_source: handle[:provider_loss_source]
+        }
+
+        {:ok,
+         %{
+           state
+           | goal_resume_pending: is_nil(state.provider_loss_source) and goal_pending?(state)
+         }}
 
       {:error, _} = error ->
         error
@@ -3333,9 +3375,10 @@ defmodule Sigma.Agent do
   defp maybe_goal_idle(%{goal_idle_task: %Task{}} = state), do: state
 
   defp maybe_goal_idle(state) do
+    state = clear_admitted_provider_loss(state)
     counts = PromptQueue.counts(state.prompt_queue)
 
-    if is_nil(state.current_turn_task) and
+    if is_nil(Map.get(state, :provider_loss_source)) and is_nil(state.current_turn_task) and
          state.turn_state.phase not in [:session_operation, :cancelling] and
          counts == %{steering: 0, follow_up: 0} do
       handle = state.goal_integration

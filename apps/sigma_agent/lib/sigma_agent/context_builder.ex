@@ -135,13 +135,15 @@ defmodule Sigma.Agent.ContextBuilder do
           is_binary(notice),
           into: %{},
           do:
-            {id, {notice, metadata[:continuation_tools] || metadata["continuation_tools"] || []}}
+            {id,
+             {notice, metadata[:continuation_tools] || metadata["continuation_tools"] || [],
+              metadata[:continuation_provider] || metadata["continuation_provider"]}}
 
     if map_size(notices) == 0 do
       &Sigma.Agent.Backplane.CanonicalHistory.provider_messages/1
     else
       missing =
-        for {_id, {_notice, tools}} <- notices,
+        for {_id, {_notice, tools, _provider}} <- notices,
             %{"run_id" => run, "attempt_id" => attempt, "tool_call_id" => call} <- tools,
             is_binary(attempt),
             reduce: %{} do
@@ -154,12 +156,29 @@ defmodule Sigma.Agent.ContextBuilder do
             )
         end
 
+      provider_sources =
+        for {_id, {_notice, _tools, %{"run_id" => run, "attempt_id" => attempt}}} <- notices,
+            do: {run, "msg_assistant_" <> attempt}
+
       fn message ->
-        message
-        |> Sigma.Agent.Backplane.CanonicalHistory.provider_messages()
-        |> Enum.flat_map(&continuation_message(&1, missing, notices))
+        if unresolved_provider_message?(message, provider_sources) do
+          []
+        else
+          message
+          |> Sigma.Agent.Backplane.CanonicalHistory.provider_messages()
+          |> Enum.flat_map(&continuation_message(&1, missing, notices))
+        end
       end
     end
+  end
+
+  defp unresolved_provider_message?(message, sources) do
+    metadata = Map.get(message, :metadata) || %{}
+    run = metadata[:turn_id] || metadata["turn_id"]
+
+    Enum.any?(sources, fn {source, assistant} ->
+      run == source and (message.role == :user or message.id == assistant)
+    end)
   end
 
   defp continuation_message(%{role: :assistant, content: blocks} = message, missing, _notices)
@@ -188,7 +207,7 @@ defmodule Sigma.Agent.ContextBuilder do
 
   defp continuation_message(%{role: :user, id: id} = message, _missing, notices) do
     case notices[id] do
-      {notice, _tools} -> [Message.user("continuation_notice_" <> id, notice), message]
+      {notice, _tools, _provider} -> [Message.user("continuation_notice_" <> id, notice), message]
       nil -> [message]
     end
   end

@@ -2,13 +2,145 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
   use ExUnit.Case, async: false
 
   alias Sigma.Agent.{Runtime, Subagents}
-  alias Sigma.Agent.Backplane.HostedTools
+  alias Sigma.Agent.Backplane.{HostedTools, LifetimeEvidence, ProviderIsolation, Store}
   alias Sigma.Ai.Providers.OpenAIResponses
   alias Sigma.Session.{Log, Writer}
 
   @moduletag :tmp_dir
   @model %{id: "hosted-model", provider: "hosted-provider", api: "openai-responses"}
   @enabled %{supported: true, enabled: true, mode: :cached}
+
+  @tag :provider_loss
+  test "a cold host continues a fenced Provider request once without replaying it", %{
+    tmp_dir: dir
+  } do
+    if :os.type() == {:unix, :linux} do
+      with_server(
+        fn base_url, server ->
+          source = crash_provider!(dir, base_url, server)
+          path = transcript_path(dir)
+          original = runtime_record(path, source)
+          original_transcript = File.read!(path)
+          assert {:ok, log} = Log.snapshot(path)
+          assert Enum.any?(log.messages, &(&1.role == :user))
+
+          handle =
+            session!(dir, base_url,
+              native_plugins: nil,
+              messages: log.messages,
+              context_messages: log.context_messages
+            )
+
+          refute_receive {:hosted_http, ^server, _, _, _}, 100
+          assert File.read!(path) == original_transcript
+          assert runtime_record(path, source) == original
+
+          assert {:error, %{class: :resource_conflict}} =
+                   ProviderIsolation.acquire(path <> ".runtime")
+
+          assert {:accepted, %{turn_id: target}} =
+                   Sigma.Agent.prompt(handle.agent, "Only the fresh instruction")
+
+          wire = request!(server, 2) |> Formata.JSON.encode!()
+          assert wire =~ "Only the fresh instruction"
+          assert wire =~ "Provider request has an unknown outcome"
+          refute wire =~ "Original unanswered request"
+          finished!(handle.agent)
+
+          refute target == source
+          assert {:ok, _} = Writer.flush(handle.writer)
+          assert runtime_record(path, source) == original
+          assert String.starts_with?(File.read!(path), original_transcript)
+          {:ok, store} = Store.open(path: path <> ".runtime")
+
+          assert {:ok, %{run: %{state: :running}, revision: revision, incarnation: incarnation}} =
+                   Store.load(store, source)
+
+          assert {:error, %{class: :resource_conflict}} =
+                   Store.fence(store, source, revision, incarnation, incarnation + 1)
+
+          assert {:ok,
+                  %{
+                    "mode" => "isolated_provider_loss",
+                    "target" => %{"run_id" => ^target},
+                    "historical_outcome" => %{"certainty" => "unknown"}
+                  }} =
+                   LifetimeEvidence.read_continuation(path, %{
+                     thread_id: log.session_id,
+                     run_id: source,
+                     incarnation: 1
+                   })
+
+          assert {:already_admitted, %{turn_id: ^target}} =
+                   Sigma.Agent.prompt(handle.agent, "Only the fresh instruction",
+                     continuation_source: source
+                   )
+
+          supervisor = Runtime.lookup(dir, "hosted", :supervisor)
+
+          assert :ok =
+                   DynamicSupervisor.terminate_child(Runtime.lookup(dir, :sessions), supervisor)
+
+          assert {:ok, reopened_log} = Log.snapshot(path)
+
+          reopened =
+            session!(dir, base_url,
+              native_plugins: nil,
+              messages: reopened_log.messages,
+              context_messages: reopened_log.context_messages
+            )
+
+          refute reopened.agent == handle.agent
+          assert runtime_record(path, source) == original
+          refute_receive {:hosted_http, ^server, _, _, _}, 100
+
+          assert {:accepted, %{turn_id: later}} =
+                   Sigma.Agent.prompt(reopened.agent, "Continue ordinary work")
+
+          refute later in [source, target]
+          wire = request!(server, 3) |> Formata.JSON.encode!()
+          assert wire =~ "Continue ordinary work"
+          refute wire =~ "Original unanswered request"
+          finished!(reopened.agent)
+          assert runtime_record(path, source) == original
+        end,
+        fn
+          1, _ -> :pause
+          index, _ -> response_frames(index)
+        end
+      )
+    end
+  end
+
+  @tag :provider_loss
+  test "a crashed scope with configured effects retains its unresolved source", %{tmp_dir: dir} do
+    if :os.type() == {:unix, :linux} do
+      with_server(
+        fn base_url, server ->
+          source = crash_provider!(dir, base_url, server, "hook")
+          path = transcript_path(dir)
+          original = runtime_record(path, source)
+
+          assert {:error, reason} =
+                   Runtime.get_session(dir, "hosted",
+                     cwd: dir,
+                     transcript_path: path,
+                     native_tools: true,
+                     native_plugins: nil,
+                     hook_specs: [],
+                     provider: OpenAIResponses,
+                     model: @model,
+                     options: provider_options(base_url)
+                   )
+
+          assert inspect(reason) =~ "root recovery requires all host retirement receipts"
+          assert runtime_record(path, source) == original
+          refute_receive {:hosted_http, ^server, _, _, _}, 100
+        end,
+        fn _, _ -> :pause end
+      )
+    end
+  end
 
   setup %{tmp_dir: dir} do
     on_exit(fn ->
@@ -417,12 +549,12 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
     }
   end
 
-  defp with_server(fun) do
+  defp with_server(fun, respond \\ fn index, _path -> response_frames(index) end) do
     {:ok, listener} = :gen_tcp.listen(0, [:binary, packet: :raw, active: false, reuseaddr: true])
     {:ok, port} = :inet.port(listener)
     owner = self()
     server = make_ref()
-    worker = Task.async(fn -> serve(listener, owner, server, 1) end)
+    worker = Task.async(fn -> serve(listener, owner, server, 1, respond) end)
 
     try do
       fun.("http://127.0.0.1:#{port}", server)
@@ -432,7 +564,7 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
     end
   end
 
-  defp serve(listener, owner, server, index) do
+  defp serve(listener, owner, server, index, respond) do
     case :gen_tcp.accept(listener) do
       {:ok, socket} ->
         try do
@@ -441,26 +573,68 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
           [_, path, _] = headers |> String.split("\r\n", parts: 2) |> hd() |> String.split(" ")
           send(owner, {:hosted_http, server, index, path, Formata.JSON.decode!(request_body)})
 
-          body =
-            Enum.map_join(response_frames(index), fn frame ->
-              "data: " <> Formata.JSON.encode!(frame) <> "\n\n"
-            end)
-
-          :ok =
-            :gen_tcp.send(socket, [
-              "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n",
-              "content-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n",
-              body
-            ])
+          case respond.(index, path) do
+            :pause -> :gen_tcp.recv(socket, 0, 20_000)
+            frames -> send_sse(socket, frames)
+          end
         after
           :gen_tcp.close(socket)
         end
 
-        serve(listener, owner, server, index + 1)
+        serve(listener, owner, server, index + 1, respond)
 
       {:error, :closed} ->
         :ok
     end
+  end
+
+  defp send_sse(socket, frames) do
+    body = Enum.map_join(frames, &("data: " <> Formata.JSON.encode!(&1) <> "\n\n"))
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n",
+        "content-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n",
+        body
+      ])
+  end
+
+  defp crash_provider!(dir, base_url, server, hook_mode \\ "clean") do
+    executable = System.find_executable("elixir")
+    paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
+    script = Path.expand("../support/provider_loss_probe.exs", __DIR__)
+
+    port =
+      Port.open({:spawn_executable, executable}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        {:line, 4096},
+        {:args, ["--erl", "+S 2:2"] ++ paths ++ [script, dir, base_url, hook_mode]}
+      ])
+
+    try do
+      assert_receive {^port, {:data, {:eol, "running " <> info}}}, 15_000
+      [pid, source] = String.split(info)
+      request = request!(server, 1) |> Formata.JSON.encode!()
+      assert request =~ "Original unanswered request"
+      assert {_, 0} = System.cmd("kill", ["-KILL", pid])
+      assert_receive {^port, {:exit_status, _}}, 5_000
+      source
+    after
+      case Port.info(port, :os_pid) do
+        {:os_pid, pid} -> System.cmd("kill", ["-KILL", Integer.to_string(pid)])
+        nil -> :ok
+      end
+    end
+  end
+
+  defp runtime_record(path, source) do
+    name =
+      Base.url_encode64(:crypto.hash(:sha256, :erlang.term_to_binary(source)), padding: false) <>
+        ".runtime"
+
+    File.read!(Path.join(path <> ".runtime", name))
   end
 
   defp receive_request(socket, acc) do

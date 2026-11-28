@@ -574,8 +574,10 @@ defmodule Sigma.Agent.RepositoryProcess do
         Map.take(checkpoint.message.metadata || %{}, [
           :continuation_notice,
           :continuation_tools,
+          :continuation_provider,
           "continuation_notice",
-          "continuation_tools"
+          "continuation_tools",
+          "continuation_provider"
         ])
       )
       |> Keyword.put(:retry_admission_notify, {self(), admission_ref})

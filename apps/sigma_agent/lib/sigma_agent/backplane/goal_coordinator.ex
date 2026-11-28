@@ -139,6 +139,7 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
                  else: if(runs == [], do: nil, else: :indexed_runs)
                ),
              recovery_error: host_error,
+             provider_loss_source: nil,
              admissions: %{}
            }}
 
@@ -156,7 +157,10 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
     do: {:reply, {:ok, Map.take(state, [:root, :thread_id, :status, :recovery_error])}, state}
 
   def handle_call(:runtime_context, _from, state),
-    do: {:reply, {:ok, Map.take(state, [:root, :goal, :thread_id, :runtime_store])}, state}
+    do:
+      {:reply,
+       {:ok, Map.take(state, [:root, :goal, :thread_id, :runtime_store, :provider_loss_source])},
+       state}
 
   def handle_call(:get, _from, state), do: {:reply, Goal.get(state.goal), state}
 
@@ -760,9 +764,15 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
 
   defp recover_indexed_runs(state) do
     case recover_runs(state) do
-      {:ok, count} ->
+      {:ok, count, pending} ->
         {:reply, {:ok, %{status: :ready, recovered_runs: count}},
-         %{state | status: :ready, recovery_kind: nil, recovery_error: nil}}
+         %{
+           state
+           | status: :ready,
+             recovery_kind: nil,
+             recovery_error: nil,
+             provider_loss_source: pending
+         }}
 
       {:error, error} = result ->
         {:reply, result, %{state | recovery_error: error}}
@@ -772,7 +782,7 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
   defp recover_runs(state) do
     with {:ok, identities} <- GoalRuns.list(state.root, state.thread_id),
          {:ok, record} <- Goal.snapshot(state.goal),
-         {:ok, runs} <- load_recoverable_runs(state, identities, record),
+         {:ok, runs, pending} <- load_recoverable_runs(state, identities, record),
          {:ok, children} <-
            GoalDescendants.load(
              state.writer,
@@ -782,7 +792,7 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
            ),
          {:ok, _} <- Goal.restore(state.goal) do
       result =
-        Enum.reduce_while(runs, {:ok, 0}, fn {identity, snapshot}, {:ok, count} ->
+        Enum.reduce_while(runs, {:ok, 0}, fn {identity, snapshot, mode}, {:ok, count} ->
           attrs =
             identity
             |> Map.delete(:goal_id)
@@ -791,7 +801,7 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
           with {:ok, binding} <- Goal.bind(state.goal, attrs) do
             delivered =
               with {:ok, _} <- GoalBridge.redeliver(state.goal, binding, snapshot.run),
-                   :ok <- acknowledge_terminal_outbox(state.runtime_store, snapshot.run),
+                   :ok <- acknowledge_recovered_outbox(state.runtime_store, snapshot.run, mode),
                    do: {:ok, :reconciled}
 
             unbound = Goal.unbind(state.goal, binding)
@@ -809,9 +819,14 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
       with {:ok, count} <- result,
            {:ok, total} <- recover_descendants(state, children, count),
            :ok <- LifetimeEvidence.refresh(state.transcript_path, state.thread_id),
-           do: {:ok, total}
+           do: {:ok, total, pending}
     end
   end
+
+  defp acknowledge_recovered_outbox(_store, _run, :isolated), do: :ok
+
+  defp acknowledge_recovered_outbox(store, run, :terminal),
+    do: acknowledge_terminal_outbox(store, run)
 
   defp recover_descendants(state, children, count) do
     Enum.reduce_while(children, {:ok, count}, fn child, {:ok, total} ->
@@ -875,21 +890,89 @@ defmodule Sigma.Agent.Backplane.GoalCoordinator do
   defp load_recoverable_runs(state, identities, record) do
     goal_id = if record.goal, do: record.goal.goal_id
 
-    Enum.reduce_while(identities, {:ok, []}, fn identity, {:ok, runs} ->
+    Enum.reduce_while(identities, {:ok, [], nil}, fn identity, {:ok, runs, pending} ->
       with {:ok, snapshot} <- Store.load(state.runtime_store, identity.run_id),
+           :ordinary <- provider_continuation(state, identity, snapshot),
            {:ok, snapshot} <- RunRecovery.reconcile_root(state.runtime_store, identity, snapshot),
            :ok <- recoverable_run(state, identity, snapshot, goal_id) do
         # A confirmed terminal run without retained receipts has nothing to
         # attribute to a later Goal. Keep its index and snapshot as history,
         # without minting a binding against the current Goal.
         if recoverable_goal_id(identity, snapshot.run) == goal_id,
-          do: {:cont, {:ok, runs ++ [{identity, snapshot}]}},
-          else: {:cont, {:ok, runs}}
+          do: {:cont, {:ok, runs ++ [{identity, snapshot, :terminal}], pending}},
+          else: {:cont, {:ok, runs, pending}}
       else
-        error -> {:halt, error}
+        {:isolated, status, snapshot} when status == :admitted or is_nil(pending) ->
+          pending = if status == :pending, do: identity.run_id, else: pending
+          retain_isolated_run(identity, snapshot, goal_id, runs, pending)
+
+        {:isolated, :pending, _snapshot} ->
+          {:halt, recovery_conflict(identity, "multiple Provider continuations are pending")}
+
+        error ->
+          {:halt, error}
       end
     end)
   end
+
+  # A durable Goal receipt can be delivered idempotently through the public
+  # Goal API. Keep the original source outbox intact.
+  defp retain_isolated_run(identity, snapshot, goal_id, runs, pending) do
+    case get_in(snapshot.run, [:context, :conversation, :goal_outbox]) do
+      [_ | _] ->
+        if recoverable_goal_id(identity, snapshot.run) == goal_id,
+          do: {:cont, {:ok, runs ++ [{identity, snapshot, :isolated}], pending}},
+          else:
+            {:halt,
+             recovery_conflict(identity, "isolated Provider has receipts for another Goal")}
+
+      _ ->
+        {:cont, {:ok, runs, pending}}
+    end
+  end
+
+  defp provider_continuation(
+         state,
+         identity,
+         %{
+           run: %{state: :running, active_provider: provider}
+         } = snapshot
+       )
+       when is_map(provider) do
+    case Store.provider_isolation(state.runtime_store, identity.run_id, :probe) do
+      {:ok, _proof} ->
+        case LifetimeEvidence.read_continuation(state.transcript_path, identity) do
+          {:ok, %{"mode" => "isolated_provider_loss", "target" => %{"run_id" => target}}} ->
+            case Store.load(state.runtime_store, target) do
+              {:ok, _} -> {:isolated, :admitted, snapshot}
+              {:error, %Error{class: :not_found}} -> {:isolated, :pending, snapshot}
+              error -> error
+            end
+
+          {:error, %Error{class: :not_found}} ->
+            {:error,
+             Error.new(
+               :resource_conflict,
+               "Provider request outcome is unknown. Send a new instruction to continue.",
+               details: %{reason: :isolated_provider_loss, run_id: identity.run_id}
+             )}
+
+          {:ok, _} ->
+            recovery_conflict(identity, "Provider continuation has a different recovery mode")
+
+          error ->
+            error
+        end
+
+      {:error, %Error{class: :not_found}} ->
+        :ordinary
+
+      error ->
+        error
+    end
+  end
+
+  defp provider_continuation(_state, _identity, _snapshot), do: :ordinary
 
   defp recoverable_run(state, identity, %{run: %{state: :unknown_outcome}} = snapshot, goal_id) do
     if get_in(snapshot.run, [:context, :conversation, :goal_outbox]) not in [nil, []] and
