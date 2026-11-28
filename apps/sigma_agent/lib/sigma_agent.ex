@@ -4648,6 +4648,7 @@ defmodule Sigma.Agent do
   defp emit(state, event) do
     case persist_event(state.on_event, event) do
       :ok ->
+        Sigma.Agent.Backplane.Diagnostics.observe(event)
         notify_subscribers(state, event)
         :ok
 

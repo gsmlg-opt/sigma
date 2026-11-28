@@ -15,6 +15,13 @@ defmodule Sigma.Agent.MixProject do
     ]
   end
 
+  defp diagnostics_deps do
+    case System.get_env("BACKPLANE_DIAGNOSTICS_CLIENT_PATH") do
+      nil -> []
+      path -> [{:backplane_diagnostics_client, path: Path.expand(path), optional: true}]
+    end
+  end
+
   def application do
     [
       mod: {Sigma.Agent.Application, []},
@@ -29,6 +36,6 @@ defmodule Sigma.Agent.MixProject do
       {:sigma_ai, in_umbrella: true},
       {:sigma_coding, in_umbrella: true},
       {:formata, "~> 0.4"}
-    ]
+    ] ++ diagnostics_deps()
   end
 end

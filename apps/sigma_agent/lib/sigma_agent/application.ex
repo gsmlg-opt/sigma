@@ -16,6 +16,9 @@ defmodule Sigma.Agent.Application do
       {DynamicSupervisor, name: Sigma.Agent.DynamicSupervisor, strategy: :one_for_one}
     ]
 
-    Supervisor.start_link(children, strategy: :one_for_one, name: Sigma.Agent.Supervisor)
+    Supervisor.start_link(children ++ Sigma.Agent.Backplane.Diagnostics.children(),
+      strategy: :one_for_one,
+      name: Sigma.Agent.Supervisor
+    )
   end
 end

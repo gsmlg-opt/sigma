@@ -85,7 +85,9 @@ defmodule Sigma.Agent.Backplane.Provider do
       error -> [%{type: :response_failed, error: error}]
     end
   rescue
-    error in Sigma.Ai.ProviderError -> [%{type: :response_failed, error: error}]
+    error in Sigma.Ai.ProviderError ->
+      Sigma.Agent.Backplane.Diagnostics.failure(request, :error, error, __STACKTRACE__)
+      [%{type: :response_failed, error: error}]
   end
 
   defp provider_stream(host, owner, runtime_request, context) do
@@ -116,9 +118,17 @@ defmodule Sigma.Agent.Backplane.Provider do
     stream_request(host, owner, request, observer)
   rescue
     exception ->
+      Sigma.Agent.Backplane.Diagnostics.failure(
+        runtime_request,
+        :error,
+        exception,
+        __STACKTRACE__
+      )
+
       [%{type: :response_failed, error: Sigma.Ai.ProviderError.from_exception(exception)}]
   catch
     kind, reason ->
+      Sigma.Agent.Backplane.Diagnostics.failure(runtime_request, kind, reason, __STACKTRACE__)
       [%{type: :response_failed, error: Sigma.Ai.ProviderError.from_exception({kind, reason})}]
   end
 
@@ -193,6 +203,8 @@ defmodule Sigma.Agent.Backplane.Provider do
   end
 
   defp map_event(%ProviderEvent{type: :response_failed, error: error} = event, request) do
+    Sigma.Agent.Backplane.Diagnostics.observe({:provider_failure, request, error})
+
     status =
       if match?(%Sigma.Ai.ProviderError{kind: :cancelled}, error), do: :cancelled, else: :failed
 

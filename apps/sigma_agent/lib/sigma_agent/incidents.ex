@@ -58,7 +58,9 @@ defmodule Sigma.Agent.Incidents do
     with {:ok, event} <- event(context, attrs),
          encoded = Formata.JSON.encode!(event),
          true <- byte_size(encoded) <= @max_bytes,
-         :ok <- publish(context.directory, event.event_id, encoded) do
+         disposition when disposition in [:published, :duplicate] <-
+           publish(context.directory, event.event_id, encoded) do
+      if disposition == :published, do: Sigma.Agent.Backplane.Diagnostics.incident(event)
       :ok
     else
       false -> failed(:record_too_large)
@@ -205,8 +207,8 @@ defmodule Sigma.Agent.Incidents do
       try do
         with :ok <- write_synced(temporary, encoded) do
           case File.ln(temporary, path) do
-            :ok -> :ok
-            {:error, :eexist} -> :ok
+            :ok -> :published
+            {:error, :eexist} -> :duplicate
             {:error, _} -> {:error, :publish_failed}
           end
         end

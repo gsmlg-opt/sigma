@@ -2098,8 +2098,15 @@ defmodule Sigma.Agent.Subagents do
   defp apply_committed(state, facts) do
     Enum.reduce(facts, state, fn event, acc ->
       {:ok, projection} = apply(Subagents, :apply_event, [acc.projection, event])
+      roster = apply(Subagents, :snapshot, [projection])
+      observed = Enum.find(roster.agents, %{}, &(&1.agent_id == event.data.agent_id))
+
+      Sigma.Agent.Backplane.Diagnostics.observe(
+        {:subagent, %{event | data: Map.merge(observed, event.data)}}
+      )
+
       notify(acc, {:subagent, event})
-      %{acc | projection: projection, roster: apply(Subagents, :snapshot, [projection])}
+      %{acc | projection: projection, roster: roster}
     end)
   end
 

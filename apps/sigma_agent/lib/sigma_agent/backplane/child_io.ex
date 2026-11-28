@@ -1672,6 +1672,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   defp append(state, event) do
     case apply(Writer, :append, [state.writer, event]) do
       {:ok, _entry_id} ->
+        Sigma.Agent.Backplane.Diagnostics.observe(event)
         state
 
       {:error, reason} ->
