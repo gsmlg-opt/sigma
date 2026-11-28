@@ -28,6 +28,7 @@ defmodule Sigma.Ai.Providers.ProtocolRequest do
         model: model.id,
         input: input,
         tools: Enum.map(context[:tools] || [], &tool(&1, opts)),
+        extensions: Keyword.get(opts, :extensions, %{}),
         settings: %{}
       },
       limits: image_request_limits(input)

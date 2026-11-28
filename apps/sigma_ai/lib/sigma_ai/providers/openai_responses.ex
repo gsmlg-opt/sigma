@@ -75,7 +75,7 @@ defmodule Sigma.Ai.Providers.OpenAIResponses do
   @impl true
   def stream(params) do
     model = params.model
-    context = params.context
+    context = Sigma.Ai.Providers.HostedSearch.project_context(params.context, :openai_responses)
     options = params.options
     _ = ResponsesRecovery.new(options)
     ResponsesCancellation.validate!(options)

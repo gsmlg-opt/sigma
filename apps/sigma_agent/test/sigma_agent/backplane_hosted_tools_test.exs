@@ -26,6 +26,53 @@ defmodule Sigma.Agent.BackplaneHostedToolsTest do
              )
   end
 
+  test "Anthropic model opt-in uses explicit version and live representable options" do
+    enabled = %{
+      supported: true,
+      enabled: true,
+      mode: :live,
+      anthropic_version: "web_search_20250305"
+    }
+
+    assert {:ok, context} =
+             HostedTools.configuration(Anthropic, @model, hosted_web_search: enabled)
+
+    assert {:ok, [%{type: "web_search", external_web_access: true}]} =
+             Codex.Hosted.declarations(%{provider_hosted: context})
+
+    for config <- [
+          Map.delete(enabled, :anthropic_version),
+          %{enabled | mode: :cached},
+          Map.put(enabled, :search_context_size, "high")
+        ] do
+      assert {:error, %{class: :unsupported_capability}} =
+               HostedTools.configuration(Anthropic, @model, hosted_web_search: config)
+    end
+
+    for config <- [%{enabled | enabled: false}, %{enabled | supported: false}] do
+      assert {:ok, nil} = HostedTools.configuration(Anthropic, @model, hosted_web_search: config)
+    end
+
+    provider = %{
+      "model" => "hosted",
+      "models" => [
+        %{
+          "id" => "hosted",
+          "hostedTools" => %{
+            "webSearch" => %{
+              "supported" => true,
+              "enabled" => true,
+              "mode" => "live",
+              "anthropicVersion" => "web_search_20250305"
+            }
+          }
+        }
+      ]
+    }
+
+    assert ^enabled = HostedTools.from_config(provider)
+  end
+
   test "model hosted metadata replaces provider defaults as one configuration" do
     provider = %{
       "model" => "hosted",

@@ -10,7 +10,7 @@ defmodule Sigma.Agent.ProtocolHostedResults do
 
   alias Sigma.Agent.Runtime
 
-  @hosted_key "openai_responses_hosted"
+  @hosted_keys ~w(openai_responses_hosted provider_hosted_search)
 
   def load(repo_path, runtime_session_id, storage_path) do
     repo_path = Path.expand(repo_path)
@@ -117,7 +117,7 @@ defmodule Sigma.Agent.ProtocolHostedResults do
 
   defp hosted_entry?(%{"type" => "message", "message" => %{"metadata" => metadata}})
        when is_map(metadata),
-       do: Map.has_key?(metadata, @hosted_key)
+       do: Enum.any?(@hosted_keys, &Map.has_key?(metadata, &1))
 
   defp hosted_entry?(_entry), do: false
 end

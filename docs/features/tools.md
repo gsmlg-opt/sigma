@@ -573,6 +573,20 @@ metadata/citations and transient `provider.hosted` observations. The final 64 Ki
 wire limit produces explicit errors rather than truncation; legacy projections
 retain their original shape.
 
+Anthropic can enable hosted web search with the provider's explicit tool version:
+
+```json
+{"hostedTools":{"webSearch":{"supported":true,"enabled":true,"mode":"live","anthropicVersion":"web_search_20250305"}}}
+```
+
+The supported versions are `web_search_20250305` and `web_search_20260209`.
+Sigma stores the original search evidence and citations. When changing between
+Anthropic and Responses, the next request receives that provider's previous
+search results and citations as historical text with their source attribution.
+An interrupted search remains unresolved in that projection. Once Sigma has
+observed a hosted search, a stream failure does not automatically submit the
+request again.
+
 For larger durable native output, clients may instead select
 `provider_hosted.pages.v1`. A Writer-selected directory lists every hosted result
 in the current raw ancestry, including sources outside display/context windows.

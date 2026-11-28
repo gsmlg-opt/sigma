@@ -20,6 +20,9 @@ defmodule Sigma.Ai.Providers.OpenAIResponses.Hosted do
   def sse_options(_prepared), do: []
 
   @doc false
+  def project_metadata(%{metadata: %{"provider_hosted_search" => _}} = message),
+    do: Sigma.Ai.Providers.HostedSearch.project_metadata(message)
+
   def project_metadata(message) do
     case Map.get(message, :metadata) do
       %{@key => envelope} ->
@@ -67,6 +70,9 @@ defmodule Sigma.Ai.Providers.OpenAIResponses.Hosted do
   def without_tool_calls(_metadata, _calls), do: :none
 
   @doc false
+  def project_event(%{"source_protocol" => _} = frame),
+    do: Sigma.Ai.Providers.HostedSearch.project_event(frame)
+
   def project_event(%{"type" => type} = frame) do
     unless json_value?(frame), do: malformed!(:hosted_event)
     index!(frame["output_index"])
@@ -204,6 +210,7 @@ defmodule Sigma.Ai.Providers.OpenAIResponses.Hosted do
        do: malformed!(:duplicate_hosted_identity)
 
     next = %{state | items: Map.put(state.items, index, %{item: item, done?: done?})}
+    message = retain_search(message, item)
     {[observation(frame, message)], message, next}
   end
 
@@ -358,7 +365,12 @@ defmodule Sigma.Ai.Providers.OpenAIResponses.Hosted do
           else: envelope
 
       bounded!(envelope, :stream)
-      metadata = Map.put(Map.get(message, :metadata, %{}), @key, envelope)
+
+      metadata =
+        message
+        |> Map.get(:metadata, %{})
+        |> Map.delete("provider_hosted_search")
+        |> Map.put(@key, envelope)
 
       message =
         message
@@ -662,6 +674,20 @@ defmodule Sigma.Ai.Providers.OpenAIResponses.Hosted do
              Map.get(call, :input_kind, :function), call.arguments}
 
     {text, calls}
+  end
+
+  defp retain_search(message, item) do
+    item = Map.put_new(item, "status", "in_progress")
+
+    case Backplane.AiProtocol.HostedSearch.responses_call(item) do
+      {:ok, block} ->
+        event = Backplane.AiProtocol.HostedSearch.event(block, 0)
+        {_observed, message} = Sigma.Ai.Providers.HostedSearch.observe(event, message)
+        message
+
+      {:error, error} ->
+        malformed!(error)
+    end
   end
 
   defp append_text(message, ""), do: message

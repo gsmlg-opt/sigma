@@ -2,7 +2,7 @@ defmodule Sigma.Ai.Providers.Anthropic do
   @behaviour Sigma.Ai.Provider
 
   alias Backplane.AiProtocol.Codec
-  alias Sigma.Ai.Providers.{ProtocolRequest, ToolTransport}
+  alias Sigma.Ai.Providers.{HostedSearch, ProtocolRequest, ToolTransport}
 
   alias Sigma.Ai.{
     ProviderAuth,
@@ -32,9 +32,9 @@ defmodule Sigma.Ai.Providers.Anthropic do
   @impl true
   def stream(params) do
     model = params.model
-    context = params.context
-    projection = native_projection!(model, context)
     options = params.options
+    context = HostedSearch.project_context(params.context, :anthropic)
+    projection = native_projection!(model, context, options)
     Sigma.Ai.CreationRequest.reject_responses_recovery!(options)
     session_id = Map.get(params, :session_id)
     log_session_id = Map.get(params, :log_session_id, session_id)
@@ -84,7 +84,7 @@ defmodule Sigma.Ai.Providers.Anthropic do
       ]
       |> List.flatten()
 
-    codec = if projection, do: Codec.stream_new(:anthropic, projection.codec_options)
+    codec = if projection, do: {Codec.stream_new(:anthropic, projection.codec_options), %{}}
     inner = build_inner_stream(model, body, headers, base_url, options, codec)
 
     Elixir.Stream.transform(
@@ -134,17 +134,22 @@ defmodule Sigma.Ai.Providers.Anthropic do
   # projection (thinking signatures, cache_control, grouped tool results) and only
   # substitutes the codec's tool declarations and tool_use identities/inputs.
   # Ordinary JSON-function requests keep the hand-written path unchanged.
-  defp native_projection!(model, context) do
-    if ProtocolRequest.native_tools?(context) do
-      ToolTransport.reject_hosted!(context, "Anthropic")
+  defp native_projection!(model, context, options) do
+    {hosted, local} =
+      Enum.split_with(context[:tools] || [], &(&1[:type] in [:web_search, "web_search"]))
 
+    hosted_options = hosted_options!(hosted, options)
+    context = Map.put(context, :tools, local)
+
+    if ProtocolRequest.native_tools?(context) or hosted != [] do
       with {:ok, request} <-
              ProtocolRequest.build(model, context,
                output_schema_extension: "codex::output_schema",
-               reasoning: :text
+               reasoning: :text,
+               extensions: %{"backplane::hosted_tools" => hosted}
              ),
            {:ok, %{body: body, codec_options: codec_options}} <-
-             Codec.Anthropic.prepare_request(request, stream: true) do
+             Codec.Anthropic.prepare_request(request, [stream: true] ++ hosted_options) do
         %{
           tools: body["tools"] || [],
           calls: projected_calls!(body["messages"] || []),
@@ -156,6 +161,43 @@ defmodule Sigma.Ai.Providers.Anthropic do
     else
       ToolTransport.require_json_functions!(context, "Anthropic")
       nil
+    end
+  end
+
+  defp hosted_options!([], _options), do: []
+
+  defp hosted_options!(hosted, options) do
+    config = options[:hosted_web_search] || %{}
+    version = config[:anthropic_version]
+
+    with true <- config[:supported] == true and config[:enabled] == true,
+         true <- version in ["web_search_20250305", "web_search_20260209"],
+         {:ok, request} <-
+           Backplane.AiProtocol.Request.new(%{
+             model: "hosted-validation",
+             input: [],
+             extensions: %{"backplane::hosted_tools" => hosted}
+           }),
+         {:ok, [_]} <-
+           Backplane.AiProtocol.HostedSearch.declarations(request, :anthropic,
+             anthropic_web_search_version: version
+           ) do
+      expected = %{type: "web_search", external_web_access: true}
+
+      expected =
+        Enum.reduce([:filters, :user_location], expected, fn key, acc ->
+          if config[key], do: Map.put(acc, key, config[key]), else: acc
+        end)
+
+      unless config[:mode] == :live and hosted == [expected],
+        do: raise(invalid_native_request("hosted declaration is not enabled by the model"))
+
+      [anthropic_web_search_version: version]
+    else
+      _ ->
+        raise invalid_native_request(
+                "hosted search requires explicit supported live configuration and version"
+              )
     end
   end
 
@@ -716,59 +758,77 @@ defmodule Sigma.Ai.Providers.Anthropic do
     {events, message, nil}
   end
 
-  defp process_stream_events(events, message, codec) do
-    {events, {message, codec}} =
-      Enum.flat_map_reduce(events, {message, codec}, fn event, {acc, codec} ->
-        {events, acc, codec} = process_native_event(event, acc, codec)
-        {events, {acc, codec}}
+  defp process_stream_events(events, message, {codec, indexes}) do
+    {events, {message, codec, indexes}} =
+      Enum.flat_map_reduce(events, {message, codec, indexes}, fn event, {acc, codec, indexes} ->
+        indexes =
+          case event do
+            %{"type" => "content_block_start", "index" => index, "content_block" => block} ->
+              target =
+                if block["type"] in ["server_tool_use", "web_search_tool_result"],
+                  do: nil,
+                  else: length(acc.content)
+
+              Map.put(indexes, index, target)
+
+            _ ->
+              indexes
+          end
+
+        bytes = "data: " <> Formata.JSON.encode!(event) <> "\n\n"
+
+        case Codec.stream_feed(:anthropic, codec, bytes) do
+          {:ok, codec, observations} ->
+            {observed, acc} =
+              Enum.flat_map_reduce(observations, acc, fn observation, acc ->
+                index = Map.get(indexes, observation.index, observation.index)
+                observation = %{observation | index: index}
+
+                case observation.type do
+                  type when type in [:provider_hosted_event, :citation] ->
+                    HostedSearch.observe(observation, acc)
+
+                  _ ->
+                    apply_tool_observation(observation, acc)
+                end
+              end)
+
+            {ordinary, acc} =
+              if local_or_hosted_frame?(event, indexes, acc) do
+                {[], acc}
+              else
+                mapped =
+                  if Map.has_key?(event, "index"),
+                    do: Map.put(event, "index", indexes[event["index"]]),
+                    else: event
+
+                process_events([mapped], acc)
+              end
+
+            {observed ++ ordinary, {acc, codec, indexes}}
+
+          {:error, error, _codec} ->
+            raise ProviderError.malformed(error)
+        end
       end)
 
-    {events, message, codec}
+    {events, message, {codec, indexes}}
   end
 
-  # The public codec validates tool identity, alias reversal, custom `input`
-  # unwrapping, ordering and input bounds. Text, thinking, usage and terminal
-  # events stay host-owned so the native path emits the ordinary event contract.
-  defp process_native_event(%{"type" => "message_stop"} = event, acc, codec) do
-    {[], acc, codec} = process_tool_frame(event, acc, codec)
-    {events, acc} = process_events([event], acc)
-    {events, acc, codec}
-  end
-
-  defp process_native_event(event, acc, codec) do
-    if native_tool_frame?(event, acc) do
-      process_tool_frame(event, acc, codec)
-    else
-      {events, acc} = process_events([event], acc)
-      {events, acc, codec}
-    end
-  end
-
-  defp native_tool_frame?(
-         %{"type" => "content_block_start", "content_block" => %{"type" => "tool_use"}},
+  defp local_or_hosted_frame?(
+         %{"type" => "content_block_start", "content_block" => block},
+         _indexes,
          _acc
        ),
-       do: true
+       do: block["type"] in ["tool_use", "server_tool_use", "web_search_tool_result"]
 
-  defp native_tool_frame?(%{"type" => type, "index" => idx}, acc)
-       when type in ["content_block_delta", "content_block_stop"] and is_integer(idx),
-       do: match?(%{type: :tool_call}, Enum.at(acc.content, idx))
-
-  defp native_tool_frame?(_event, _acc), do: false
-
-  defp process_tool_frame(frame, acc, codec) do
-    bytes = "data: " <> Formata.JSON.encode!(frame) <> "\n\n"
-
-    case Codec.stream_feed(:anthropic, codec, bytes) do
-      {:ok, codec, observations} ->
-        {events, acc} = Enum.flat_map_reduce(observations, acc, &apply_tool_observation/2)
-        {events, acc, codec}
-
-      {:error, error, _codec} ->
-        # TODO(upstream): gsmlg-opt/backplane#192 uses typed retry hints for invalid tool output.
-        raise ProviderError.malformed(error)
-    end
+  defp local_or_hosted_frame?(%{"type" => type, "index" => index}, indexes, acc)
+       when type in ["content_block_delta", "content_block_stop"] do
+    target = indexes[index]
+    is_nil(target) or match?(%{type: :tool_call}, Enum.at(acc.content, target))
   end
+
+  defp local_or_hosted_frame?(_event, _indexes, _acc), do: false
 
   defp apply_tool_observation(%{type: :tool_call_start} = event, acc) do
     kind = if event.extensions["anthropic::input_kind"] == "custom", do: :custom, else: :function

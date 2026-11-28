@@ -3,7 +3,7 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
 
   alias Sigma.Agent.{Runtime, Subagents}
   alias Sigma.Agent.Backplane.{HostedTools, LifetimeEvidence, ProviderIsolation, Store}
-  alias Sigma.Ai.Providers.OpenAIResponses
+  alias Sigma.Ai.Providers.{Anthropic, OpenAIResponses}
   alias Sigma.Session.{Log, Writer}
 
   @moduletag :tmp_dir
@@ -166,6 +166,178 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
       refute Enum.any?(tools, &(&1["name"] in ["apply_patch", "exec", "wait"]))
       finished!(handle.agent)
     end)
+  end
+
+  test "a real Sigma session consumes Anthropic hosted search and switches provider in both directions",
+       %{tmp_dir: dir} do
+    with_server(
+      fn base_url, server ->
+        handle = session!(dir, base_url, native_plugins: nil)
+        assert {:accepted, _} = Sigma.Agent.prompt(handle.agent, "Use Responses search")
+        request!(server, 1)
+        finished!(handle.agent)
+        log_before = File.read!(transcript_path(dir))
+
+        anthropic = %{
+          id: "claude-fixture",
+          provider: "anthropic-fixture",
+          api: "anthropic-messages"
+        }
+
+        options = [
+          base_url: base_url,
+          api_key: "fixture",
+          hosted_web_search: %{
+            supported: true,
+            enabled: true,
+            mode: :live,
+            anthropic_version: "web_search_20250305"
+          }
+        ]
+
+        assert {:ok, _} =
+                 Runtime.change_model(
+                   dir,
+                   "hosted",
+                   anthropic.provider,
+                   anthropic.id,
+                   Anthropic,
+                   anthropic,
+                   options
+                 )
+
+        assert {:accepted, _} = Sigma.Agent.prompt(handle.agent, "Use Anthropic search")
+        assert_receive {:hosted_http, ^server, 2, "/v1/messages", request}, 8_000
+        assert Enum.any?(request["tools"], &(&1["type"] == "web_search_20250305"))
+        history = Formata.JSON.encode!(request["messages"])
+        assert history =~ "Historical provider-hosted web search evidence"
+        assert history =~ "openai_responses"
+        assert history =~ "Original provider hosted-provider, model hosted-model"
+        assert history =~ "https://example.com/source"
+        refute history =~ "opaque-persisted-reasoning"
+
+        events = finished!(handle.agent)
+
+        assert Enum.any?(
+                 events,
+                 &match?({:provider_hosted_event, "web_search", %{"status" => "completed"}}, &1)
+               )
+
+        assert {:ok, _} = Writer.flush(handle.writer)
+        assert String.starts_with?(File.read!(transcript_path(dir)), log_before)
+
+        assert Enum.any?(journal_messages(dir), fn message ->
+                 match?(
+                   %{
+                     "searches" => [%{"source_protocol" => "anthropic", "status" => "completed"}],
+                     "citations" => [%{"citation" => %{"url" => "https://elixir-lang.org/"}}]
+                   },
+                   get_in(message, ["metadata", "provider_hosted_search"])
+                 )
+               end)
+
+        assert {:ok, _} =
+                 Runtime.change_model(
+                   dir,
+                   "hosted",
+                   @model.provider,
+                   @model.id,
+                   OpenAIResponses,
+                   @model,
+                   provider_options(base_url)
+                 )
+
+        assert {:accepted, _} = Sigma.Agent.prompt(handle.agent, "Use the evidence")
+        history = server |> request!(3) |> Map.fetch!("input") |> Formata.JSON.encode!()
+        assert history =~ "Historical provider-hosted web search evidence"
+        assert history =~ "anthropic"
+        assert history =~ "Original provider anthropic-fixture, model claude-fixture"
+        assert history =~ "https://elixir-lang.org/"
+        refute history =~ "opaque-search-source"
+        finished!(handle.agent)
+        refute_receive {:hosted_http, ^server, _, _, _}, 100
+        refute Enum.any?(journal_messages(dir), &(&1["role"] == "tool_result"))
+      end,
+      fn index, path ->
+        if path == "/v1/messages", do: anthropic_search_frames(), else: response_frames(index)
+      end
+    )
+  end
+
+  test "an interrupted hosted search stays unresolved after reopening and switching Provider",
+       %{tmp_dir: dir} do
+    with_server(
+      fn base_url, server ->
+        anthropic = %{
+          id: "claude-fixture",
+          provider: "anthropic-fixture",
+          api: "anthropic-messages"
+        }
+
+        options = [
+          base_url: base_url,
+          api_key: "fixture",
+          hosted_web_search: %{
+            supported: true,
+            enabled: true,
+            mode: :live,
+            anthropic_version: "web_search_20250305"
+          }
+        ]
+
+        handle =
+          session!(dir, base_url,
+            native_plugins: nil,
+            provider: Anthropic,
+            model: anthropic,
+            options: options
+          )
+
+        assert {:accepted, _} =
+                 Sigma.Agent.prompt(handle.agent, "Start a search that loses its stream")
+
+        assert_receive {:hosted_http, ^server, 1, "/v1/messages", _}, 8_000
+        events = collect_turn()
+        assert Enum.any?(events, &match?({:turn_error, _}, &1))
+        refute_local_effects(events)
+        assert {:ok, _} = Writer.flush(handle.writer)
+        path = transcript_path(dir)
+        saved = File.read!(path)
+
+        assert Enum.any?(journal_messages(dir), fn message ->
+                 match?(
+                   %{"searches" => [%{"id" => "srv_search", "status" => "unresolved"}]},
+                   get_in(message, ["metadata", "provider_hosted_search"])
+                 )
+               end)
+
+        supervisor = Runtime.lookup(dir, "hosted", :supervisor)
+        assert :ok = DynamicSupervisor.terminate_child(Runtime.lookup(dir, :sessions), supervisor)
+        assert {:ok, journal} = Log.snapshot(path)
+
+        reopened =
+          session!(dir, base_url,
+            native_plugins: nil,
+            messages: journal.messages,
+            context_messages: journal.context_messages
+          )
+
+        assert {:accepted, _} = Sigma.Agent.prompt(reopened.agent, "Summarize the known outcome")
+        request = request!(server, 2)
+        history = Formata.JSON.encode!(request["input"])
+        assert history =~ "unresolved"
+        assert history =~ "srv_search"
+        refute Enum.any?(request["input"], &(&1["type"] == "web_search_call"))
+        finished!(reopened.agent)
+        assert {:ok, _} = Writer.flush(reopened.writer)
+        assert String.starts_with?(File.read!(path), saved)
+        refute_receive {:hosted_http, ^server, _, _, _}, 100
+      end,
+      fn
+        1, "/v1/messages" -> Enum.take(anthropic_search_frames(), 3)
+        index, "/responses" -> response_frames(index)
+      end
+    )
   end
 
   test "a Responses model can declare text custom tool support", %{tmp_dir: dir} do
@@ -540,6 +712,74 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
     ]
 
     [%{"type" => "response.output_text.delta", "delta" => text}, terminal(output, index)]
+  end
+
+  defp anthropic_search_frames do
+    call = %{
+      "type" => "server_tool_use",
+      "id" => "srv_search",
+      "name" => "web_search",
+      "input" => %{"query" => "Elixir"}
+    }
+
+    result = %{
+      "type" => "web_search_tool_result",
+      "tool_use_id" => "srv_search",
+      "content" => [
+        %{
+          "type" => "web_search_result",
+          "url" => "https://elixir-lang.org/",
+          "title" => "Elixir",
+          "encrypted_content" => "opaque-search-source"
+        }
+      ]
+    }
+
+    citation = %{
+      "type" => "web_search_result_location",
+      "url" => "https://elixir-lang.org/",
+      "title" => "Elixir",
+      "encrypted_index" => "opaque-index",
+      "cited_text" => "Elixir"
+    }
+
+    start = fn index, block ->
+      %{"type" => "content_block_start", "index" => index, "content_block" => block}
+    end
+
+    stop = fn index -> %{"type" => "content_block_stop", "index" => index} end
+
+    [
+      %{
+        "type" => "message_start",
+        "message" => %{
+          "id" => "msg_search",
+          "usage" => %{"input_tokens" => 1, "output_tokens" => 0}
+        }
+      },
+      start.(0, call),
+      stop.(0),
+      start.(1, result),
+      stop.(1),
+      start.(2, %{"type" => "text", "text" => ""}),
+      %{
+        "type" => "content_block_delta",
+        "index" => 2,
+        "delta" => %{"type" => "text_delta", "text" => "Elixir"}
+      },
+      %{
+        "type" => "content_block_delta",
+        "index" => 2,
+        "delta" => %{"type" => "citations_delta", "citation" => citation}
+      },
+      stop.(2),
+      %{
+        "type" => "message_delta",
+        "delta" => %{"stop_reason" => "end_turn"},
+        "usage" => %{"output_tokens" => 1}
+      },
+      %{"type" => "message_stop"}
+    ]
   end
 
   defp terminal(output, index) do

@@ -286,7 +286,7 @@ defmodule Sigma.Agent.ProtocolEventMapper do
         {:ok, metadata} ->
           if "provider_hosted.pages.v1" in capabilities,
             do: Map.put(projected, "providerHosted", true),
-            else: Map.put(projected, "metadata", %{"openai_responses_hosted" => metadata})
+            else: Map.put(projected, "metadata", %{hosted_metadata_key(metadata) => metadata})
 
         :none ->
           projected
@@ -298,6 +298,9 @@ defmodule Sigma.Agent.ProtocolEventMapper do
       projected
     end
   end
+
+  defp hosted_metadata_key(%{"searches" => _}), do: "provider_hosted_search"
+  defp hosted_metadata_key(_), do: "openai_responses_hosted"
 
   @history_text_bytes 8_192
 
@@ -425,6 +428,7 @@ defmodule Sigma.Agent.ProtocolEventMapper do
     (payload["capability"] == "web_search" and Map.has_key?(payload, "event")) or
       Enum.any?([payload["message"] | payload["messages"] || []], fn
         %{"metadata" => %{"openai_responses_hosted" => _}} -> true
+        %{"metadata" => %{"provider_hosted_search" => _}} -> true
         %{"providerHostedError" => _} -> true
         _ -> false
       end)

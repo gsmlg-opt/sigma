@@ -2,15 +2,16 @@ defmodule Sigma.Web.HostedCitations do
   @moduledoc false
 
   def sources(%{role: :assistant, metadata: metadata}) when is_map(metadata) do
-    case metadata["openai_responses_hosted"] do
-      %{"version" => 1, "items" => items} when is_list(items) ->
-        items
-        |> Enum.flat_map(&item_sources/1)
-        |> Enum.uniq_by(& &1.url)
+    sources =
+      case metadata["openai_responses_hosted"] do
+        %{"version" => 1, "items" => items} when is_list(items) ->
+          Enum.flat_map(items, &item_sources/1)
 
-      _ ->
-        []
-    end
+        _ ->
+          []
+      end
+
+    Enum.uniq_by(sources ++ anthropic_sources(metadata["provider_hosted_search"]), & &1.url)
   end
 
   def sources(_), do: []
@@ -27,6 +28,21 @@ defmodule Sigma.Web.HostedCitations do
   end
 
   defp item_sources(_), do: []
+
+  defp anthropic_sources(%{"version" => 1, "citations" => citations}) when is_list(citations) do
+    Enum.flat_map(citations, fn
+      %{
+        "source_protocol" => "anthropic",
+        "citation" => %{"type" => "web_search_result_location"} = citation
+      } ->
+        source(Map.put(citation, "type", "url_citation"))
+
+      _ ->
+        []
+    end)
+  end
+
+  defp anthropic_sources(_), do: []
 
   defp source(%{"type" => "url_citation", "url" => url, "title" => title})
        when is_binary(url) and is_binary(title) do

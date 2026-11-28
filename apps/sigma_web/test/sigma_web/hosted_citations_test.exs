@@ -19,6 +19,24 @@ defmodule Sigma.Web.HostedCitationsTest do
     assert HostedCitations.sources(%{message | role: :user}) == []
   end
 
+  test "Anthropic hosted citations keep their original links and titles" do
+    citation = %{
+      "type" => "web_search_result_location",
+      "url" => "https://elixir-lang.org/",
+      "title" => "Elixir"
+    }
+
+    metadata = %{
+      "provider_hosted_search" => %{
+        "version" => 1,
+        "citations" => [%{"source_protocol" => "anthropic", "index" => 0, "citation" => citation}]
+      }
+    }
+
+    assert HostedCitations.sources(%{role: :assistant, metadata: metadata}) ==
+             [%{url: "https://elixir-lang.org/", title: "Elixir"}]
+  end
+
   test "corrupt history and unsafe URLs never become active links" do
     citations =
       for url <- [

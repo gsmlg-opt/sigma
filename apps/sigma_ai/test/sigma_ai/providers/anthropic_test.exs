@@ -942,7 +942,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
       end)
     end
 
-    test "hosted Responses history and hosted tools are still rejected before HTTP" do
+    test "malformed hosted Responses history and unconfigured hosted tools are rejected before HTTP" do
       model = %{id: "claude-test", api: "anthropic-messages", provider: "anthropic"}
       options = [api_key: "test-key", base_url: "http://127.0.0.1:1"]
 
@@ -965,7 +965,11 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
           end
 
         assert error.kind == :invalid_request
-        assert error.message =~ "Anthropic does not support"
+
+        assert error.message in [
+                 "Invalid hosted search history: hosted_history",
+                 "Invalid Anthropic native tool request: hosted search requires explicit supported live configuration and version"
+               ]
       end
     end
   end

@@ -1121,12 +1121,13 @@ defmodule Sigma.Agent.Backplane.Engine do
 
   defp reduce_event(
          state,
-         %{type: :provider_hosted_event, capability: "web_search", event: frame},
+         %{type: :provider_hosted_event, capability: "web_search", event: frame} = event,
          users,
          assistant
        ) do
     case HostedTools.observe(frame) do
       {:ok, _} ->
+        assistant = if is_map(event[:message]), do: assistant_message(event), else: assistant
         Sigma.Agent.__backplane_emit__(state, {:provider_hosted_event, "web_search", frame})
         {state, users, assistant, nil}
 

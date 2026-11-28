@@ -2,10 +2,11 @@ defmodule Sigma.Agent.Backplane.HostedTools do
   @moduledoc false
 
   alias Backplane.AgentRuntime.{Codex.Hosted, Error}
-  alias Sigma.Ai.Providers.OpenAIResponses
+  alias Sigma.Ai.Providers.{Anthropic, OpenAIResponses}
 
   @keys %{
     "supported" => :supported,
+    "anthropicVersion" => :anthropic_version,
     "enabled" => :enabled,
     "mode" => :mode,
     "filters" => :filters,
@@ -50,8 +51,9 @@ defmodule Sigma.Agent.Backplane.HostedTools do
     end
   end
 
-  def negotiate(["web_search"], %{provider: OpenAIResponses}),
-    do: {:ok, %{accepted: ["web_search"]}}
+  def negotiate(["web_search"], %{provider: provider})
+      when provider in [OpenAIResponses, Anthropic],
+      do: {:ok, %{accepted: ["web_search"]}}
 
   def negotiate(_capabilities, _context),
     do: {:error, Error.new(:unsupported_capability, "provider-hosted capability is unavailable")}
@@ -65,16 +67,17 @@ defmodule Sigma.Agent.Backplane.HostedTools do
     end
   end
 
-  defp configure(OpenAIResponses, config) do
+  defp configure(provider, config) when provider in [OpenAIResponses, Anthropic] do
     with true <- Enum.all?(Map.keys(config), &(&1 in Map.values(@keys))),
          {:ok, bytes} when byte_size(bytes) <= 16_384 <- Sigma.Ai.JSON.encode(config),
          hosted <- %{
            adapter: __MODULE__,
            capabilities: ["web_search"],
-           context: %{provider: OpenAIResponses},
-           web_search: Map.drop(config, [:supported, :enabled])
+           context: %{provider: provider},
+           web_search: Map.drop(config, [:supported, :enabled, :anthropic_version])
          },
-         {:ok, [_declaration]} <- Hosted.declarations(%{provider_hosted: hosted}) do
+         {:ok, [declaration]} <- Hosted.declarations(%{provider_hosted: hosted}),
+         :ok <- validate_provider(provider, config, declaration) do
       {:ok, hosted}
     else
       {:error, %Error{}} = error -> error
@@ -85,7 +88,34 @@ defmodule Sigma.Agent.Backplane.HostedTools do
   defp configure(_provider, _config),
     do:
       {:error,
-       Error.new(:unsupported_capability, "provider-hosted web search requires OpenAI Responses")}
+       Error.new(
+         :unsupported_capability,
+         "provider-hosted web search requires OpenAI Responses or Anthropic"
+       )}
+
+  defp validate_provider(OpenAIResponses, _config, _declaration), do: :ok
+
+  defp validate_provider(Anthropic, config, declaration) do
+    with {:ok, request} <-
+           Backplane.AiProtocol.Request.new(%{
+             model: "hosted-validation",
+             input: [],
+             extensions: %{"backplane::hosted_tools" => [declaration]}
+           }),
+         {:ok, [_]} <-
+           Backplane.AiProtocol.HostedSearch.declarations(request, :anthropic,
+             anthropic_web_search_version: config[:anthropic_version]
+           ) do
+      :ok
+    else
+      _ ->
+        {:error,
+         Error.new(
+           :unsupported_capability,
+           "Anthropic hosted search requires an explicit version and live representable options"
+         )}
+    end
+  end
 
   defp normalize(nil), do: nil
 

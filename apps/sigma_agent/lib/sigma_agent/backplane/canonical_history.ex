@@ -53,7 +53,9 @@ defmodule Sigma.Agent.Backplane.CanonicalHistory do
             end)
         end
 
-      if content in [[], ""],
+      hosted_evidence? = Map.has_key?(metadata, "provider_hosted_search")
+
+      if content in [[], ""] and not hosted_evidence?,
         do: [],
         else: [
           %{

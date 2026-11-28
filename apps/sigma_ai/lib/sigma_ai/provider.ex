@@ -310,9 +310,11 @@ defmodule Sigma.Ai.Provider do
   defp failure_event(state, event) do
     error = event.error
     raw = if is_map(error), do: Map.get(error, :raw)
+    message = event.message || state.message
+    hosted_search? = hosted_search_started?(message) or hosted_search_started?(state.message)
 
     retry =
-      if state.retry? do
+      if state.retry? and not hosted_search? do
         event.retry ||
           if match?(
                %ProviderError{retry_class: class} when class in [:connection, :stream],
@@ -328,12 +330,26 @@ defmodule Sigma.Ai.Provider do
 
     %{
       event
-      | message: event.message || state.message,
+      | message: message,
+        error: if(hosted_search?, do: without_creation_retry(error), else: error),
         usage: event.usage || state.usage,
         retry: retry,
         response_id: response_id || nil
     }
   end
+
+  # A replacement submission could execute an already observed search again.
+  defp hosted_search_started?(%{
+         metadata: %{"provider_hosted_search" => %{"searches" => [_ | _]}}
+       }),
+       do: true
+
+  defp hosted_search_started?(_message), do: false
+
+  defp without_creation_retry(%ProviderError{} = error),
+    do: %{error | retryable: false, retry_class: nil}
+
+  defp without_creation_retry(error), do: error
 
   defp terminal_event?(%ProviderEvent{type: type})
        when type in [:response_completed, :response_failed],

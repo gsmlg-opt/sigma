@@ -70,6 +70,21 @@ defmodule Sigma.Ai.Providers.OpenAIResponsesHostedTest do
     end)
   end
 
+  test "interrupted Responses search keeps unresolved evidence on the observed message" do
+    call = hd(output()) |> Map.put("status", "in_progress")
+
+    with_server([frame("response.output_item.added", 0, call)], fn base_url, _capture ->
+      events = stream(base_url)
+      refute Enum.any?(events, &(&1.type == :response_completed))
+      assert Enum.any?(events, &(&1.type == :response_failed))
+      assert event = Enum.find(events, &(&1.type == :provider_hosted_event))
+      assert %{"searches" => [evidence]} = event.message.metadata["provider_hosted_search"]
+      assert evidence["status"] == "unresolved"
+      assert evidence["call"] == call
+      refute Map.has_key?(evidence, "result")
+    end)
+  end
+
   test "terminal-only hosted output reconstructs text and never dispatches a local tool" do
     with_server([terminal(output())], fn base_url, _capture ->
       events = stream(base_url)
