@@ -32,10 +32,13 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
     root = Path.expand(root)
 
+    {headers, auth} = marketplace_auth(config)
+
     client =
       Client.new(
         base_url: url,
-        headers: Enum.to_list(config["headers"] || %{}),
+        headers: headers,
+        auth: auth,
         transport: &transport/1
       )
 
@@ -45,6 +48,26 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   def open(_config),
     do: error(:validation, "plugin configuration requires registryUrl")
+
+  defp marketplace_auth(config) do
+    headers = Enum.to_list(config["headers"] || %{})
+
+    case config["credentialId"] do
+      id when is_binary(id) and id != "" ->
+        supplier = apply(ConfigManager, :credential_supplier, [id])
+
+        {Enum.reject(headers, fn {key, _} -> String.downcase(key) == "authorization" end),
+         fn ->
+           case supplier.() do
+             nil -> []
+             key -> [{"authorization", "Bearer " <> key}]
+           end
+         end}
+
+      _ ->
+        {headers, nil}
+    end
+  end
 
   def start_link(root), do: GenServer.start_link(__MODULE__, root, name: via(root))
 
@@ -102,6 +125,16 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     GenServer.call(host.writer, {:installed, host.registry_url}, :infinity)
   catch
     :exit, cause -> error(:unavailable, "plugin installation host is unavailable", cause)
+  end
+
+  def install_marketplace(host, plugin_id, release_id) do
+    GenServer.call(
+      host.writer,
+      {:install_marketplace, host.client, plugin_id, release_id},
+      :infinity
+    )
+  catch
+    :exit, cause -> error(:unknown_outcome, "plugin installation did not acknowledge", cause)
   end
 
   @doc "Reads requests and installation receipts together under their application writer."
@@ -223,6 +256,10 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   def handle_call({:installed, registry}, _from, state),
     do: {:reply, PluginPackages.installed(state.root, registry), state}
+
+  def handle_call({:install_marketplace, client, plugin_id, release_id}, _from, state) do
+    {:reply, PluginPackages.install_marketplace(state.root, client, plugin_id, release_id), state}
+  end
 
   def handle_call({:requests, registry}, _from, state) do
     result =

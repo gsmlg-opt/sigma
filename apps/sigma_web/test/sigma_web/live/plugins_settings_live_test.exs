@@ -212,6 +212,61 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
   defp configure!(c), do: File.write!(c.settings, Formata.JSON.encode!(%{"plugins" => c.config}))
 
+  test "save a marketplace, browse its catalog and install the selected immutable release", c do
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    render_async(view)
+    url = c.config["registryUrl"] <> "/marketplaces/backplane/sigma"
+    view |> form("#plugin-marketplace-form", marketplace: %{registryUrl: url}) |> render_submit()
+    render_async(view)
+    assert ConfigManager.get_plugin_config()["registryUrl"] == url
+    assert has_element?(view, "#marketplace-plugins", "Example tools")
+    view |> element("#marketplace-plugins button", "Install") |> render_click()
+    render_async(view)
+    assert has_element?(view, "#marketplace-plugins", "Installed")
+    assert Enum.any?(http_requests(c), &String.contains?(&1, "release_id=release-example"))
+    assert {:ok, host} = Sigma.Agent.PluginInstallations.configured()
+    assert {:ok, [record]} = Sigma.Agent.Backplane.PluginResources.installed(host)
+    assert record["release_id"] == "release-example"
+    assert {:ok, %{entries: entries}} = Sigma.Agent.Backplane.PluginSkills.load([record])
+    assert [%{skill: %{name: "example"}}] = Map.values(entries)
+    {:ok, reopened, _} = live(c.conn, "/settings/plugins")
+    render_async(reopened)
+    reopened |> element("#browse-marketplace") |> render_click()
+    render_async(reopened)
+    assert has_element?(reopened, "#marketplace-plugins", "Installed")
+  end
+
+  test "invalid URL values leave the existing marketplace intact", c do
+    configure!(c)
+
+    for value <- [nil, [], %{}, "", "invalid"] do
+      assert {:error, :invalid_marketplace} = ConfigManager.set_plugin_marketplace(value, "")
+      assert ConfigManager.get_plugin_config() == c.config
+    end
+  end
+
+  test "failed downloads and withdrawn versions show the cause and leave no installation", c do
+    configure!(c)
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    render_async(view)
+    view |> element("#browse-marketplace") |> render_click()
+    render_async(view)
+
+    for {reply, message} <- [
+          {"401", "HTTP 401"},
+          {"403", "HTTP 403"},
+          {"404", "no longer available"},
+          {"digest", "SHA-256 digest"}
+        ] do
+      File.write!(Path.join(c.dir, "install-error"), reply)
+      view |> element("#marketplace-plugins button", "Install") |> render_click()
+      render_async(view)
+      assert has_element?(view, "#marketplace-error", message)
+      refute has_element?(view, "#marketplace-plugins", "Installed")
+      refute File.exists?(Path.join(c.root, "installations.json"))
+    end
+  end
+
   defp requests!(c, count) do
     requests =
       Enum.map(1..count, fn index ->
@@ -254,9 +309,17 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
         def do_GET(self):
             with log_path.open('a') as log: log.write(json.dumps({'path':self.path})+'\\n')
             path=urllib.parse.urlsplit(self.path).path
+            failure=(directory/'install-error')
+            if path.endswith('/resolve') and failure.exists() and failure.read_text().isdigit():
+                self.send_error(int(failure.read_text()))
+                return
             if '/artifacts/' in path:
                 if (directory/'break-refresh').exists(): (root/'requests.json').write_text('{')
                 body=(directory/'artifact.tgz').read_bytes()
+                if failure.exists() and failure.read_text() == 'digest': body=b'changed package'
+            elif path.endswith('/catalog'):
+                item=json.loads((directory/'release.json').read_bytes())
+                body=json.dumps({'data':[dict(item,name='Example tools')],'next_cursor':None}).encode()
             else:
                 body=(directory/'release.json').read_bytes()
             self.send_response(200)

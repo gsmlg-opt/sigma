@@ -708,6 +708,35 @@ defmodule Sigma.Session.ConfigManager do
     transaction(fn -> load_json(@settings_file, %{})["plugins"] end)
   end
 
+  def set_plugin_marketplace(url, credential_id)
+      when is_binary(url) and is_binary(credential_id) do
+    url = url |> String.trim() |> String.trim_trailing("/")
+
+    transaction(fn ->
+      with {:ok, %URI{scheme: scheme, host: host, userinfo: nil, query: nil, fragment: nil}}
+           when scheme in ["http", "https"] and is_binary(host) and host != "" <- URI.new(url),
+           true <- credential_id == "" or credential_available?(credential_id) do
+        settings = load_json(@settings_file, %{})
+        old = settings["plugins"] || %{}
+        # Preserve manually configured headers only for their original endpoint.
+        config = if old["registryUrl"] == url, do: old, else: Map.take(old, ["requestsRoot"])
+
+        config =
+          config
+          |> Map.put("registryUrl", url)
+          |> Map.put("credentialId", credential_id)
+
+        :ok = save_json(@settings_file, Map.put(settings, "plugins", config))
+        Sigma.Session.ConfigEvents.broadcast()
+        :ok
+      else
+        _ -> {:error, :invalid_marketplace}
+      end
+    end)
+  end
+
+  def set_plugin_marketplace(_, _), do: {:error, :invalid_marketplace}
+
   def save_mcp_config(config) do
     transaction(fn ->
       servers =

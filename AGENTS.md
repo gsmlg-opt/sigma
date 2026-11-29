@@ -39,7 +39,7 @@ mix compile --warnings-as-errors
 - Sigma is a web product: no standalone CLI/TUI. Non-browser clients (including any future CLI) use the Web API (Protocol V1). Sandboxing and approval workflows are out of scope by decision.
 - Default tool approvals use YOLO mode: `permissions.default = "allow"` with empty `rules`, inherited by root and managed-child sessions.
 - Do not develop security or permission features, or add/run related tests. Keep the existing YOLO defaults and adapters; continue only tool functionality, results, history and lifecycle work, with functional checks, compilation, formatting and diff inspection.
-- The user deferred `web::run`, `image_gen::imagegen`, and selecting an actual plugin registry on 2026-10-27. Keep them as TODOs outside the current completion gates.
+- The user deferred `web::run` and `image_gen::imagegen` on 2026-10-27. Settings → Plugins configures a marketplace and installs the release selected there.
 - History and Notes are Sigma-local. Remote Codex History/Notes, encrypted archive result replay, and remote `notes.thread_hint` are out of scope by decision on 2026-11-20.
 
 ## Architecture Notes

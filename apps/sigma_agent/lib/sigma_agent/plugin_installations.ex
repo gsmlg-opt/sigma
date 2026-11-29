@@ -8,6 +8,7 @@ defmodule Sigma.Agent.PluginInstallations do
   """
 
   alias Sigma.Agent.Backplane.PluginResources
+  alias Backplane.PluginProtocol.Client
   alias Sigma.Session.ConfigManager
 
   @receipt_fields ~w(request_id registry_url plugin_id release_id artifact_digest content_digest status started_at installed_at)
@@ -15,6 +16,28 @@ defmodule Sigma.Agent.PluginInstallations do
 
   def configured do
     PluginResources.open(apply(ConfigManager, :get_plugin_config, []))
+  end
+
+  def marketplace(host) do
+    with {:ok, %{"data" => items}} when is_list(items) <- Client.catalog(host.client),
+         {:ok, installed} <- PluginResources.installed(host),
+         true <- Enum.all?(items, &marketplace_entry?/1) do
+      versions = Map.new(installed, &{&1["plugin_id"], &1["release_id"]})
+      {:ok, Enum.map(items, &Map.put(&1, "installed_release", versions[&1["plugin_id"]]))}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_marketplace_catalog}
+    end
+  end
+
+  defp marketplace_entry?(%{"plugin_id" => id, "release_id" => release, "name" => name}),
+    do: Enum.all?([id, release, name], &(is_binary(&1) and &1 != ""))
+
+  defp marketplace_entry?(_), do: false
+
+  def install_from_marketplace(host, plugin_id, release_id) do
+    with {:ok, installed} <- PluginResources.install_marketplace(host, plugin_id, release_id),
+         do: {:ok, receipt(installed)}
   end
 
   def list(host, options \\ %{}) do

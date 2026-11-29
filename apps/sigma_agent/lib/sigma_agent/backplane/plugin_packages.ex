@@ -7,6 +7,29 @@ defmodule Sigma.Agent.Backplane.PluginPackages do
   alias Backplane.PluginProtocol.{Archive, Client}
   alias Sigma.Agent.Backplane.Store.FileSystem
 
+  def install_marketplace(root, client, plugin_id, release_id) do
+    with {:ok, items} <- installed(root, client.base_url) do
+      current = Enum.find(items, &(&1["plugin_id"] == plugin_id))
+
+      if current && current["release_id"] == release_id do
+        {:ok, current}
+      else
+        identity = [client.base_url, plugin_id, release_id, current && current["request_id"]]
+
+        install(root, client, %{
+          "id" => "marketplace-" <> Archive.digest(Formata.JSON.encode!(identity)),
+          "release_id" => release_id,
+          "registry_url" => client.base_url,
+          "arguments" => %{
+            "tool_type" => "plugin",
+            "action_type" => "install",
+            "tool_id" => plugin_id
+          }
+        })
+      end
+    end
+  end
+
   def install(root, client, request) do
     with {:ok, records} <- load(root) do
       case Enum.find(records, &(&1["request_id"] == request["id"])) do
@@ -51,10 +74,12 @@ defmodule Sigma.Agent.Backplane.PluginPackages do
   defp prepare(root, client, request, records) do
     with %{"tool_type" => "plugin", "action_type" => "install", "tool_id" => id} <-
            request["arguments"],
-         {:ok, descriptor} <- Client.resolve(client, plugin_id: id),
+         selected = request["release_id"],
+         {:ok, descriptor} <- Client.resolve(client, plugin_id: id, release_id: selected),
          %{"plugin_id" => ^id, "release_id" => release, "artifact_digest" => digest} <-
            descriptor,
          true <- is_binary(release) and release != "",
+         true <- is_nil(selected) or release == selected,
          {:ok, package} <- Client.download(client, digest),
          {:ok, canonical} <- Archive.pack(package.files, modes: package.modes) do
       record = %{

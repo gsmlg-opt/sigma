@@ -37,6 +37,8 @@ defmodule Sigma.Web.PluginsSettingsComponent do
         <.dm_btn id="plugins-refresh" phx-click="refresh_plugins" phx-target={@myself} variant="outline" disabled={@loading}>Refresh</.dm_btn>
       </div>
 
+      <.live_component module={Sigma.Web.PluginMarketplaceComponent} id="plugin-marketplace" config_revision={@page && @page["revision"]} />
+
       <p :if={@notice} role="status" class="text-on-surface-variant">{@notice}</p>
       <p :if={@error} id="plugins-error" role="alert" class="text-error">{@error}</p>
       <p :if={@loading} role="status">Loading plugin requests…</p>
