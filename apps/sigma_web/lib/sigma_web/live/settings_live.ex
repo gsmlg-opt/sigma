@@ -162,6 +162,7 @@ defmodule Sigma.Web.SettingsLive do
               <.settings_async_result :let={data} assign={@settings_data}>
                 <.render_providers
                   providers={data.providers}
+                  title_config={data.title_config}
                   credentials={data.credentials}
                   form={@provider_form}
                   deleting_provider={@deleting_provider}
@@ -346,6 +347,13 @@ defmodule Sigma.Web.SettingsLive do
 
     ~H"""
     <div class="space-y-6">
+      <form id="session-titles-settings" phx-submit="save_session_titles" class="space-y-3 rounded-xl border border-outline-variant p-4">
+        <h2 class="text-lg font-semibold">Automatic session titles</h2>
+        <.dm_select name="titles[enabled]" value={to_string(@title_config["enabled"] == true)} label="Automatic titles" options={[{"true", "Enabled"}, {"false", "Disabled"}]} />
+        <.dm_select name="titles[provider_id]" value={@title_config["provider_id"] || ""} label="Backplane connection" options={[{"", "Select a Backplane connection"} | Enum.filter(@providers, &(&1.provider["kind"] == "backplane")) |> Enum.map(&{&1.id, &1.provider["name"] || &1.id})]} />
+        <.dm_input name="titles[endpoint]" value={@title_config["endpoint"] || ""} label="Named endpoint (optional)" />
+        <.dm_btn type="submit" variant="primary" size="sm">Save title settings</.dm_btn>
+      </form>
       <div class="flex justify-between items-center text-on-surface">
         <h2 class="text-2xl font-bold font-display">AI Providers</h2>
         <.dm_btn
@@ -514,9 +522,11 @@ defmodule Sigma.Web.SettingsLive do
     """
   end
 
+  defp provider_reference_label(:titles), do: "Title service"
   defp provider_reference_label(:model), do: "Model"
   defp provider_reference_label(:mcp), do: "MCP server"
   defp provider_reference_label(:skills), do: "Skill source"
+  defp provider_reference_path(:titles), do: ~p"/settings/providers"
   defp provider_reference_path(:model), do: ~p"/settings/models"
   defp provider_reference_path(:mcp), do: ~p"/settings/mcp"
   defp provider_reference_path(:skills), do: ~p"/settings/skills"
@@ -1513,6 +1523,28 @@ defmodule Sigma.Web.SettingsLive do
   # Handlers
 
   @impl true
+  def handle_event("save_session_titles", %{"titles" => titles}, socket) do
+    titles = Map.put(titles, "enabled", titles["enabled"] == "true")
+
+    case titles["enabled"] do
+      true ->
+        case Providers.resolve_service(titles["provider_id"], :titles,
+               endpoint: titles["endpoint"]
+             ) do
+          {:ok, _service} ->
+            save_title_settings(titles, socket)
+
+          {:error, _reason} ->
+            {:noreply,
+             put_flash(socket, :error, "Select an available Backplane connection and endpoint.")}
+        end
+
+      false ->
+        save_title_settings(titles, socket)
+    end
+  end
+
+  @impl true
   def handle_event("theme_changed", %{"theme" => theme}, socket) do
     Sigma.Session.ConfigManager.set_theme(theme)
     {:noreply, assign(socket, :theme, Sigma.Session.ConfigManager.get_theme())}
@@ -1943,6 +1975,7 @@ defmodule Sigma.Web.SettingsLive do
 
     %{
       providers: provider_rows(config["providers"]),
+      title_config: config["session_titles"] || %{},
       credentials: config["credentials"] || %{}
     }
   end
@@ -2720,4 +2753,17 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp mcp_server_summary(_server), do: "Unavailable configuration"
+
+  defp save_title_settings(titles, socket) do
+    config = ConfigManager.get_config() |> Map.put("session_titles", titles)
+
+    case ConfigManager.save_config(config) do
+      {:ok, _config} ->
+        {:noreply,
+         socket |> reload_current_settings_data() |> put_flash(:info, "Title settings saved.")}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, "Unable to save title settings.")}
+    end
+  end
 end

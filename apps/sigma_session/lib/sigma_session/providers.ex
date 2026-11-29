@@ -2,7 +2,9 @@ defmodule Sigma.Session.Providers do
   @moduledoc "Resolve explicitly configured shared connections for each service."
   alias Sigma.Session.ConfigManager
 
-  def resolve_service(provider_id, service) when service in [:mcp, :skills] do
+  def resolve_service(provider_id, service, opts \\ [])
+
+  def resolve_service(provider_id, service, opts) when service in [:mcp, :skills, :titles] do
     ConfigManager.transaction(fn ->
       case ConfigManager.get_config()["providers"][provider_id] do
         %{"kind" => "backplane"} = provider ->
@@ -10,7 +12,7 @@ defmodule Sigma.Session.Providers do
           credential_id = provider["credential_id"] || ""
 
           cond do
-            not valid_origin?(origin) ->
+            not valid_origin?(origin) or not valid_endpoint?(service, opts[:endpoint]) ->
               {:error, :invalid_service_origin}
 
             (service != :skills or credential_id != "") and
@@ -24,7 +26,7 @@ defmodule Sigma.Session.Providers do
                  kind: "backplane",
                  service: service,
                  origin: origin,
-                 url: if(service == :mcp, do: origin <> "/mcp", else: origin),
+                 url: service_url(origin, service, opts[:endpoint]),
                  credential_id: credential_id,
                  credential_supplier: ConfigManager.credential_supplier(credential_id),
                  auth_type: "bearer",
@@ -40,6 +42,20 @@ defmodule Sigma.Session.Providers do
       end
     end)
   end
+
+  defp service_url(origin, :mcp, _endpoint), do: origin <> "/mcp"
+  defp service_url(origin, :skills, _endpoint), do: origin
+
+  defp service_url(origin, :titles, endpoint) when endpoint in [nil, ""],
+    do: origin <> "/api/llm/titles"
+
+  defp service_url(origin, :titles, endpoint),
+    do: origin <> "/endpoints/" <> endpoint <> "/api/llm/titles"
+
+  defp valid_endpoint?(:titles, endpoint) when endpoint not in [nil, ""],
+    do: is_binary(endpoint) and Regex.match?(~r/^[a-z0-9][a-z0-9_-]{0,62}$/, endpoint)
+
+  defp valid_endpoint?(_service, _endpoint), do: true
 
   def valid_http_url?(url) when is_binary(url) do
     uri = URI.parse(url)

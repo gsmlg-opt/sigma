@@ -6,6 +6,56 @@ defmodule Sigma.Session.SessionFiles do
   alias Sigma.Session.Log
   alias Sigma.Session.Storage.JsonlFile
 
+  alias Sigma.Session.SessionFiles.MutationServer
+
+  def create(dir, id, metadata, cwd, opts \\ []),
+    do:
+      mutate(fn ->
+        create_inside(dir, id, Sigma.Session.Titles.initialize(metadata), cwd, opts)
+      end)
+
+  def rename(dir, old_id, new_id),
+    do:
+      mutate(fn -> invalidate_then(dir, old_id, fn -> rename_inside(dir, old_id, new_id) end) end)
+
+  def delete(dir, id),
+    do: mutate(fn -> invalidate_then(dir, id, fn -> delete_inside(dir, id) end) end)
+
+  def fork(dir, source, target, message_id, opts \\ []),
+    do: mutate(fn -> fork_inside(dir, source, target, message_id, opts) end)
+
+  def adopt(source, target, id, cwd, opts \\ []),
+    do:
+      mutate(fn ->
+        invalidate_then(source, id, fn -> adopt_inside(source, target, id, cwd, opts) end)
+      end)
+
+  def update_metadata(dir, id, updates, opts \\ []) do
+    mutate(fn ->
+      if is_map(updates) and (Map.has_key?(updates, "title") or Map.has_key?(updates, :title)) do
+        Sigma.Session.Titles.manual_inside(
+          dir,
+          id,
+          updates["title"] || updates[:title],
+          updates,
+          opts
+        )
+      else
+        update_metadata_inside(dir, id, updates, opts)
+      end
+    end)
+  end
+
+  defp mutate(fun), do: MutationServer.run(fun)
+
+  defp invalidate_then(dir, id, fun) do
+    case Sigma.Session.Titles.invalidate_inside(dir, id) do
+      :ok -> fun.()
+      {:error, :enoent} -> fun.()
+      error -> error
+    end
+  end
+
   def valid_session_id?(id) when is_binary(id) do
     id != "" and id not in [".", ".."] and Path.type(id) == :relative and
       Path.basename(id) == id and not String.contains?(id, ["/", "\\", <<0>>])
@@ -18,9 +68,9 @@ defmodule Sigma.Session.SessionFiles do
   def meta_path(sessions_dir, id), do: safe_path(sessions_dir, id, ".meta.json")
 
   @doc "Creates a new journal and sidecar without overwriting an existing session."
-  def create(sessions_dir, id, metadata, cwd, opts \\ [])
+  def create_inside(sessions_dir, id, metadata, cwd, opts \\ [])
 
-  def create(sessions_dir, id, metadata, cwd, opts)
+  def create_inside(sessions_dir, id, metadata, cwd, opts)
       when is_map(metadata) and is_binary(cwd) and cwd != "" do
     with {:ok, target_jsonl_path} <- jsonl_path(sessions_dir, id),
          {:ok, target_meta_path} <- meta_path(sessions_dir, id),
@@ -39,10 +89,10 @@ defmodule Sigma.Session.SessionFiles do
     end
   end
 
-  def create(_sessions_dir, _id, _metadata, _cwd, _opts),
+  def create_inside(_sessions_dir, _id, _metadata, _cwd, _opts),
     do: {:error, :invalid_session_metadata}
 
-  def rename(sessions_dir, old_id, new_id) do
+  def rename_inside(sessions_dir, old_id, new_id) do
     with {:ok, old_jsonl_path} <- jsonl_path(sessions_dir, old_id),
          {:ok, new_jsonl_path} <- jsonl_path(sessions_dir, new_id),
          {:ok, old_meta_path} <- meta_path(sessions_dir, old_id),
@@ -67,7 +117,7 @@ defmodule Sigma.Session.SessionFiles do
     end
   end
 
-  def delete(sessions_dir, id) do
+  def delete_inside(sessions_dir, id) do
     with {:ok, jsonl_path} <- jsonl_path(sessions_dir, id),
          {:ok, meta_path} <- meta_path(sessions_dir, id),
          :ok <- rm_optional(jsonl_path),
@@ -78,7 +128,7 @@ defmodule Sigma.Session.SessionFiles do
     end
   end
 
-  def fork(sessions_dir, source_id, target_id, message_id, opts \\ []) do
+  def fork_inside(sessions_dir, source_id, target_id, message_id, opts \\ []) do
     with {:ok, source_jsonl_path} <- jsonl_path(sessions_dir, source_id),
          {:ok, target_jsonl_path} <- jsonl_path(sessions_dir, target_id),
          {:ok, source_meta_path} <- meta_path(sessions_dir, source_id),
@@ -112,7 +162,7 @@ defmodule Sigma.Session.SessionFiles do
   preserved with only `cwd` replaced, and cross-directory publication rolls
   back if source cleanup cannot complete.
   """
-  def adopt(source_sessions_dir, target_sessions_dir, id, replacement_cwd, opts \\ []) do
+  def adopt_inside(source_sessions_dir, target_sessions_dir, id, replacement_cwd, opts \\ []) do
     replacement_cwd = Path.expand(replacement_cwd)
 
     with true <- File.dir?(replacement_cwd),
@@ -147,9 +197,9 @@ defmodule Sigma.Session.SessionFiles do
   @doc """
   Safely updates sidecar metadata without changing session logs or IDs.
   """
-  def update_metadata(sessions_dir, id, updates, opts \\ [])
+  def update_metadata_inside(sessions_dir, id, updates, opts \\ [])
 
-  def update_metadata(sessions_dir, id, updates, opts)
+  def update_metadata_inside(sessions_dir, id, updates, opts)
       when is_binary(sessions_dir) and is_map(updates) do
     with {:ok, meta_path} <- meta_path(sessions_dir, id),
          {:ok, jsonl_path} <- jsonl_path(sessions_dir, id),
@@ -162,7 +212,8 @@ defmodule Sigma.Session.SessionFiles do
     end
   end
 
-  def update_metadata(_sessions_dir, _id, _updates, _opts), do: {:error, :invalid_arguments}
+  def update_metadata_inside(_sessions_dir, _id, _updates, _opts),
+    do: {:error, :invalid_arguments}
 
   # Reserve the destination directory before rename so an existing or raced
   # destination is never replaced. Root-file publication remains responsible
@@ -737,33 +788,23 @@ defmodule Sigma.Session.SessionFiles do
     end
   end
 
-  defp write_fork_metadata(%{exists?: false}, target_meta_path, opts) do
-    case fork_metadata_updates(opts) do
-      updates when map_size(updates) == 0 ->
-        with :ok <- run_operation_hook(:before_meta_publish, %{target: target_meta_path}) do
-          ensure_absent(target_meta_path)
-        end
+  defp write_fork_metadata(metadata, target_meta_path, opts) do
+    data = Map.merge(metadata.data || %{}, fork_metadata_updates(opts))
+    title = data["title"]
 
-      updates ->
-        write_file_no_overwrite(
-          target_meta_path,
-          Formata.JSON.encode!(updates, pretty: true),
-          :before_meta_publish
-        )
-    end
-  end
+    state =
+      Sigma.Session.Titles.initial_state(
+        title,
+        if(Keyword.has_key?(opts, :title), do: "manual", else: "legacy")
+      )
 
-  defp write_fork_metadata(%{data: data, raw: raw}, target_meta_path, opts) do
-    updates = fork_metadata_updates(opts)
+    data = Map.put(data, "title_state", state)
 
-    content =
-      if map_size(updates) == 0 do
-        raw
-      else
-        Formata.JSON.encode!(Map.merge(data || %{}, updates), pretty: true)
-      end
-
-    write_file_no_overwrite(target_meta_path, content, :before_meta_publish)
+    write_file_no_overwrite(
+      target_meta_path,
+      Formata.JSON.encode!(data, pretty: true),
+      :before_meta_publish
+    )
   end
 
   defp fork_metadata_updates(opts) do

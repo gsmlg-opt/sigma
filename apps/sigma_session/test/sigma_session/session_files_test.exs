@@ -36,7 +36,10 @@ defmodule Sigma.Session.SessionFilesTest do
                model: {"anthropic", "opus"}
              )
 
-    assert read_meta!(tmp_dir, "new") == %{
+    assert %{"source" => "provisional", "generation" => %{"status" => "idle"}} =
+             read_meta!(tmp_dir, "new")["title_state"]
+
+    assert Map.delete(read_meta!(tmp_dir, "new"), "title_state") == %{
              "cwd" => "/tmp/project",
              "branch" => "main",
              "worktree" => false,
@@ -622,7 +625,10 @@ defmodule Sigma.Session.SessionFilesTest do
 
     assert {:ok, _new_log_session_id} = SessionFiles.fork(tmp_dir, "source", "target", :all)
 
-    assert read_meta!(tmp_dir, "target") == metadata
+    assert %{"source" => "provisional", "auto_attempted" => false} =
+             read_meta!(tmp_dir, "target")["title_state"]
+
+    assert Map.delete(read_meta!(tmp_dir, "target"), "title_state") == metadata
 
     assert {:ok, entries} = JsonlFile.read(jsonl_path(tmp_dir, "target"))
 
@@ -702,7 +708,10 @@ defmodule Sigma.Session.SessionFilesTest do
     assert {:ok, _new_log_session_id} =
              SessionFiles.fork(tmp_dir, "source", "target", :all, rewrite_cwd: "/tmp/project")
 
-    assert read_meta!(tmp_dir, "target") == %{metadata | "cwd" => "/tmp/project"}
+    assert Map.delete(read_meta!(tmp_dir, "target"), "title_state") == %{
+             metadata
+             | "cwd" => "/tmp/project"
+           }
 
     assert {:ok, entries} = JsonlFile.read(jsonl_path(tmp_dir, "target"))
     assert [%{"type" => "session", "cwd" => "/tmp/project"} | _branch] = entries
@@ -717,7 +726,10 @@ defmodule Sigma.Session.SessionFilesTest do
     assert {:ok, _new_log_session_id} =
              SessionFiles.fork(tmp_dir, "source", "target", :all, title: "Investigate parser")
 
-    assert read_meta!(tmp_dir, "target") == %{
+    assert %{"source" => "manual", "auto_attempted" => false} =
+             read_meta!(tmp_dir, "target")["title_state"]
+
+    assert Map.delete(read_meta!(tmp_dir, "target"), "title_state") == %{
              "cwd" => "/tmp/project",
              "branch" => "main",
              "title" => "Investigate parser"
@@ -854,7 +866,9 @@ defmodule Sigma.Session.SessionFilesTest do
 
     assert :ok = SessionFiles.update_metadata(tmp_dir, "test-update", %{"title" => "New Title"})
 
-    assert read_meta!(tmp_dir, "test-update") == %{
+    assert %{"source" => "manual"} = read_meta!(tmp_dir, "test-update")["title_state"]
+
+    assert Map.delete(read_meta!(tmp_dir, "test-update"), "title_state") == %{
              "cwd" => "/path/to/project",
              "title" => "New Title",
              "branch" => "main"
@@ -868,7 +882,9 @@ defmodule Sigma.Session.SessionFilesTest do
     assert :ok =
              SessionFiles.update_metadata(tmp_dir, "missing-meta", %{"title" => "Created Title"})
 
-    assert read_meta!(tmp_dir, "missing-meta") == %{
+    assert %{"source" => "manual"} = read_meta!(tmp_dir, "missing-meta")["title_state"]
+
+    assert Map.delete(read_meta!(tmp_dir, "missing-meta"), "title_state") == %{
              "title" => "Created Title"
            }
   end

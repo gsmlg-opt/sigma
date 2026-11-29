@@ -38,6 +38,7 @@ The initial command and event sets are available from
 Protocol V1 remains envelope version `1`. Session snapshots advertise the
 server's closed capability set in `capabilities`:
 
+- `session_titles.v1`
 - `metrics.v1`
 - `skills.v1`
 - `subagents.v1`
@@ -50,6 +51,24 @@ server's closed capability set in `capabilities`:
 - `provider_hosted.v1`
 - `provider_hosted.pages.v1`
 - `plugins.install.v1`
+
+`session_titles.v1` adds `title`, `titleSource`, `titleRevision` and
+`titleIncarnation` to session snapshots and delivers `session.title.changed`
+with `sessionId` and those fields after durable publication. Titles use their
+own revision independently of conversation appends. Relays discard older title
+revisions. Clients should do the same within the same incarnation. WebSocket
+and stdio use the shared relay. Legacy subscriptions receive their existing
+event set and filtered title events consume no cursor.
+
+Automatic titles use the explicitly selected Backplane connection under
+Settings → Providers → Automatic session titles. The optional named endpoint
+uses the same `POST /endpoints/:name/api/llm/titles` contract as Backplane.
+Only the first eligible persisted real user message of a new session can claim
+an automatic attempt. A disabled, missing or unavailable title connection consumes
+that opportunity without HTTP. Enabling it later cannot rename an already-started
+conversation. Reads and recovery do not call the model. Existing
+sessions retain their legacy titles. Manual names, including confirmation of
+an existing name, supersede pending automatic results.
 
 Clients put capabilities they require in `requiredCapabilities` on
 `subscription.attach` (and may assert them on `session.status`). The attach

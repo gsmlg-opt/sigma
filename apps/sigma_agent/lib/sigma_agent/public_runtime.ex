@@ -521,6 +521,7 @@ defmodule Sigma.Agent.PublicRuntime do
          {:ok, agent} <- running_agent(command, context),
          {:ok, _subscription_id, _cursor, _turn_snapshot, _session_snapshot, event} <-
            ProtocolSubscription.attach_snapshot(agent, command.session_id, sink,
+             title_directory: sessions_dir,
              max_sink_queue: context[:max_subscriber_queue] || 256,
              capabilities: capabilities,
              snapshot_loader: fn ->
@@ -967,6 +968,22 @@ defmodule Sigma.Agent.PublicRuntime do
              questions: "questions.v1" in capabilities,
              selected_journal: "provider_hosted.pages.v1" in capabilities
            ) do
+      snapshot =
+        if "session_titles.v1" in capabilities do
+          case apply(Sigma.Session.Titles, :read, [Path.dirname(storage_path), session_id]) do
+            {:ok, metadata} ->
+              Map.put(snapshot, :session_title, apply(Sigma.Session.Titles, :public, [metadata]))
+
+            {:error, :enoent} ->
+              snapshot
+
+            {:error, reason} ->
+              throw({:session_title_read_failed, reason})
+          end
+        else
+          snapshot
+        end
+
       agent = Runtime.lookup(repo_path, session_id, :agent)
 
       if async_capable?(capabilities) and is_pid(agent) do

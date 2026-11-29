@@ -11,6 +11,7 @@ defmodule Sigma.Web.RepositoryLive do
     case fetch_registered_repo(encoded_repository) do
       {:ok, workdir, _repo} ->
         sessions_dir = get_sessions_dir(workdir)
+        if connected?(socket), do: Sigma.Session.Titles.subscribe(sessions_dir)
 
         {:ok, sessions} = Sigma.Session.Log.list_session_summaries(sessions_dir)
 
@@ -29,6 +30,14 @@ defmodule Sigma.Web.RepositoryLive do
 
       {:error, :unknown_repository} ->
         {:ok, redirect_unknown_repository(socket)}
+    end
+  end
+
+  @impl true
+  def handle_info({:session_title_updated, _title}, socket) do
+    case Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir) do
+      {:ok, sessions} -> {:noreply, assign(socket, :sessions, sessions)}
+      {:error, _} -> {:noreply, socket}
     end
   end
 
@@ -339,9 +348,6 @@ defmodule Sigma.Web.RepositoryLive do
       raw_title = Map.get(params, "title") || Map.get(params, "value") || ""
       new_title = raw_title |> String.trim() |> String.slice(0, 120)
 
-      session = Enum.find(socket.assigns.sessions, &(&1.session_id == id))
-      current_title = (session && session.title) || id
-
       cond do
         not SessionFiles.valid_session_id?(id) ->
           {:noreply,
@@ -349,11 +355,11 @@ defmodule Sigma.Web.RepositoryLive do
            |> assign(renaming_session: nil, renaming_title: nil)
            |> put_flash(:error, OperationError.message(:invalid_session_id))}
 
-        new_title == "" or new_title == current_title ->
+        new_title == "" ->
           {:noreply, assign(socket, renaming_session: nil, renaming_title: nil)}
 
         true ->
-          case SessionFiles.update_metadata(socket.assigns.sessions_dir, id, %{"title" => new_title}) do
+          case Sigma.Session.Titles.set_manual(socket.assigns.sessions_dir, id, new_title) do
             :ok ->
               {:ok, fresh_sessions} =
                 Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)

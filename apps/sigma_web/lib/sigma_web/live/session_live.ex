@@ -70,6 +70,7 @@ defmodule Sigma.Web.SessionLive do
     log_session_id = Sigma.Logs.session_key(repo_key, session_id)
 
     if connected?(socket) do
+      Sigma.Session.Titles.subscribe(sessions_dir)
       ConfigEvents.subscribe()
       Phoenix.PubSub.subscribe(Sigma.Web.PubSub, logs_topic(repo_key, session_id))
       Sigma.Logs.start_session(log_session_id)
@@ -3106,11 +3107,7 @@ defmodule Sigma.Web.SessionLive do
     if new_name == "" do
       {:noreply, socket}
     else
-      case Sigma.Session.SessionFiles.update_metadata(
-             socket.assigns.sessions_dir,
-             old_id,
-             %{"title" => new_name}
-           ) do
+      case Sigma.Session.Titles.set_manual(socket.assigns.sessions_dir, old_id, new_name) do
         :ok ->
           {:ok, sessions} =
             Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
@@ -4061,7 +4058,18 @@ defmodule Sigma.Web.SessionLive do
         prompt_admission(socket, submit_prompt(socket, prompt, delivery))
 
       {:ok, expanded_prompt} ->
-        prompt_admission(socket, submit_prompt(socket, expanded_prompt))
+        {content, resources} =
+          case expanded_prompt do
+            %{content: content, prepared_resources: resources} -> {content, resources}
+            content -> {content, []}
+          end
+
+        options = [
+          prepared_resources: resources,
+          original_user_text: Sigma.Session.Titles.truncate(prompt)
+        ]
+
+        prompt_admission(socket, submit_prompt(socket, content, {"prompt.submit", %{}}, options))
 
       {:error, reason} ->
         {:rejected, put_flash(socket, :error, reason)}
@@ -4110,6 +4118,14 @@ defmodule Sigma.Web.SessionLive do
 
   defp prompt_admission(socket, {:rejected, reason}) do
     {:rejected, put_flash(socket, :error, "Prompt rejected: #{inspect(reason)}")}
+  end
+
+  @impl true
+  def handle_info({:session_title_updated, _title}, socket) do
+    case Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir) do
+      {:ok, sessions} -> {:noreply, assign(socket, :sessions, sessions)}
+      {:error, _} -> {:noreply, socket}
+    end
   end
 
   @impl true

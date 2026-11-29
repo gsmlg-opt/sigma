@@ -82,8 +82,15 @@ defmodule Sigma.Session.Writer do
 
   @doc "Checks out a persisted branch boundary without rewriting journal history."
   def checkout(writer, checkpoint_entry_id, expected_leaf_id) do
-    GenServer.call(writer, {:checkout, checkpoint_entry_id, expected_leaf_id}, :infinity)
+    Sigma.Session.SessionFiles.MutationServer.run(fn ->
+      case GenServer.call(writer, {:checkout, checkpoint_entry_id, expected_leaf_id}, :infinity) do
+        :ok -> Sigma.Session.Titles.branch_changed_inside(writer)
+        error -> error
+      end
+    end)
   end
+
+  def storage_identity(writer), do: GenServer.call(writer, :storage_identity, :infinity)
 
   @impl true
   def init(opts) do
@@ -152,6 +159,12 @@ defmodule Sigma.Session.Writer do
 
     {:reply, result, state}
   end
+
+  def handle_call(:storage_identity, _from, state),
+    do:
+      {:reply,
+       %{path: state.storage_id, session_id: state.session_id, storage_mod: state.storage_mod},
+       state}
 
   def handle_call(:selected_journal, _from, state) do
     {:reply, read_selected_journal(state), state}

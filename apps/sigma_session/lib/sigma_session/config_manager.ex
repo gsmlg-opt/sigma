@@ -126,7 +126,8 @@ defmodule Sigma.Session.ConfigManager do
         "load_global_skills" => settings["loadGlobalSkills"] != false,
         "permissions" => permission_settings(settings),
         "credentials" => credentials,
-        "providers" => providers
+        "providers" => providers,
+        "session_titles" => settings["sessionTitles"] || %{}
       }
     end)
   end
@@ -147,6 +148,7 @@ defmodule Sigma.Session.ConfigManager do
 
       settings =
         Map.merge(existing_settings, %{
+          "sessionTitles" => config["session_titles"] || %{},
           "defaultProvider" => config["active_provider_id"],
           "defaultModel" =>
             config["default_model_id"] || (active_provider && active_provider["model"]) || "",
@@ -345,7 +347,12 @@ defmodule Sigma.Session.ConfigManager do
     skill_refs =
       for source <- skill_sources(), source.provider_id == id, do: {:skills, source.source_id}
 
-    model_refs ++ mcp_refs ++ skill_refs
+    title_refs =
+      if get_in(config, ["session_titles", "provider_id"]) == id,
+        do: [{:titles, "Automatic session titles"}],
+        else: []
+
+    model_refs ++ mcp_refs ++ skill_refs ++ title_refs
   end
 
   def set_active_provider(id) do
@@ -958,7 +965,10 @@ defmodule Sigma.Session.ConfigManager do
   end
 
   defp rename_legacy_sessions_dir!(old_dir, new_dir) do
-    case File.rename(old_dir, new_dir) do
+    case Sigma.Session.SessionFiles.MutationServer.run(fn ->
+           Sigma.Session.Titles.invalidate_directory_inside(old_dir)
+           File.rename(old_dir, new_dir)
+         end) do
       :ok ->
         :ok
 

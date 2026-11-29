@@ -213,6 +213,7 @@ defmodule Sigma.Ai.HTTP do
         http_version: :http1,
         error_mode: :structured,
         redirect: :manual,
+        http2_unprocessed_retry: request.http2_unprocessed_retry,
         decode_body: true,
         signal: controller,
         connect_timeout: min(timeout, 30_000),
@@ -222,7 +223,7 @@ defmodule Sigma.Ai.HTTP do
 
     promise = HTTP.fetch(request.url, options)
 
-    case HTTP.Promise.await(promise, timeout) do
+    case await_response(promise, request) do
       %HTTP.Response{} = response ->
         {:ok,
          %{
@@ -239,6 +240,35 @@ defmodule Sigma.Ai.HTTP do
     end
   catch
     :exit, reason -> {:error, %TransportError{reason: {:exit, reason}}}
+  end
+
+  defp await_response(promise, %{cancellation_message: nil, receive_timeout: timeout}),
+    do: HTTP.Promise.await(promise, timeout)
+
+  defp await_response(promise, request) do
+    deadline = System.monotonic_time(:millisecond) + request.receive_timeout
+    await_cancellable_response(promise, request.cancellation_message, deadline)
+  end
+
+  defp await_cancellable_response(promise, cancellation_message, deadline) do
+    receive do
+      ^cancellation_message -> {:error, :cancelled}
+    after
+      0 ->
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        if remaining <= 0 do
+          {:error, :timeout}
+        else
+          case HTTP.Promise.await(promise, min(remaining, 25)) do
+            {:error, :await_timeout} ->
+              await_cancellable_response(promise, cancellation_message, deadline)
+
+            result ->
+              result
+          end
+        end
+    end
   end
 
   defp attach_stream(%{raw: %HTTP.Response{body: stream}} = response) when is_pid(stream) do
@@ -315,6 +345,8 @@ defmodule Sigma.Ai.HTTP do
       headers: merge_headers(Keyword.get(opts, :headers, []), headers),
       body: body,
       receive_timeout: Keyword.get(opts, :receive_timeout, 15_000),
+      cancellation_message: Keyword.get(opts, :cancellation_message),
+      http2_unprocessed_retry: Keyword.get(opts, :http2_unprocessed_retry, true),
       decode_json: Keyword.get(opts, :decode_json, true)
     }
   end

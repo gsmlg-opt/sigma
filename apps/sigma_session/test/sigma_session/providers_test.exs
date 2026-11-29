@@ -36,6 +36,22 @@ defmodule Sigma.Session.ProvidersTest do
     :ok
   end
 
+  test "title service resolves the chosen endpoint and reads rotated credentials at request time",
+       %{tmp_dir: directory} do
+    assert {:ok, service} = Providers.resolve_service("bp", :titles)
+    assert service.url == "https://bp.test/api/llm/titles"
+    assert {:ok, named} = Providers.resolve_service("bp", :titles, endpoint: "agent-private")
+    assert named.url == "https://bp.test/endpoints/agent-private/api/llm/titles"
+
+    File.write!(
+      Path.join(directory, "auth.json"),
+      Formata.JSON.encode!(%{"key" => %{"type" => "api_key", "key" => "rotated-key"}})
+    )
+
+    assert Providers.auth_headers(service) == %{"authorization" => "Bearer rotated-key"}
+    assert Providers.auth_headers(named) == %{"authorization" => "Bearer rotated-key"}
+  end
+
   test "explicit service origin resolves independently of models and provider name" do
     assert {:ok, service} = Providers.resolve_service("bp", :mcp)
     assert service.url == "https://bp.test/mcp"

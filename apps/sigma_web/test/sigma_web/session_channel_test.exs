@@ -117,6 +117,26 @@ defmodule Sigma.Web.SessionChannelTest do
      protocol_token: protocol_token}
   end
 
+  test "WebSocket title capability receives the shared durable title event", context do
+    id = "channel-title"
+    create_session!(context, id, provider: ChannelProvider)
+    socket = join_session!(context, id)
+
+    push_command(
+      socket,
+      command!("subscription.attach", id, %{"requiredCapabilities" => ["session_titles.v1"]})
+    )
+
+    snapshot = receive_type("session.snapshot")
+    assert snapshot.payload["titleSource"] == "provisional"
+    assert :ok = Sigma.Session.Titles.set_manual(context.sessions_dir, id, "WebSocket title")
+    event = receive_type("session.title.changed")
+    assert event.payload["title"] == "WebSocket title"
+    assert event.payload["titleRevision"] == 1
+    assert event.payload["cursor"] == 1
+    refute Map.has_key?(event.payload, "sessionsDirectory")
+  end
+
   test "WebSocket attaches, streams a turn, and reconnects to a current snapshot", context do
     session_id = "websocket-stream"
     create_session!(context, session_id, provider: ChannelProvider)

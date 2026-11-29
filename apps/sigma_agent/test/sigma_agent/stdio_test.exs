@@ -31,6 +31,17 @@ defmodule Sigma.Agent.StdioTest do
     end
   end
 
+  defmodule TitleStdioProvider do
+    @behaviour Sigma.Ai.Provider
+    @impl true
+    def stream(params) do
+      directory = Keyword.fetch!(params.options, :title_directory)
+      id = Keyword.fetch!(params.options, :title_session)
+      :ok = Sigma.Session.Titles.set_manual(directory, id, "Stdio title")
+      Sigma.Agent.StdioTest.StdioProvider.stream(params)
+    end
+  end
+
   setup context do
     root =
       Path.join(
@@ -56,6 +67,58 @@ defmodule Sigma.Agent.StdioTest do
     end)
 
     {:ok, repo: repo, sessions_dir: sessions_dir}
+  end
+
+  test "stdio title capability forwards the shared event and title snapshot", context do
+    id = "stdio-title"
+
+    commands = [
+      command!("session.create", id, %{"cwd" => context.repo}),
+      command!("subscription.attach", id, %{"requiredCapabilities" => ["session_titles.v1"]}),
+      command!("prompt.submit", id, %{"content" => "Show the title event"})
+    ]
+
+    input_text =
+      Enum.map_join(commands, "\n", fn command -> Codec.encode(command) |> elem(1) end) <> "\n"
+
+    {:ok, input} = StringIO.open(input_text)
+    {:ok, output} = StringIO.open("")
+
+    runtime = %{
+      repo_path: context.repo,
+      sessions_dir: context.sessions_dir,
+      session_opts: [
+        model: %{id: "mock-model", api: "mock-api", provider: "mock-provider"},
+        provider: TitleStdioProvider,
+        options: [title_directory: context.sessions_dir, title_session: id]
+      ],
+      stdio_linger_ms: 500
+    }
+
+    assert :ok = Stdio.run(input, output, runtime)
+    {_, output_text} = StringIO.contents(output)
+
+    events =
+      output_text
+      |> String.split("\n", trim: true)
+      |> Enum.map(fn line -> Codec.decode(line) |> elem(1) end)
+
+    assert Enum.any?(
+             events,
+             &(&1.type == "session.snapshot" and &1.payload["titleSource"] == "provisional")
+           )
+
+    {:ok, metadata} = Sigma.Session.Titles.read(context.sessions_dir, id)
+    revision = metadata["title_state"]["revision"]
+    assert metadata["title_state"]["source"] == "manual"
+
+    assert Enum.any?(
+             events,
+             &(&1.type == "session.title.changed" and
+                 &1.payload["title"] == "Stdio title" and &1.payload["titleRevision"] == revision)
+           )
+
+    assert Enum.any?(events, &(&1.type == "turn.completed"))
   end
 
   test "runs a complete fake-provider session over JSON Lines stdio", context do

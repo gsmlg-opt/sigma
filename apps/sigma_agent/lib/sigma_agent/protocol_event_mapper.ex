@@ -21,6 +21,19 @@ defmodule Sigma.Agent.ProtocolEventMapper do
   @max_metric_summary_parts 32
   @max_metric_summary_text_bytes 128
 
+  def map({:session_title_updated, title}, session_id, turn_id, capabilities) do
+    if "session_titles.v1" in capabilities and title["sessionId"] == session_id do
+      event(
+        "session.title.changed",
+        session_id,
+        Map.take(title, ["sessionId", "title", "titleSource", "titleRevision", "titleIncarnation"]),
+        turn_id
+      )
+    else
+      {nil, turn_id}
+    end
+  end
+
   def map({kind, message}, session_id, turn_id, capabilities)
       when kind in [:message_start, :message_end] do
     projected = public_message(message, capabilities)
@@ -391,11 +404,18 @@ defmodule Sigma.Agent.ProtocolEventMapper do
     }
 
     payload
+    |> maybe_title_snapshot(snapshot, capabilities)
     |> maybe_subagents_snapshot(snapshot, capabilities)
     |> maybe_questions_snapshot(snapshot, capabilities)
     |> maybe_async_snapshot(snapshot, session_id || snapshot.session_id, capabilities)
     |> maybe_hosted_results(snapshot, session_id || snapshot.session_id, capabilities)
     |> fit_snapshot_payload(snapshot.session_id)
+  end
+
+  defp maybe_title_snapshot(payload, snapshot, capabilities) do
+    if "session_titles.v1" in capabilities,
+      do: Map.merge(payload, Map.get(snapshot, :session_title, %{})),
+      else: payload
   end
 
   @doc false

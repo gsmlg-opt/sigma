@@ -108,17 +108,20 @@ defmodule Sigma.Agent.SkillInvocationService do
     end
   end
 
-  defp admit_prepared(agent, %{content: content, prepared_resources: resources}) do
-    Sigma.Agent.follow_up(agent, content, prepared_resources: resources)
+  defp admit_prepared(agent, %{content: content, prepared_resources: resources}, request) do
+    Sigma.Agent.follow_up(agent, content,
+      prepared_resources: resources,
+      original_user_text: "/skill #{request.reference || request.skill_id} #{request.arguments}"
+    )
   end
 
-  defp admit_prepared(_agent, expanded) do
+  defp admit_prepared(_agent, expanded, _request) do
     release_expanded(expanded)
     {:rejected, :invalid_prepared_prompt}
   end
 
   defp admit_and_update(agent, expanded, request, context) do
-    case admit_prepared(agent, expanded) do
+    case admit_prepared(agent, expanded, request) do
       {:accepted, info} ->
         update_admitted(context, request, expanded, info, "running")
 

@@ -343,3 +343,16 @@ turn 的保留 backlog（cursor 1 起），再推实时通知；`active_stream` 
 Session UI metrics、恢复和操作契约见
 [session-ui/contract.md](../features/session-ui/contract.md)；S9 原始阶段边界仍见
 [s9-phase1-plan.md](s9-phase1-plan.md) §8。
+
+## 会话标题
+
+`session_titles.v1` 为 `session.create`、`resume`、`status` 和订阅快照增加
+`title`、`titleSource`、`titleRevision`、`titleIncarnation`，订阅后通过
+`session.title.changed` 接收持久化成功的标题变更。WebSocket 与 stdio 复用同一个
+relay。相同 incarnation 内按独立 titleRevision 去重，标题事件不会消耗旧客户端
+的 cursor。标题生成由 SessionProcess 的真实用户消息持久化触发，主回复继续流式执行。
+
+宿主必须先启动 `:sigma_session`，使 SessionFiles mutation server 和标题协调器
+在接受文件修改前就绪。`sigma_agent` 保持 runtime 动态调用边界，未新增生产依赖。
+标题的配置、模型、错误与限制契约见协调仓库 Backplane 的
+`docs/backplane-session-title-api.md`。

@@ -47,6 +47,7 @@ defmodule Sigma.Agent.ProtocolSubscription do
       sink: sink,
       subscription_id: subscription_id,
       max_sink_queue: Keyword.get(opts, :max_sink_queue, @default_max_sink_queue),
+      title_directory: Keyword.get(opts, :title_directory),
       capabilities: Keyword.get(opts, :capabilities, [])
     ]
 
@@ -121,6 +122,10 @@ defmodule Sigma.Agent.ProtocolSubscription do
     {:ok, _owner} =
       Registry.register(Sigma.Agent.ProtocolSubscriptionRegistry, subscription_id, sink)
 
+    if "session_titles.v1" in Keyword.fetch!(opts, :capabilities) and opts[:title_directory] do
+      apply(Sigma.Session.Titles, :subscribe, [opts[:title_directory]])
+    end
+
     snapshot = Sigma.Agent.subscribe_snapshot(agent)
     monitor_ref = Process.monitor(sink)
 
@@ -148,6 +153,7 @@ defmodule Sigma.Agent.ProtocolSubscription do
        last_error: nil,
        dropped: 0,
        cursor: 0,
+       title_watermark: nil,
        resync_required: nil,
        metric_revisions: %{},
        metric_events: %{},
@@ -165,7 +171,10 @@ defmodule Sigma.Agent.ProtocolSubscription do
     with {:ok, attachment_snapshot} <- load_attachment_snapshot(snapshot_loader),
          {:ok, response} <- validate_attachment(validator, attachment_snapshot, state) do
       state =
-        state |> seed_subagents(attachment_snapshot) |> seed_questions(attachment_snapshot)
+        state
+        |> seed_subagents(attachment_snapshot)
+        |> seed_questions(attachment_snapshot)
+        |> seed_title(attachment_snapshot)
 
       Enum.each(Enum.reverse(state.pending), &send(self(), &1))
 
@@ -252,7 +261,11 @@ defmodule Sigma.Agent.ProtocolSubscription do
          {:ok, %Envelope{type: "session.snapshot", payload: payload} = event},
          snapshot
        ) do
-    state = state |> seed_questions(snapshot) |> seed_async_snapshot(event, snapshot)
+    state =
+      state
+      |> seed_questions(snapshot)
+      |> seed_async_snapshot(event, snapshot)
+      |> seed_title(snapshot)
 
     case Subagents.snapshot(payload["subagents"]) do
       {:ok, _roster} -> seed_subagents(state, snapshot)
@@ -267,6 +280,15 @@ defmodule Sigma.Agent.ProtocolSubscription do
       |> seed_questions(snapshot)
 
   defp seed_snapshot_response(state, _response, _snapshot), do: state
+
+  defp seed_title(state, %{session_title: title}),
+    do: %{state | title_watermark: {title["titleIncarnation"], title["titleRevision"]}}
+
+  defp seed_title(state, _snapshot), do: state
+
+  defp newer_title?({_incarnation, revision}, nil), do: is_integer(revision)
+  defp newer_title?({incarnation, revision}, {incarnation, previous}), do: revision > previous
+  defp newer_title?(_candidate, _watermark), do: false
 
   defp seed_questions(state, snapshot) do
     if "questions.v1" in state.capabilities and is_map(snapshot) and
@@ -331,6 +353,23 @@ defmodule Sigma.Agent.ProtocolSubscription do
   end
 
   @impl true
+  def handle_info({:session_title_updated, _title} = message, %{ready?: false} = state) do
+    {:noreply, %{state | pending: [message | state.pending]}}
+  end
+
+  def handle_info({:session_title_updated, title} = raw_event, state) do
+    watermark = {title["titleIncarnation"], title["titleRevision"]}
+
+    if title["sessionId"] == state.session_id and newer_title?(watermark, state.title_watermark) do
+      {event, turn_id} =
+        ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id, state.capabilities)
+
+      {:noreply, deliver(event, %{state | turn_id: turn_id, title_watermark: watermark})}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{sink_monitor_ref: ref} = state) do
     {:stop, :normal, state}
   end

@@ -186,6 +186,88 @@ defmodule Sigma.Agent.PublicRuntimeTest do
     {:ok, repo: repo, sessions_dir: sessions_dir}
   end
 
+  test "title capability shares durable snapshots and events without advancing legacy cursors",
+       context do
+    id = "title-capability"
+    runtime_context = create_session!(context, id, provider: ScriptedProvider)
+
+    assert {:ok, capable} =
+             execute!(
+               "subscription.attach",
+               id,
+               %{"requiredCapabilities" => ["session_titles.v1", "subscription.cursor.v1"]},
+               runtime_context
+             )
+
+    assert capable.payload["titleSource"] == "provisional"
+    assert capable.payload["titleRevision"] == 0
+    capable_id = capable.payload["subscriptionId"]
+
+    assert {:ok, legacy} =
+             execute!(
+               "subscription.attach",
+               id,
+               %{"requiredCapabilities" => ["subscription.cursor.v1"]},
+               runtime_context
+             )
+
+    legacy_id = legacy.payload["subscriptionId"]
+    refute Map.has_key?(legacy.payload, "title")
+
+    assert :ok = Sigma.Session.Titles.set_manual(context.sessions_dir, id, "Shared title")
+
+    assert_receive {:sigma_protocol, ^capable_id,
+                    %{type: "session.title.changed", payload: changed}}
+
+    assert changed["title"] == "Shared title"
+    assert changed["titleSource"] == "manual"
+    assert changed["cursor"] == 1
+    refute Map.has_key?(changed, "sessionsDirectory")
+
+    [{relay, _}] = Registry.lookup(Sigma.Agent.ProtocolSubscriptionRegistry, capable_id)
+    send(relay, {:session_title_updated, Map.put(changed, "titleRevision", 0)})
+
+    assert {:ok, legacy_status} =
+             execute!(
+               "session.status",
+               id,
+               %{
+                 "subscriptionId" => legacy_id,
+                 "requiredCapabilities" => ["subscription.cursor.v1"]
+               },
+               runtime_context
+             )
+
+    assert legacy_status.payload["cursor"] == 0
+    refute Map.has_key?(legacy_status.payload, "title")
+
+    assert {:ok, current} =
+             execute!(
+               "session.status",
+               id,
+               %{
+                 "subscriptionId" => capable_id,
+                 "requiredCapabilities" => ["session_titles.v1", "subscription.cursor.v1"]
+               },
+               runtime_context
+             )
+
+    assert current.payload["cursor"] == 1
+    assert current.payload["title"] == "Shared title"
+    assert current.payload["titleRevision"] == 1
+
+    assert {:ok, resumed} =
+             execute!(
+               "session.resume",
+               id,
+               %{"requiredCapabilities" => ["session_titles.v1"]},
+               runtime_context
+             )
+
+    assert resumed.payload["title"] == "Shared title"
+    assert resumed.payload["titleRevision"] == 1
+  end
+
   test "drives a complete turn through the direct protocol API for two ordered subscribers",
        context do
     session_id = "direct-turn"

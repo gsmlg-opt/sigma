@@ -42,6 +42,7 @@ defmodule Sigma.Protocol.Envelope do
 
   @events ~w(
     session.snapshot
+    session.title.changed
     metrics.changed
     subagents.changed
     prompt.admitted
@@ -74,7 +75,7 @@ defmodule Sigma.Protocol.Envelope do
     skill.invocation.updated
   )
 
-  @capabilities ~w(metrics.v1 skills.v1 subagents.v1 subscription.cursor.v1 subscription.resync.v1 questions.v1 async_interactions.v1 async_interactions.pages.v1 async_interactions.uploads.v1 provider_hosted.v1 provider_hosted.pages.v1 plugins.install.v1)
+  @capabilities ~w(session_titles.v1 metrics.v1 skills.v1 subagents.v1 subscription.cursor.v1 subscription.resync.v1 questions.v1 async_interactions.v1 async_interactions.pages.v1 async_interactions.uploads.v1 provider_hosted.v1 provider_hosted.pages.v1 plugins.install.v1)
 
   @enforce_keys [:version, :id, :session_id, :timestamp, :type, :kind]
   defstruct [

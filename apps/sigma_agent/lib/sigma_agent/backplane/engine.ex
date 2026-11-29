@@ -718,6 +718,7 @@ defmodule Sigma.Agent.Backplane.Engine do
         loop(state, conversation, turn_id, users, forwarded, assistant, native_context)
 
       {:backplane_synthetic_user, message} ->
+        message = %{message | metadata: Map.put(message.metadata || %{}, :internal, true)}
         Sigma.Agent.__backplane_emit__(state, {:message_start, message})
         Sigma.Agent.__backplane_emit__(state, {:message_end, message})
 

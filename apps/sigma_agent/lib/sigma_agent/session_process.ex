@@ -18,7 +18,8 @@ defmodule Sigma.Agent.SessionProcess do
     last_compaction: nil,
     compaction_count: 0,
     status: :starting,
-    event_count: 0
+    event_count: 0,
+    title_scheduled?: false
   ]
 
   def start_link(opts) do
@@ -74,6 +75,14 @@ defmodule Sigma.Agent.SessionProcess do
       messages: Keyword.get(opts, :messages, []),
       status: :active
     }
+
+    if not is_nil(state.writer) and Code.ensure_loaded?(Sigma.Session.Titles.Coordinator) and
+         Process.whereis(Sigma.Session.Titles.Coordinator) do
+      GenServer.cast(
+        Sigma.Session.Titles.Coordinator,
+        {:recover, state.writer, state.session_id, self()}
+      )
+    end
 
     {:ok, schedule_idle(state)}
   end
@@ -133,7 +142,7 @@ defmodule Sigma.Agent.SessionProcess do
   @impl true
   def handle_call({:record_event, event, on_event}, _from, state) do
     case persist_recorded_event(state, event, on_event) do
-      :ok -> {:reply, :ok, apply_recorded_event(state, event)}
+      :ok -> {:reply, :ok, state |> schedule_title(event) |> apply_recorded_event(event)}
       {:error, _reason} = error -> {:reply, error, state}
     end
   end
@@ -160,6 +169,8 @@ defmodule Sigma.Agent.SessionProcess do
       {:noreply, state, :hibernate}
     end
   end
+
+  def handle_info(:title_ineligible, state), do: {:noreply, %{state | title_scheduled?: true}}
 
   def handle_info(_msg, state), do: {:noreply, state}
 
@@ -211,6 +222,27 @@ defmodule Sigma.Agent.SessionProcess do
       _result -> :ok
     end
   end
+
+  defp schedule_title(%{title_scheduled?: true} = state, _event), do: state
+  defp schedule_title(%{writer: nil} = state, _event), do: state
+
+  defp schedule_title(state, {:message_end, %{role: :user} = message}) do
+    if Code.ensure_loaded?(Sigma.Session.Titles.Coordinator) and
+         Process.whereis(Sigma.Session.Titles.Coordinator) do
+      result =
+        apply(Sigma.Session.Titles.Coordinator, :schedule, [
+          state.writer,
+          state.session_id,
+          message
+        ])
+
+      if result == :ok, do: %{state | title_scheduled?: true}, else: state
+    else
+      state
+    end
+  end
+
+  defp schedule_title(state, _event), do: state
 
   defp safely_writer_append(writer, event) do
     apply(Sigma.Session.Writer, :append, [writer, event])

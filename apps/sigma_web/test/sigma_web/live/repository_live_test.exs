@@ -8,6 +8,41 @@ defmodule Sigma.Web.RepositoryLiveTest do
   alias Sigma.Web.OperationError
 
   @tag :tmp_dir
+  test "manual title updates reach other windows and same-text confirmation establishes manual ownership",
+       %{conn: conn, tmp_dir: tmp_dir} do
+    workdir = tmp_workdir!("repository-titles-multi-window")
+    on_exit(fn -> File.rm_rf!(workdir) end)
+
+    with_agent_dir(tmp_dir, fn ->
+      {:ok, _repo} = RepoManager.add_repo(workdir, name: "Repo")
+      directory = ConfigManager.sessions_dir(workdir)
+      write_session_files!(directory, "shared")
+      encoded = Base.url_encode64(workdir, padding: false)
+      {:ok, first, _} = live(conn, "/repository/#{encoded}")
+      {:ok, second, _} = live(conn, "/repository/#{encoded}")
+      render_click(first, "start_rename_title", %{"id" => "shared"})
+
+      render_submit(first, "save_rename_title", %{
+        "id" => "shared",
+        "title" => "Shared manual title"
+      })
+
+      assert render(second) =~ "Shared manual title"
+      {:ok, before} = Sigma.Session.Titles.read(directory, "shared")
+      render_click(second, "start_rename_title", %{"id" => "shared"})
+
+      render_submit(second, "save_rename_title", %{
+        "id" => "shared",
+        "title" => "Shared manual title"
+      })
+
+      {:ok, after_confirm} = Sigma.Session.Titles.read(directory, "shared")
+      assert after_confirm["title_state"]["source"] == "manual"
+      assert after_confirm["title_state"]["revision"] == before["title_state"]["revision"] + 1
+    end)
+  end
+
+  @tag :tmp_dir
   test "renders sessions without embedding repository skills", %{
     conn: conn,
     tmp_dir: tmp_dir
