@@ -7,11 +7,14 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
   setup %{tmp_dir: tmp_dir} do
     previous = Application.get_env(:sigma_session, :agent_dir)
     previous_opts = Application.get_env(:sigma_session, :remote_skill_source_options)
+    previous_local = Application.get_env(:sigma_session, :global_skills_dir)
     Application.put_env(:sigma_session, :agent_dir, Path.join(tmp_dir, "agent"))
+    Application.put_env(:sigma_session, :global_skills_dir, Path.join(tmp_dir, "no-local-skills"))
 
     on_exit(fn ->
       restore(:agent_dir, previous)
       restore(:remote_skill_source_options, previous_opts)
+      restore(:global_skills_dir, previous_local)
     end)
 
     {:ok, config} = ConfigManager.add_credential("Shared service credential", "never-in-dom")
@@ -90,20 +93,22 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
 
     {:ok, view, _} = live(conn, "/settings/skills")
     render_async(view, 2000)
-    view |> element("#remote-source-new") |> render_click()
+    view |> element("#configure-skills") |> render_click()
+
+    view |> form("#skill-source-form", %{"source" => %{"mode" => "remote"}}) |> render_change()
 
     view
-    |> form("#remote-source-form", %{"source" => %{"id" => "backplane", "provider_id" => pid}})
+    |> form("#skill-source-form", %{"source" => %{"provider_id" => pid}})
     |> render_change()
 
-    assert has_element?(view, "#remote-source-form", "Select a credential for this provider")
+    assert has_element?(view, "#skill-source-form", "Select a credential for this provider")
 
     assert has_element?(
              view,
-             "#remote-source-form a[href='/settings/providers'][target='_blank']"
+             "#skill-source-form a[href='/settings/providers'][target='_blank']"
            )
 
-    assert has_element?(view, "#remote-source-form button[type='submit'][disabled]")
+    assert has_element?(view, "#skill-source-form button[type='submit'][disabled]")
 
     {:ok, providers, _} = live(conn, "/settings/providers")
     render_async(providers, 2000)
@@ -113,13 +118,23 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     |> form("#provider-settings-form", %{"provider" => %{"credential_id" => credential_id}})
     |> render_submit()
 
-    assert has_element?(view, "#remote-source-form", "Shared service credential")
-    refute has_element?(view, "#remote-source-form button[type='submit'][disabled]")
-    view |> form("#remote-source-form") |> render_submit()
+    assert {:ok, %{credential_id: ^credential_id}} =
+             Sigma.Session.Providers.resolve_service(pid, :skills)
+
+    form =
+      view
+      |> render()
+      |> Floki.parse_document!()
+      |> Floki.find("#skill-source-form")
+      |> Floki.text()
+
+    assert form =~ "Shared service credential"
+    refute has_element?(view, "#skill-source-form button[type='submit'][disabled]")
+    view |> form("#skill-source-form") |> render_submit()
     assert [%{source_id: "backplane", provider_id: ^pid}] = ConfigManager.skill_sources()
   end
 
-  test "saves and browses a remote source with no provider credential", %{
+  test "saves and loads a remote source with no provider credential", %{
     conn: conn,
     provider_id: pid
   } do
@@ -135,103 +150,194 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
 
     {:ok, view, _} = live(conn, "/settings/skills")
     render_async(view, 2000)
-    view |> element("#remote-source-new") |> render_click()
+    view |> element("#configure-skills") |> render_click()
+
+    view |> form("#skill-source-form", %{"source" => %{"mode" => "remote"}}) |> render_change()
 
     view
-    |> form("#remote-source-form", %{"source" => %{"id" => "backplane", "provider_id" => pid}})
+    |> form("#skill-source-form", %{"source" => %{"provider_id" => pid}})
     |> render_change()
 
-    assert has_element?(view, "#remote-source-form", "Credential: None")
-    view |> form("#remote-source-form") |> render_submit()
+    assert has_element?(view, "#skill-source-form", "Credential: None")
+    view |> form("#skill-source-form") |> render_submit()
 
     assert [%{source_id: "backplane", credential_id: "", provider_id: ^pid}] =
              ConfigManager.skill_sources()
 
-    view |> element("[phx-click='browse_remote_source']") |> render_click()
-    assert render_async(view, 2000) =~ "No remote skills match this search."
+    assert render_async(view, 2000) =~ "No skills found"
     assert_receive {:catalog_headers, headers}
     refute Map.has_key?(headers, "authorization")
   end
 
-  test "remote sources are explicit, stable, and browse the skill protocol", %{
-    conn: conn,
-    provider_id: pid
-  } do
+  test "switches between exclusive sources, previews skill files, and bulk updates remote skills",
+       %{
+         conn: conn,
+         provider_id: pid,
+         tmp_dir: tmp_dir
+       } do
     owner = self()
+    previous = Application.get_env(:sigma_session, :global_skills_dir)
+    local = Path.join(tmp_dir, "local")
+    Application.put_env(:sigma_session, :global_skills_dir, local)
+    on_exit(fn -> restore(:global_skills_dir, previous) end)
+    local_skill = Path.join(local, "local-skill")
+    File.mkdir_p!(local_skill)
+    File.write!(Path.join(local_skill, "notes.md"), "# Local notes")
+
+    File.write!(
+      Path.join(local_skill, "SKILL.md"),
+      "---\nname: local-skill\ndescription: Local skill\ndisable-model-invocation: true\n---\n# Local instructions"
+    )
+
+    remote = Path.join(tmp_dir, "review")
+    File.mkdir_p!(remote)
+    File.write!(Path.join(remote, "notes.md"), "# Remote notes")
+
+    File.write!(
+      Path.join(remote, "SKILL.md"),
+      "---\nname: review\ndescription: Review code\ndisable-model-invocation: true\n---\n# Remote instructions"
+    )
+
+    assert {:ok, bundle} =
+             Backplane.SkillProtocol.Bundle.pack(remote, Path.join(tmp_dir, "review.tar.gz"),
+               ref: %Backplane.SkillProtocol.SkillRef{
+                 source_id: "backplane",
+                 skill_id: "review",
+                 revision: "r1"
+               }
+             )
+
+    review = %{
+      "skill_id" => "review",
+      "name" => "Remote Review",
+      "description" => "Review code",
+      "revision" => "r1",
+      "artifact_digest" => bundle.manifest.artifact_digest,
+      "publication_status" => "ready"
+    }
 
     Application.put_env(:sigma_session, :remote_skill_source_options,
       max_attempts: 1,
       transport: fn request ->
         uri = URI.parse(request.url)
-        send(owner, {:catalog_request, uri.path, URI.decode_query(uri.query || "")})
+        query = URI.decode_query(uri.query || "")
+        send(owner, {:catalog_request, uri.path, query})
 
-        {:ok,
-         %{
-           status: 200,
-           body:
-             Formata.JSON.encode!(%{
-               "protocol_version" => "1",
-               "data" => [
-                 %{
-                   "skill_id" => "review",
-                   "name" => "Remote Review",
-                   "description" => "Review code",
-                   "revision" => "r1",
-                   "artifact_digest" => "sha256:" <> String.duplicate("a", 64),
-                   "publication_status" => "ready"
-                 }
-               ],
-               "next_cursor" => "next-page"
-             })
-         }}
+        body =
+          case {uri.path, query["cursor"]} do
+            {"/skill-protocol/v1/artifact", nil} ->
+              File.read!(bundle.archive_path)
+
+            {"/skill-protocol/v1/resolve", nil} ->
+              Formata.JSON.encode!(Backplane.SkillProtocol.Wire.manifest_map(bundle.manifest))
+
+            {"/skill-protocol/v1/catalog", "next-page"} ->
+              Formata.JSON.encode!(%{
+                "protocol_version" => "1",
+                "data" => [
+                  %{
+                    "skill_id" => "second",
+                    "name" => "Second Remote",
+                    "publication_status" => "ready"
+                  },
+                  %{
+                    "skill_id" => "pending",
+                    "name" => "Pending Remote",
+                    "publication_status" => "pending"
+                  }
+                ],
+                "next_cursor" => nil
+              })
+
+            {"/skill-protocol/v1/catalog", nil} ->
+              Formata.JSON.encode!(%{
+                "protocol_version" => "1",
+                "data" => [review],
+                "next_cursor" => "next-page"
+              })
+          end
+
+        {:ok, %{status: 200, body: body}}
       end
     )
 
     {:ok, view, _} = live(conn, "/settings/skills")
     render_async(view, 2000)
     refute_receive {:catalog_request, _, _}
-    view |> element("#remote-source-new") |> render_click()
+    assert has_element?(view, "#skills-table tr", "local-skill")
+    view |> element("button[title='local-skill']") |> render_click()
+    render_async(view, 2000)
+    assert has_element?(view, "#skill-frontmatter", "disable-model-invocation: true")
+    assert has_element?(view, "#skill-markdown h1", "Local instructions")
+    view |> element("button[phx-value-path='notes.md']") |> render_click()
+    render_async(view, 2000)
+    assert has_element?(view, "#skill-markdown h1", "Local notes")
+    view |> element("button[phx-click='close_skill_preview']") |> render_click()
+
+    view |> element("#configure-skills") |> render_click()
+
+    view |> form("#skill-source-form", %{"source" => %{"mode" => "remote"}}) |> render_change()
 
     view
-    |> form("#remote-source-form", %{
-      "source" => %{
-        "id" => "shared-skills",
-        "name" => "Shared skills",
-        "provider_id" => pid,
-        "enabled" => "true",
-        "offline" => "false"
-      }
-    })
+    |> form("#skill-source-form", %{"source" => %{"provider_id" => pid}})
     |> render_change()
 
     html = render(view)
-    assert html =~ "https://services.example/skill-protocol/v1"
+    assert html =~ "https://services.example"
     assert html =~ "Shared service credential"
     refute html =~ "never-in-dom"
-    view |> form("#remote-source-form") |> render_submit()
-    assert [%{source_id: "shared-skills", name: "Shared skills"}] = ConfigManager.skill_sources()
-    refute_receive {:catalog_request, _, _}
-    view |> element("[phx-click='browse_remote_source']") |> render_click()
-    html = render_async(view, 2000)
-    assert_receive {:catalog_request, "/skill-protocol/v1/catalog", _}
-    assert html =~ "shared-skills:review"
-    view |> form("#remote-catalog-search", %{"query" => "review"}) |> render_submit()
+    view |> form("#skill-source-form") |> render_submit()
+    refute ConfigManager.load_global_skills?()
+    assert [%{source_id: "backplane", enabled?: true}] = ConfigManager.skill_sources()
     render_async(view, 2000)
-    assert_receive {:catalog_request, _, %{"q" => "review"}}
-    view |> element("#remote-catalog-next") |> render_click()
+    assert_receive {:catalog_request, "/skill-protocol/v1/catalog", %{"limit" => "100"}}
+    assert_receive {:catalog_request, "/skill-protocol/v1/catalog", %{"cursor" => "next-page"}}
+
+    assert_receive {:catalog_request, "/skill-protocol/v1/resolve",
+                    %{"skill_id" => "review", "revision" => "r1"}}
+
+    refute has_element?(view, "#skills-table tr", "local-skill")
+    assert has_element?(view, "#skills-table tr", "Remote Review")
+    assert has_element?(view, "#skills-table tr", "Second Remote")
+    assert has_element?(view, ~s(#skills-table td[data-label="disable-model-invocation"]), "true")
+    refute render(view) =~ "https://services.example"
+
+    view |> element("#skills-select-all") |> render_click()
+    assert has_element?(view, "input[aria-label='Select Remote Review'][checked]")
+    assert has_element?(view, "input[aria-label='Select Second Remote'][checked]")
+    refute has_element?(view, "input[aria-label='Select Pending Remote']")
+    view |> element("#skills-disable-selected") |> render_click()
+    refute has_element?(view, "input[aria-label='Enable Remote Review'][checked]")
+    refute has_element?(view, "input[aria-label='Enable Second Remote'][checked]")
+    assert [%{disabled_skill_keys: keys}] = ConfigManager.skill_sources()
+    assert keys == MapSet.new(["review", "second"])
+
+    assert {:error, %{code: :skill_disabled}} =
+             Sigma.Session.Skills.RemoteAdapter.prepare("backplane:review", "")
+
+    view |> element("button[title='Remote Review']") |> render_click()
     render_async(view, 2000)
-    assert_receive {:catalog_request, _, %{"cursor" => "next-page"}}
-    view |> element("[phx-click='edit_remote_source']") |> render_click()
+    assert has_element?(view, "#skill-frontmatter", "disable-model-invocation: true")
+    assert has_element?(view, "#skill-markdown h1", "Remote instructions")
+    assert_receive {:catalog_request, "/skill-protocol/v1/artifact", _}
+    view |> element("button[phx-value-path='notes.md']") |> render_click()
+    render_async(view, 2000)
+    assert has_element?(view, "#skill-markdown h1", "Remote notes")
+    refute_receive {:catalog_request, "/skill-protocol/v1/artifact", _}
+    view |> element("button[phx-click='close_skill_preview']") |> render_click()
 
-    view
-    |> form("#remote-source-form", %{"source" => %{"name" => "Renamed source"}})
-    |> render_submit()
+    view |> element("#skills-select-all") |> render_click()
+    view |> element("#skills-enable-selected") |> render_click()
+    assert has_element?(view, "input[aria-label='Enable Remote Review'][checked]")
+    assert has_element?(view, "input[aria-label='Enable Second Remote'][checked]")
 
-    assert [%{source_id: "shared-skills", name: "Renamed source"}] = ConfigManager.skill_sources()
-    view |> element("[phx-click='confirm_delete_remote_source']") |> render_click()
-    assert length(ConfigManager.skill_sources()) == 1
-    view |> element("#remote-source-confirm-delete") |> render_click()
-    assert ConfigManager.skill_sources() == []
+    view |> element("#configure-skills") |> render_click()
+    view |> form("#skill-source-form", %{"source" => %{"mode" => "local"}}) |> render_submit()
+    render_async(view, 2000)
+    assert ConfigManager.load_global_skills?()
+    assert [%{source_id: "backplane", enabled?: false}] = ConfigManager.skill_sources()
+    assert has_element?(view, "#skills-table tr", "local-skill")
+    refute has_element?(view, "#skills-table tr", "Remote Review")
   end
 
   test "unavailable provider references do not fall back to saved standalone values", %{
@@ -270,12 +376,83 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     )
 
     {:ok, view, _} = live(conn, "/settings/skills")
-    render_async(view, 2000)
-    view |> element("[phx-click='browse_remote_source']") |> render_click()
     html = render_async(view, 2000)
-    assert html =~ "authentication failed"
+    assert html =~ "Some skills could not be loaded"
+    assert html =~ "Error source"
     refute html =~ "never-in-dom"
     assert length(ConfigManager.skill_sources()) == 1
+  end
+
+  test "loads the skills page after a code reload introduces the inventory supervisor", %{
+    conn: conn
+  } do
+    spec = Sigma.Web.SkillInventory.supervisor_spec()
+    :ok = Supervisor.terminate_child(Sigma.Web.Supervisor, spec.id)
+    :ok = Supervisor.delete_child(Sigma.Web.Supervisor, spec.id)
+
+    on_exit(fn ->
+      unless Process.whereis(Sigma.Web.SkillInventory) do
+        {:ok, _pid} = Supervisor.start_child(Sigma.Web.Supervisor, spec)
+      end
+    end)
+
+    assert conn |> get("/settings/skills") |> html_response(200) =~ "Loading settings data"
+    refute Process.whereis(Sigma.Web.SkillInventory)
+
+    {:ok, view, _} = live(conn, "/settings/skills")
+    assert render_async(view, 2000) =~ "No skills found"
+    assert Process.whereis(Sigma.Web.SkillInventory)
+    assert Process.whereis(Sigma.Web.SkillInventoryTasks)
+  end
+
+  test "reuses a remote inventory across visits until explicitly refreshed", %{
+    conn: conn,
+    provider_id: pid
+  } do
+    :ok = ConfigManager.configure_skill_source("remote", "backplane", pid)
+    owner = self()
+
+    Application.put_env(:sigma_session, :remote_skill_source_options,
+      max_attempts: 1,
+      transport: fn request ->
+        send(owner, {:catalog_load, URI.parse(request.url).path, self()})
+
+        receive do
+          :finish_catalog -> :ok
+        after
+          3000 -> flunk("catalog fixture was not released")
+        end
+
+        {:ok,
+         %{
+           status: 200,
+           body:
+             ~s({"protocol_version":"1","data":[{"skill_id":"cached","name":"Cached Skill","publication_status":"ready"}],"next_cursor":null})
+         }}
+      end
+    )
+
+    {:ok, first, _} = live(conn, "/settings/skills")
+    assert_receive {:catalog_load, "/skill-protocol/v1/catalog", task}, 1000
+    {:ok, concurrent, _} = live(conn, "/settings/skills")
+    refute_receive {:catalog_load, _, _}
+    send(task, :finish_catalog)
+    assert render_async(first, 2000) =~ "Cached Skill"
+    assert render_async(concurrent, 2000) =~ "Cached Skill"
+
+    html = conn |> get("/settings/skills") |> html_response(200)
+    assert html =~ "Loading settings data"
+    refute html =~ "Cached Skill"
+
+    {:ok, second, _} = live(conn, "/settings/skills")
+    assert render_async(second, 2000) =~ "Cached Skill"
+    refute_receive {:catalog_load, _, _}
+
+    second |> element("#refresh-skills") |> render_click()
+    assert_receive {:catalog_load, "/skill-protocol/v1/catalog", task}, 1000
+    send(task, :finish_catalog)
+    assert render_async(second, 2000) =~ "Cached Skill"
+    refute_receive {:catalog_load, _, _}
   end
 
   test "switching remote sources hides the previous catalog while loading", %{
@@ -300,7 +477,9 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     Application.put_env(:sigma_session, :remote_skill_source_options,
       max_attempts: 1,
       transport: fn request ->
-        if URI.parse(request.url).host == "second.example" do
+        uri = URI.parse(request.url)
+
+        if uri.host == "second.example" do
           send(owner, {:second_started, self()})
 
           receive do
@@ -319,37 +498,33 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
                "data" => [
                  %{
                    "skill_id" => "review",
-                   "name" => "Remote Review",
-                   "revision" => "r1",
-                   "artifact_digest" => "sha256:" <> String.duplicate("a", 64),
+                   "name" =>
+                     if(uri.host == "second.example", do: "Second catalog", else: "First catalog"),
                    "publication_status" => "ready"
                  }
                ],
-               "next_cursor" => "next"
+               "next_cursor" => nil
              })
          }}
       end
     )
 
     {:ok, view, _} = live(conn, "/settings/skills")
-    render_async(view, 2000)
+    assert render_async(view, 2000) =~ "First catalog"
+    view |> element("#configure-skills") |> render_click()
 
     view
-    |> element("[phx-click='browse_remote_source'][phx-value-id='first-source']")
-    |> render_click()
+    |> form("#skill-source-form", %{
+      "source" => %{"mode" => "remote", "id" => "second-source", "provider_id" => second_pid}
+    })
+    |> render_submit()
 
-    assert render_async(view, 2000) =~ "first-source:review"
-
-    view
-    |> element("[phx-click='browse_remote_source'][phx-value-id='second-source']")
-    |> render_click()
-
-    assert_receive {:second_started, task}
-    html = render(view)
-    refute html =~ "first-source:review"
-    refute has_element?(view, "#remote-catalog-next")
+    assert [%{enabled?: false}, %{enabled?: true}] = ConfigManager.skill_sources()
+    assert_receive {:second_started, task}, 1000
+    refute has_element?(view, "#skills-table tr", "First catalog")
     send(task, :finish)
-    assert render_async(view, 2000) =~ "second-source:review"
+    assert render_async(view, 2000) =~ "Second catalog"
+    assert [%{enabled?: false}, %{enabled?: true}] = ConfigManager.skill_sources()
   end
 
   defp restore(key, nil), do: Application.delete_env(:sigma_session, key)

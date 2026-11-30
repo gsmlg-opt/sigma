@@ -10,6 +10,7 @@ defmodule Sigma.Web.Application do
       Sigma.Web.SamgitaHost.Commands,
       {Registry, keys: :unique, name: Sigma.Web.SamgitaHost.Registry},
       {DynamicSupervisor, strategy: :one_for_one, name: Sigma.Web.SamgitaHost.ThreadStreams},
+      Sigma.Web.SkillInventory.supervisor_spec(),
       Sigma.Web.Endpoint
     ]
 

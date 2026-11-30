@@ -48,6 +48,89 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
     end
   end
 
+  @doc "Lists the published catalog of each enabled online source for display."
+  def inventory(sources) do
+    sources
+    |> Enum.filter(&(&1.enabled? and not &1.offline?))
+    |> Enum.reduce(%{skills: [], diagnostics: []}, fn source, acc ->
+      {skills, error} =
+        with :ok <- searchable(source),
+             {:ok, remote} <- remote_source(source, []) do
+          {items, error} = inventory_pages(remote, source, nil, MapSet.new(), [])
+          {inventory_metadata(remote, Enum.uniq_by(items, &Skills.identity/1)), error}
+        else
+          {:error, %Error{} = error} -> {[], remote_error(error)}
+          {:error, code} -> {[], safe_error(code)}
+        end
+
+      diagnostics =
+        if error,
+          do: [%{message: source.name <> ": " <> error.message} | acc.diagnostics],
+          else: acc.diagnostics
+
+      %{skills: Enum.reverse(skills, acc.skills), diagnostics: diagnostics}
+    end)
+    |> then(fn result ->
+      %{
+        skills: Enum.reverse(result.skills),
+        diagnostics: Enum.reverse(result.diagnostics)
+      }
+    end)
+  end
+
+  defp inventory_pages(remote, source, cursor, seen, pages) do
+    case RemoteSource.catalog(remote, cursor: cursor, limit: @max_limit) do
+      {:ok, page} ->
+        pages = [Enum.map(page.data, &descriptor(&1, source)) | pages]
+        next = page.next_cursor
+
+        cond do
+          is_nil(next) ->
+            {Enum.concat(Enum.reverse(pages)), nil}
+
+          MapSet.member?(seen, next) or MapSet.size(seen) >= 63 ->
+            {Enum.concat(Enum.reverse(pages)), safe_error(:catalog_limit_exceeded)}
+
+          true ->
+            inventory_pages(remote, source, next, MapSet.put(seen, next), pages)
+        end
+
+      {:error, error} ->
+        {Enum.concat(Enum.reverse(pages)), remote_error(error)}
+    end
+  end
+
+  defp inventory_metadata(remote, skills) do
+    skills
+    |> Task.async_stream(&resolve_invocation_metadata(remote, &1),
+      max_concurrency: 8,
+      timeout: 30_000,
+      on_timeout: :kill_task
+    )
+    |> Enum.zip_with(skills, fn
+      {:ok, resolved}, _ -> resolved
+      {:exit, _}, skill -> skill
+    end)
+  end
+
+  defp resolve_invocation_metadata(remote, %{status: "ready", revision: revision} = skill)
+       when is_binary(revision) and is_binary(skill.artifact_digest) do
+    with {:ok, manifest} <- RemoteSource.resolve(remote, skill.source_key, revision),
+         :ok <- exact_digest(%{manifest: manifest}, skill) do
+      disabled? = manifest.document_metadata["disable-model-invocation"] == true
+
+      %{
+        skill
+        | disable_model_invocation?: disabled?,
+          manual_only?: skill.manual_only? or disabled?
+      }
+    else
+      {:error, _} -> skill
+    end
+  end
+
+  defp resolve_invocation_metadata(_remote, skill), do: skill
+
   def discovery do
     ConfigManager.skill_sources()
     |> Enum.filter(&(&1.enabled? and &1.discovery?))
@@ -158,6 +241,7 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
 
   def eligible?(%{
         source_config: expected,
+        source_key: source_key,
         manual_only?: false,
         enabled?: true,
         revision: revision,
@@ -165,8 +249,13 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
       })
       when is_binary(revision) and is_binary(digest) do
     case configured_source(expected.source_id) do
-      {:ok, ^expected} -> expected.enabled? and expected.discovery?
-      _ -> false
+      {:ok, current} ->
+        current.enabled? and current.discovery? and
+          not MapSet.member?(current.disabled_skill_keys, source_key) and
+          Map.delete(current, :disabled_skill_keys) == Map.delete(expected, :disabled_skill_keys)
+
+      _ ->
+        false
     end
   end
 
@@ -285,6 +374,7 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
       when is_binary(reference) and is_binary(arguments) and is_list(opts) do
     with {:ok, source, skill_id} <- configured_reference(reference),
          :ok <- preparable(source),
+         false <- MapSet.member?(source.disabled_skill_keys, skill_id),
          {:ok, remote} <- remote_source(source, opts),
          {:ok, %PreparedSkill{} = prepared} <-
            RemoteSource.prepare(remote, skill_id, offline: source.offline?) do
@@ -305,11 +395,30 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
          ]
        }}
     else
+      true -> {:error, safe_error(:skill_disabled)}
       {:error, %Error{} = error} -> {:error, remote_error(error)}
       {:error, %{code: _code} = error} -> {:error, error}
       {:error, code} when is_atom(code) -> {:error, safe_error(code)}
     end
   end
+
+  @doc "Reads a published skill bundle for preview, including skills disabled on this host."
+  def preview(
+        %{source_id: source_id, source_key: key, revision: revision, artifact_digest: digest} =
+          skill
+      )
+      when is_binary(revision) and is_binary(digest) do
+    with {:ok, source} <- configured_source(source_id),
+         :ok <- preparable(source),
+         {:ok, remote} <- remote_source(source, []),
+         {:ok, prepared} <-
+           RemoteSource.prepare(remote, key, revision: revision, offline: source.offline?),
+         :ok <- exact_digest(prepared, skill) do
+      {:ok, prepared}
+    end
+  end
+
+  def preview(_skill), do: {:error, :artifact_unavailable}
 
   defp configured_source(source_id) when is_binary(source_id) and source_id != "" do
     case Enum.find(ConfigManager.skill_sources(), &(&1.source_id == source_id)) do
@@ -406,10 +515,13 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
       description: descriptor.description || "",
       reference: source.source_id <> ":" <> ref.skill_id,
       source_kind: "backplane",
+      disable_model_invocation?: Map.get(descriptor, :disable_model_invocation),
       manual_only?:
         not source.discovery? or Map.get(descriptor, :disable_model_invocation) == true,
       argument_hint: optional_descriptor_field(descriptor, :argument_hint),
-      enabled?: descriptor.publication_status == "ready",
+      enabled?:
+        descriptor.publication_status == "ready" and
+          not MapSet.member?(source.disabled_skill_keys, ref.skill_id),
       revision: descriptor.revision,
       artifact_digest: descriptor.artifact_digest,
       status: descriptor.publication_status,

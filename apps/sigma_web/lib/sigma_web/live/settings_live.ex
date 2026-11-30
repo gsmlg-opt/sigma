@@ -3,8 +3,10 @@ defmodule Sigma.Web.SettingsLive do
 
   alias Sigma.Agent.ContextBuilder
   alias Sigma.Session.{ConfigEvents, ConfigManager, Providers, Skills}
-  alias Sigma.Web.SkillSelection
-  alias Phoenix.LiveView.AsyncResult
+  alias Sigma.Session.Skills.RemoteAdapter
+  alias Sigma.Web.{SkillInventory, SkillSelection}
+  alias Sigma.Web.SkillPreview
+  alias Phoenix.LiveView.{AsyncResult, JS}
 
   @credential_ref_regex ~r/^\{\{credential:([^}]+)\}\}$/
 
@@ -26,6 +28,13 @@ defmodule Sigma.Web.SettingsLive do
      |> assign(:deleting_credential, nil)
      |> assign(:skills_query, "")
      |> assign(:selected_skill_ids, MapSet.new())
+     |> assign(:skills_source, nil)
+     |> assign(:skills_config_revision, 0)
+     |> assign(:skill_preview, nil)
+     |> assign(:preview_skill, nil)
+     |> assign(:skills_inventory_key, nil)
+     |> assign(:skills_inventory, AsyncResult.loading())
+     |> assign(:disabled_local_skills, MapSet.new())
      |> assign(:hooks_file, "")
      |> assign(:selected_id, nil)}
   end
@@ -38,6 +47,17 @@ defmodule Sigma.Web.SettingsLive do
         {:noreply, push_patch(socket, to: ~p"/settings/providers")}
 
       action ->
+        socket =
+          if action == :skills,
+            do: socket,
+            else:
+              assign(socket,
+                skills_source: nil,
+                skills_inventory_key: nil,
+                preview_skill: nil,
+                skill_preview: nil
+              )
+
         {:noreply,
          socket
          |> assign(:selected_id, nil)
@@ -55,11 +75,9 @@ defmodule Sigma.Web.SettingsLive do
             socket
 
           :skills ->
-            send_update(Sigma.Web.RemoteSkillSourcesComponent,
-              id: "settings-remote-skill-sources"
-            )
-
             socket
+            |> refresh_skills_source()
+            |> update(:skills_config_revision, &(&1 + 1))
 
           :plugins ->
             send_update(Sigma.Web.PluginsSettingsComponent,
@@ -147,14 +165,23 @@ defmodule Sigma.Web.SettingsLive do
                   system_prompt={ContextBuilder.system_prompt_template()}
                 />
               <% :skills -> %>
-                <.settings_async_result :let={data} assign={@settings_data}>
-                  <.live_component module={Sigma.Web.RemoteSkillSourcesComponent} id="settings-remote-skill-sources" />
-                  <.render_skills
-                    result={data}
-                    query={@skills_query}
-                    selected_skill_ids={@selected_skill_ids}
+                <.render_skill_detail :if={@preview_skill} skill={@preview_skill} preview={@skill_preview} />
+                <div :if={!@preview_skill}>
+                  <.live_component
+                    module={Sigma.Web.RemoteSkillSourcesComponent}
+                    id="skill-source-settings"
+                    configuration={@skills_source}
+                    revision={@skills_config_revision}
                   />
-                </.settings_async_result>
+                  <.settings_async_result :let={data} assign={@skills_inventory}>
+                    <.render_skills
+                      skills={current_skills(assigns)}
+                      diagnostics={data.diagnostics}
+                      query={@skills_query}
+                      selected_skill_ids={@selected_skill_ids}
+                    />
+                  </.settings_async_result>
+                </div>
               <% :mcp -> %>
                 <.settings_async_result :let={data} assign={@settings_data}>
                   <.render_mcp
@@ -802,17 +829,100 @@ defmodule Sigma.Web.SettingsLive do
     """
   end
 
+  defp render_skill_detail(assigns) do
+    ~H"""
+    <section id="skill-detail" class="min-w-0 space-y-6" phx-mounted={JS.focus(to: "#skill-detail-back")}>
+      <button id="skill-detail-back" type="button" phx-click="close_skill_preview" class="inline-flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+        <.dm_mdi name="arrow-left" class="size-4" />
+        Back to Skills
+      </button>
+      <header class="flex flex-wrap items-center gap-3">
+        <h2 class="break-all text-3xl font-bold">{@skill.name}</h2>
+        <.dm_badge :if={@skill.disable_model_invocation? == true} variant="secondary" size="sm">Manual only</.dm_badge>
+        <.dm_badge variant="ghost" size="sm">{if local_skill?(@skill), do: "Local", else: "Remote"}</.dm_badge>
+      </header>
+
+      <p :if={@preview.loading} role="status" class="text-sm text-on-surface-variant">Loading skill…</p>
+      <.dm_alert :if={@preview.failed} variant="error">Skill preview could not be loaded.</.dm_alert>
+
+      <div :if={@preview.ok?} class={[
+        "grid min-w-0 gap-6",
+        length(@preview.result.files) > 1 && "lg:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)]"
+      ]}>
+        <nav :if={length(@preview.result.files) > 1} aria-label="Skill files" class="min-w-0">
+          <h3 class="mb-2 font-semibold">Files</h3>
+          <ul class="max-h-64 space-y-1 overflow-auto lg:max-h-[65vh]">
+            <li :for={path <- @preview.result.files}>
+              <button
+                type="button"
+                phx-click="preview_skill_file"
+                phx-value-path={path}
+                aria-current={path == @preview.result.path && "true"}
+                class={[
+                  "w-full cursor-pointer break-all rounded px-3 py-2 text-left font-mono text-sm hover:bg-surface-container",
+                  path == @preview.result.path && "bg-primary-container text-on-primary-container"
+                ]}
+              >{path}</button>
+            </li>
+          </ul>
+        </nav>
+        <div id="skill-file-preview" class="min-w-0 space-y-4">
+          <h3 class="break-all font-mono text-lg font-semibold">{@preview.result.path}</h3>
+          <%= case @preview.result.content do %>
+            <% {:document, yaml, body} -> %>
+              <section :if={yaml != ""}>
+                <h4 class="mb-2 text-sm font-semibold">YAML front matter</h4>
+                <div id="skill-frontmatter" class="rounded bg-surface-container p-4 text-sm">
+                  <code class="language-yaml block font-mono">
+                    <span :for={{line, number} <- Enum.with_index(String.split(yaml, ~r/\r?\n/), 1)} class="flex gap-3 leading-6" data-line-number={number}>
+                      <span aria-hidden="true" class="w-8 shrink-0 select-none text-right tabular-nums text-on-surface-variant">{number}</span>
+                      <span class="min-w-0 flex-1 whitespace-pre-wrap break-words">{line}</span>
+                    </span>
+                  </code>
+                </div>
+              </section>
+              <.skill_markdown :if={body != ""} source={body} />
+            <% {:markdown, body} -> %>
+              <.skill_markdown source={body} />
+            <% {:text, body} -> %>
+              <pre class="overflow-auto rounded bg-surface-container p-4 text-sm"><code>{body}</code></pre>
+            <% {:image, uri} -> %>
+              <img src={uri} alt={@preview.result.path} class="max-w-full" />
+            <% :too_large -> %>
+              <p class="text-on-surface-variant">This file is too large to preview.</p>
+            <% :unavailable -> %>
+              <p class="text-on-surface-variant">Preview unavailable for this file.</p>
+          <% end %>
+        </div>
+      </div>
+    </section>
+    """
+  end
+
+  defp skill_markdown(assigns) do
+    ~H"""
+    <.dm_markdown_body
+      id="skill-markdown"
+      class="markdown min-w-0 overflow-x-auto"
+      source={@source}
+      plugins={[MDExGFM]}
+      options={[render: [unsafe: false, hardbreaks: true], sanitize: [rm_tags: ["img"]]]}
+    />
+    """
+  end
+
   defp render_skills(assigns) do
     query = assigns[:query] || ""
     selected_skill_ids = assigns[:selected_skill_ids] || MapSet.new()
-    skills = get_in(assigns, [:result, :skills]) || []
+    skills = assigns.skills
     filtered_skills = filter_skills(skills, query)
+    selectable = Enum.filter(filtered_skills, &selectable_skill?/1)
 
     selected_visible_skill_count =
-      Enum.count(filtered_skills, &MapSet.member?(selected_skill_ids, Skills.identity(&1)))
+      Enum.count(selectable, &MapSet.member?(selected_skill_ids, Skills.identity(&1)))
 
     all_visible_skills_selected? =
-      filtered_skills != [] and selected_visible_skill_count == length(filtered_skills)
+      selectable != [] and selected_visible_skill_count == length(selectable)
 
     some_visible_skills_selected? =
       selected_visible_skill_count > 0 and !all_visible_skills_selected?
@@ -822,29 +932,18 @@ defmodule Sigma.Web.SettingsLive do
       |> assign(:query, query)
       |> assign(:selected_skill_ids, selected_skill_ids)
       |> assign(:filtered_skills, filtered_skills)
+      |> assign(:has_selectable_skills?, selectable != [])
       |> assign(:total_skills, length(skills))
       |> assign(:shown_skills, length(filtered_skills))
       |> assign(:selected_skill_count, MapSet.size(selected_skill_ids))
       |> assign(:all_visible_skills_selected?, all_visible_skills_selected?)
       |> assign(:some_visible_skills_selected?, some_visible_skills_selected?)
       |> assign(:enabled_skills, Enum.count(skills, & &1.enabled?))
-      |> assign(:load_global_skills, ConfigManager.load_global_skills?())
 
     ~H"""
     <div class="space-y-6">
-      <div class="flex justify-between items-center text-on-surface">
-        <div>
-          <h2 class="text-2xl font-bold font-display">Skills</h2>
-          <p class="text-sm text-on-surface-variant mt-1">Globally available Skills</p>
-        </div>
-      </div>
-
-      <.dm_switch id="load-global-skills" name="load_global_skills" checked={@load_global_skills}
-        label="加载 ~/.agents/skills" phx-click="toggle_global_skill_loading"
-        phx-value-enabled={to_string(!@load_global_skills)} />
-
       <div
-        :if={!Enum.empty?(@result.skills)}
+        :if={@total_skills > 0}
         class="flex flex-col gap-3 rounded-2xl border border-outline-variant bg-surface-container-low p-4 md:flex-row md:items-end md:justify-between"
       >
         <form id="skills-filter-form" phx-change="filter_skills" class="w-full md:max-w-md">
@@ -854,7 +953,7 @@ defmodule Sigma.Web.SettingsLive do
             name="skills[query]"
             label="Search"
             value={@query}
-            placeholder="Name, description, or source"
+            placeholder="Name or description"
             phx-debounce="200"
           />
         </form>
@@ -902,15 +1001,15 @@ defmodule Sigma.Web.SettingsLive do
       </div>
 
       <div
-        :if={Enum.empty?(@result.skills)}
+        :if={@total_skills == 0}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
         <.dm_mdi name="auto-fix-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
-        <p class="font-semibold text-on-surface">No global skills found</p>
+        <p class="font-semibold text-on-surface">No skills found</p>
       </div>
 
       <div
-        :if={!Enum.empty?(@result.skills) and Enum.empty?(@filtered_skills)}
+        :if={@total_skills > 0 and @filtered_skills == []}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
         <.dm_mdi name="magnify-close" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
@@ -934,6 +1033,7 @@ defmodule Sigma.Web.SettingsLive do
                   name="skills_select_all"
                   checked={@all_visible_skills_selected?}
                   indeterminate={@some_visible_skills_selected?}
+                  disabled={!@has_selectable_skills?}
                   size="sm"
                   aria-label="Select all shown skills"
                   phx-click="toggle_visible_skill_selection"
@@ -943,6 +1043,7 @@ defmodule Sigma.Web.SettingsLive do
               <th role="columnheader" scope="col" class="min-w-56">Name</th>
               <th role="columnheader" scope="col" class="min-w-28">Enabled</th>
               <th role="columnheader" scope="col" class="min-w-36">Invocation</th>
+              <th role="columnheader" scope="col" class="w-56"><code>disable-model-invocation</code></th>
               <th
                 role="columnheader"
                 scope="col"
@@ -950,13 +1051,13 @@ defmodule Sigma.Web.SettingsLive do
               >
                 Description
               </th>
-              <th role="columnheader" scope="col" class="min-w-96">Source</th>
             </tr>
           </thead>
           <tbody role="row-group">
             <tr :for={skill <- @filtered_skills} :key={Skills.identity(skill)} role="row">
               <td data-label="Select" role="cell" class="w-16">
                 <.dm_checkbox
+                  :if={selectable_skill?(skill)}
                   id={"skill-select-#{SkillSelection.dom_key(skill)}"}
                   name={"skill_selected[#{SkillSelection.dom_key(skill)}]"}
                   checked={MapSet.member?(@selected_skill_ids, Skills.identity(skill))}
@@ -973,44 +1074,39 @@ defmodule Sigma.Web.SettingsLive do
                   <div class="p-2 bg-primary/10 rounded-lg text-primary shrink-0">
                     <.dm_mdi name="auto-fix" class="w-5 h-5" />
                   </div>
-                  <.dm_popover
+                  <button
+                    type="button"
                     id={"skill-name-#{SkillSelection.dom_key(skill)}"}
-                    trigger_mode="hover"
-                    placement="top-start"
-                    arrow={false}
-                    class="max-w-xs"
+                    phx-click="preview_skill"
+                    phx-value-key={SkillSelection.dom_key(skill)}
+                    title={skill.name}
+                    class="settings-skills-name-trigger cursor-pointer text-left font-medium text-primary hover:underline focus-visible:outline"
                   >
-                    <:trigger :let={trigger_attrs}>
-                      <span
-                        {trigger_attrs}
-                        title={skill.name}
-                        class="settings-skills-name-trigger font-bold cursor-help"
-                      >
-                        {skill.name}
-                      </span>
-                    </:trigger>
-                    <p class="font-mono text-xs font-semibold text-on-surface break-all">
-                      {skill.name}
-                    </p>
-                  </.dm_popover>
+                    {skill.name}
+                  </button>
                 </div>
               </td>
               <td data-label="Enabled" role="cell" class="min-w-28">
                 <.dm_switch
+                  :if={selectable_skill?(skill)}
                   id={"skill-enabled-#{SkillSelection.dom_key(skill)}"}
                   name={"skill_enabled[#{SkillSelection.dom_key(skill)}]"}
                   checked={skill.enabled?}
                   size="sm"
                   aria-label={"Enable #{skill.name}"}
                   phx-click="toggle_skill"
-                  phx-value-name={skill.name}
+                  phx-value-key={SkillSelection.dom_key(skill)}
                   phx-value-enabled={to_string(!skill.enabled?)}
                 />
+                <span :if={!selectable_skill?(skill)}>Unavailable</span>
               </td>
               <td data-label="Invocation" role="cell" class="min-w-36">
                 <span class="inline-flex rounded-full bg-surface-container-high px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
-                  Manual
+                  {skill_invocation(skill)}
                 </span>
+              </td>
+              <td data-label="disable-model-invocation" role="cell">
+                <code>{skill_disable_model_invocation(skill)}</code>
               </td>
               <td
                 data-label="Description"
@@ -1038,23 +1134,18 @@ defmodule Sigma.Web.SettingsLive do
                   </p>
                 </.dm_popover>
               </td>
-              <td data-label="Source" role="cell" class="min-w-96">
-                <code class="block text-[11px] font-mono text-on-surface-variant break-all">
-                  {skill.source_id}
-                </code>
-              </td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <div :if={!Enum.empty?(@result.diagnostics)} class="rounded-2xl border border-warning/30 bg-warning/10 p-4 text-warning">
+      <div :if={@diagnostics != []} class="rounded-2xl border border-warning/30 bg-warning/10 p-4 text-warning">
         <div class="flex items-center gap-2 font-bold mb-2">
           <.dm_mdi name="alert-outline" class="w-5 h-5" />
           <span>Some skills could not be loaded</span>
         </div>
         <ul class="space-y-1 text-sm">
-          <li :for={diagnostic <- @result.diagnostics}>
+          <li :for={diagnostic <- @diagnostics}>
             {diagnostic.message}
           </li>
         </ul>
@@ -1738,13 +1829,8 @@ defmodule Sigma.Web.SettingsLive do
 
   # Skills Handlers
 
-  @impl true
-  def handle_event("toggle_global_skill_loading", %{"enabled" => enabled}, socket) do
-    :ok = ConfigManager.set_load_global_skills(enabled == "true")
-
-    {:noreply,
-     socket |> assign(:selected_skill_ids, MapSet.new()) |> reload_current_settings_data()}
-  end
+  def handle_event("refresh_skills", _, %{assigns: %{live_action: :skills}} = socket),
+    do: {:noreply, refresh_skills_source(socket, true)}
 
   def handle_event("filter_skills", %{"skills" => %{"query" => query}}, socket) do
     {:noreply, assign(socket, :skills_query, trim_form_value(query))}
@@ -1761,10 +1847,18 @@ defmodule Sigma.Web.SettingsLive do
         %{"source-id" => source_id, "skill-id" => skill_id, "selected" => selected},
         socket
       ) do
+    identity = {source_id, skill_id}
+
+    valid? =
+      Enum.any?(
+        current_skills(socket.assigns),
+        &(selectable_skill?(&1) and Skills.identity(&1) == identity)
+      )
+
     selection =
       SkillSelection.set(
         socket.assigns.selected_skill_ids,
-        [{source_id, skill_id}],
+        if(valid?, do: [identity], else: []),
         selected == "true"
       )
 
@@ -1774,7 +1868,8 @@ defmodule Sigma.Web.SettingsLive do
   @impl true
   def handle_event("toggle_visible_skill_selection", %{"selected" => selected}, socket) do
     visible =
-      Skills.list_global().skills
+      current_skills(socket.assigns)
+      |> Enum.filter(&selectable_skill?/1)
       |> filter_skills(socket.assigns.skills_query)
       |> Enum.map(&Skills.identity/1)
 
@@ -1788,31 +1883,42 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   @impl true
-  def handle_event("toggle_skill", %{"name" => name, "enabled" => enabled}, socket) do
-    enabled? = enabled == "true"
-    ConfigManager.set_global_skill_enabled(name, enabled?)
-
-    {:noreply,
-     socket
-     |> reload_current_settings_data()
-     |> put_flash(:info, skill_status_message(name, enabled?))}
+  def handle_event("toggle_skill", %{"key" => key, "enabled" => enabled}, socket) do
+    skills = Enum.filter(current_skills(socket.assigns), &(SkillSelection.dom_key(&1) == key))
+    {:noreply, update_skill_selection(socket, skills, enabled == "true")}
   end
 
   @impl true
   def handle_event("set_selected_skills_enabled", %{"enabled" => enabled}, socket) do
-    enabled? = enabled == "true"
-
-    names =
-      SkillSelection.names(socket.assigns.selected_skill_ids, Skills.list_global().skills)
-
-    ConfigManager.set_global_skills_enabled(names, enabled?)
+    skills =
+      Enum.filter(
+        current_skills(socket.assigns),
+        &MapSet.member?(socket.assigns.selected_skill_ids, Skills.identity(&1))
+      )
 
     {:noreply,
      socket
      |> assign(:selected_skill_ids, MapSet.new())
-     |> reload_current_settings_data()
-     |> put_flash(:info, bulk_skill_status_message(names, enabled?))}
+     |> update_skill_selection(skills, enabled == "true")}
   end
+
+  def handle_event("preview_skill", %{"key" => key}, socket) do
+    case Enum.find(current_skills(socket.assigns), &(SkillSelection.dom_key(&1) == key)) do
+      nil -> {:noreply, socket}
+      skill -> {:noreply, load_skill_preview(assign(socket, :preview_skill, skill), nil)}
+    end
+  end
+
+  def handle_event("preview_skill_file", %{"path" => path}, socket) do
+    preview = socket.assigns.skill_preview
+
+    if socket.assigns.preview_skill && preview && preview.ok? && path in preview.result.files,
+      do: {:noreply, load_skill_preview(socket, path)},
+      else: {:noreply, socket}
+  end
+
+  def handle_event("close_skill_preview", _, socket),
+    do: {:noreply, assign(socket, preview_skill: nil, skill_preview: nil)}
 
   @impl true
   def handle_event("new_mcp_server", _, socket) do
@@ -1907,10 +2013,14 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp load_settings_action(socket, action)
-       when action in [:providers, :credentials, :skills, :mcp] do
+       when action in [:providers, :credentials, :mcp] do
     socket
     |> clear_settings_transient_state(action)
     |> assign_settings_data_async(action)
+  end
+
+  defp load_settings_action(socket, :skills) do
+    refresh_skills_source(socket)
   end
 
   defp load_settings_action(socket, :system_prompt) do
@@ -1926,6 +2036,132 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp load_settings_action(socket, _action), do: socket
+
+  defp refresh_skills_source(socket, refresh? \\ false) do
+    config = ConfigManager.skill_source_configuration()
+    {key, load} = skill_inventory_request(config)
+    changed? = key != socket.assigns.skills_inventory_key
+
+    socket =
+      socket
+      |> assign(:skills_source, config)
+      |> assign(:disabled_local_skills, disabled_local_skills(config.mode))
+
+    socket =
+      if changed? do
+        assign(socket, selected_skill_ids: MapSet.new(), preview_skill: nil, skill_preview: nil)
+      else
+        socket
+      end
+
+    if changed? or refresh? do
+      load_skill_inventory(socket, key, load, refresh?)
+    else
+      socket
+    end
+  end
+
+  defp skill_inventory_request(%{mode: "remote", source: source}) do
+    credential = ConfigManager.credential_supplier(source.credential_id).() || ""
+    connection = {Map.delete(source, :disabled_skill_keys), :crypto.hash(:sha256, credential)}
+
+    {{ConfigManager.agent_dir(), :remote, connection},
+     fn -> RemoteAdapter.inventory([source]) end}
+  end
+
+  defp skill_inventory_request(%{mode: "local"}) do
+    scope = {Skills.global_skills_dir(), ConfigManager.load_global_skills?()}
+    {{ConfigManager.agent_dir(), :local, scope}, &Skills.list_global/0}
+  end
+
+  defp disabled_local_skills("local"), do: MapSet.new(ConfigManager.disabled_global_skills())
+  defp disabled_local_skills("remote"), do: MapSet.new()
+
+  defp load_skill_inventory(socket, key, load, refresh?) do
+    socket
+    |> cancel_async(:skills_inventory)
+    |> assign(:skills_inventory_key, key)
+    |> assign(:skills_inventory, AsyncResult.loading())
+    |> assign_async(:skills_inventory, fn ->
+      case SkillInventory.fetch(key, load, refresh?) do
+        {:ok, result} -> {:ok, %{skills_inventory: result}}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
+  defp current_skills(%{
+         skills_source: %{mode: "remote", source: source},
+         skills_inventory: %{result: %{skills: skills}}
+       }) do
+    Enum.map(skills, fn skill ->
+      %{
+        skill
+        | enabled?:
+            skill.status == "ready" and
+              not MapSet.member?(source.disabled_skill_keys, skill.source_key)
+      }
+    end)
+  end
+
+  defp current_skills(%{
+         skills_source: %{mode: "local"},
+         skills_inventory: %{result: %{skills: skills}},
+         disabled_local_skills: disabled
+       }) do
+    Enum.map(skills, &%{&1 | enabled?: not MapSet.member?(disabled, &1.name)})
+  end
+
+  defp current_skills(_assigns), do: []
+
+  defp update_skill_selection(socket, skills, enabled?) do
+    skills = Enum.filter(skills, &selectable_skill?/1)
+    names = Enum.map(skills, & &1.name)
+
+    case {skills, socket.assigns.skills_source} do
+      {[], _config} ->
+        put_flash(socket, :info, "No matching skills")
+
+      {skills, %{mode: "remote", source: source}} ->
+        keys = Enum.map(skills, & &1.source_key)
+
+        case ConfigManager.set_remote_skills_enabled(source.source_id, keys, enabled?) do
+          :ok ->
+            socket
+            |> refresh_skills_source()
+            |> put_flash(:info, bulk_skill_status_message(names, enabled?))
+
+          {:error, _} ->
+            put_flash(socket, :error, "The remote source changed. Try again.")
+        end
+
+      {_skills, _config} ->
+        :ok = ConfigManager.set_global_skills_enabled(names, enabled?)
+
+        socket
+        |> refresh_skills_source()
+        |> put_flash(:info, bulk_skill_status_message(names, enabled?))
+    end
+  end
+
+  defp load_skill_preview(socket, path) do
+    skill = socket.assigns.preview_skill
+    prepared = if path, do: Map.get(socket.assigns.skill_preview.result, :prepared)
+
+    socket
+    |> assign(:skill_preview, AsyncResult.loading())
+    |> assign_async(:skill_preview, fn ->
+      result =
+        if prepared,
+          do: SkillPreview.remote_file(prepared, path),
+          else: SkillPreview.load(skill, path)
+
+      case result do
+        {:ok, preview} -> {:ok, %{skill_preview: preview}}
+        {:error, _} -> {:error, :preview_unavailable}
+      end
+    end)
+  end
 
   defp clear_settings_transient_state(socket, action) do
     socket
@@ -1976,7 +2212,7 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp reload_current_settings_data(%{assigns: %{live_action: action}} = socket)
-       when action in [:providers, :credentials, :skills, :mcp],
+       when action in [:providers, :credentials, :mcp],
        do: assign_settings_data_async(socket, action)
 
   defp reload_current_settings_data(socket), do: socket
@@ -1997,10 +2233,6 @@ defmodule Sigma.Web.SettingsLive do
     %{
       credentials: credential_rows(config["credentials"])
     }
-  end
-
-  defp load_settings_data(:skills) do
-    Skills.list_global()
   end
 
   defp load_settings_data(:mcp) do
@@ -2069,17 +2301,36 @@ defmodule Sigma.Web.SettingsLive do
       skill.name,
       skill.description,
       skill.source_id,
+      if(local_skill?(skill), do: "local", else: "remote"),
       if(skill.enabled?, do: "enabled", else: "disabled"),
-      if(skill.disable_model_invocation?, do: "manual", else: "model")
+      skill_invocation(skill),
+      if(skill.disable_model_invocation? == true, do: "disable-model-invocation"),
+      if(local_skill?(skill) and not skill.disable_model_invocation?, do: "model")
     ]
     |> Enum.join(" ")
     |> String.downcase()
   end
 
+  defp local_skill?(%Skills.Skill{}), do: true
+  defp local_skill?(_skill), do: false
+
+  defp selectable_skill?(%{status: status}), do: status == "ready"
+  defp selectable_skill?(%Skills.Skill{}), do: true
+
+  defp skill_invocation(%{manual_only?: false, disable_model_invocation?: false}), do: "Model"
+  defp skill_invocation(%{manual_only?: false}), do: "—"
+  defp skill_invocation(_skill), do: "Manual"
+
+  defp skill_disable_model_invocation(%{disable_model_invocation?: value})
+       when is_boolean(value),
+       do: to_string(value)
+
+  defp skill_disable_model_invocation(_skill), do: "—"
+
   defp skill_status_message(name, true), do: "#{name} enabled"
   defp skill_status_message(name, false), do: "#{name} disabled"
 
-  defp bulk_skill_status_message([], _enabled?), do: "No matching skills"
+  defp bulk_skill_status_message([name], enabled?), do: skill_status_message(name, enabled?)
 
   defp bulk_skill_status_message(names, true), do: "#{length(names)} skills enabled"
   defp bulk_skill_status_message(names, false), do: "#{length(names)} skills disabled"

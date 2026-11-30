@@ -467,6 +467,111 @@ defmodule Sigma.Session.ConfigManager do
     end)
   end
 
+  def skill_source_configuration do
+    transaction(fn ->
+      settings = load_json(@settings_file, %{})
+      sources = normalize_skill_sources(settings["skillSources"])
+      active = Enum.find(sources, & &1.enabled?)
+      remembered = Enum.find(sources, &(&1.source_id == settings["selectedSkillSource"]))
+
+      %{
+        mode: if(active, do: "remote", else: "local"),
+        source: active || remembered,
+        sources: sources
+      }
+    end)
+  end
+
+  def configure_skill_source(mode, id, provider_id)
+      when mode in ["local", "remote"] and is_binary(id) and is_binary(provider_id) do
+    transaction(fn ->
+      settings = load_json(@settings_file, %{})
+
+      sources =
+        Map.new(skill_sources(), &{&1.source_id, raw_skill_source(settings, &1.source_id)})
+
+      with {:ok, active} <- chosen_skill_source(mode, sources[id], id, provider_id) do
+        configured =
+          Map.new(sources, fn {source_id, source} ->
+            {source_id, Map.put(source, "enabled", false)}
+          end)
+
+        {configured, settings} =
+          if active do
+            {Map.put(configured, id, active), Map.put(settings, "selectedSkillSource", id)}
+          else
+            {configured, settings}
+          end
+
+        settings =
+          settings
+          |> Map.put("loadGlobalSkills", mode == "local")
+          |> Map.put("skillSources", Map.merge(settings["skillSources"] || %{}, configured))
+
+        :ok = save_json(@settings_file, settings)
+        Sigma.Session.ConfigEvents.broadcast()
+        :ok
+      end
+    end)
+  end
+
+  def configure_skill_source(_mode, _id, _provider_id), do: {:error, :invalid_source}
+
+  defp chosen_skill_source("local", _source, _id, _provider_id), do: {:ok, nil}
+
+  defp chosen_skill_source("remote", source, id, provider_id) when byte_size(id) > 0 do
+    cond do
+      provider_id != "" ->
+        with {:ok, _} <- Sigma.Session.Providers.resolve_service(provider_id, :skills) do
+          {:ok, skill_source_attrs(source, id, %{"providerId" => provider_id, "enabled" => true})}
+        end
+
+      source != nil and trim_config_value(source["providerId"]) == "" ->
+        {:ok, Map.put(source, "enabled", true)}
+
+      true ->
+        {:error, :provider_required}
+    end
+  end
+
+  defp chosen_skill_source(_mode, _source, _id, _provider_id), do: {:error, :invalid_source}
+
+  def set_remote_skills_enabled(source_id, keys, enabled?)
+      when is_binary(source_id) and is_list(keys) and is_boolean(enabled?) do
+    transaction(fn ->
+      settings = load_json(@settings_file, %{})
+
+      with %{"kind" => "backplane"} = source <- raw_skill_source(settings, source_id),
+           true <- source["enabled"] != false do
+        current = disabled_remote_skill_keys(source)
+        selected = keys |> Enum.filter(&(is_binary(&1) and &1 != "")) |> MapSet.new()
+
+        disabled =
+          if enabled?,
+            do: MapSet.difference(current, selected),
+            else: MapSet.union(current, selected)
+
+        settings =
+          put_in(settings, ["skillSources", source_id, "disabledSkills"], Enum.sort(disabled))
+
+        :ok = save_json(@settings_file, settings)
+        Sigma.Session.ConfigEvents.broadcast()
+        :ok
+      else
+        _ -> {:error, :invalid_source}
+      end
+    end)
+  end
+
+  defp raw_skill_source(settings, id), do: get_in(settings, ["skillSources", id])
+
+  defp disabled_remote_skill_keys(source) do
+    source["disabledSkills"]
+    |> List.wrap()
+    |> Enum.filter(&is_binary/1)
+    |> MapSet.new()
+  end
+
   def put_skill_source(id, attrs) when is_binary(id) and is_map(attrs) do
     transaction(fn ->
       id = String.trim(id)
@@ -476,36 +581,28 @@ defmodule Sigma.Session.ConfigManager do
       else
         settings = load_json(@settings_file, %{})
         sources = settings["skillSources"] || %{}
-        source = Map.merge(sources[id] || %{}, stringify_keys(attrs))
-
-        source =
-          source
-          |> Map.put_new("kind", "backplane")
-          |> Map.put_new("accessContextId", "sigma:" <> id)
-
-        source =
-          Map.take(source, [
-            "kind",
-            "name",
-            "providerId",
-            "baseUrl",
-            "credentialId",
-            "accessContextId",
-            "enabled",
-            "offline",
-            "discovery"
-          ])
-
-        source =
-          if trim_config_value(source["providerId"]) != "",
-            do: Map.drop(source, ["baseUrl", "credentialId"]),
-            else: Map.delete(source, "providerId")
+        source = skill_source_attrs(sources[id], id, attrs)
 
         save_json(@settings_file, Map.put(settings, "skillSources", Map.put(sources, id, source)))
         Sigma.Session.ConfigEvents.broadcast()
         {:ok, skill_sources()}
       end
     end)
+  end
+
+  defp skill_source_attrs(source, id, attrs) do
+    source =
+      (source || %{})
+      |> Map.merge(stringify_keys(attrs))
+      |> Map.put_new("kind", "backplane")
+      |> Map.put_new("accessContextId", "sigma:" <> id)
+      |> Map.take(
+        ~w(kind name providerId baseUrl credentialId accessContextId enabled offline discovery disabledSkills)
+      )
+
+    if trim_config_value(source["providerId"]) != "",
+      do: Map.drop(source, ["baseUrl", "credentialId"]),
+      else: Map.delete(source, "providerId")
   end
 
   def delete_skill_source(id) when is_binary(id) do
@@ -675,6 +772,7 @@ defmodule Sigma.Session.ConfigManager do
       enabled?: source["enabled"] != false,
       offline?: source["offline"] == true,
       discovery?: source["discovery"] == true,
+      disabled_skill_keys: disabled_remote_skill_keys(source),
       resolution_error: nil
     }
 

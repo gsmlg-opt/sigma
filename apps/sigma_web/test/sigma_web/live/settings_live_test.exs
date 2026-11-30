@@ -315,78 +315,38 @@ defmodule Sigma.Web.SettingsLiveTest do
   end
 
   @tag :tmp_dir
-  test "remote source editor persists explicit model discovery", %{conn: conn, tmp_dir: dir} do
-    with_agent_dir(dir, fn ->
-      File.mkdir_p!(Path.join(dir, "agent"))
-
-      File.write!(
-        Path.join([dir, "agent", "auth.json"]),
-        Formata.JSON.encode!(%{"fixture" => %{"type" => "api_key", "key" => "test-only"}})
-      )
-
-      {:ok, _} =
-        Sigma.Session.ConfigManager.put_skill_source("remote-one", %{
-          "baseUrl" => "https://skills.test",
-          "credentialId" => "fixture"
-        })
-
-      refute hd(Sigma.Session.ConfigManager.skill_sources()).discovery?
-      {:ok, view, _} = live(conn, "/settings/skills")
-      render_async(view)
-
-      view
-      |> element("button[phx-click='edit_remote_source'][phx-value-id='remote-one']")
-      |> render_click()
-
-      view
-      |> form("#remote-source-form", %{"source" => %{"discovery" => "true"}})
-      |> render_submit()
-
-      assert hd(Sigma.Session.ConfigManager.skill_sources()).discovery?
-      {:ok, restored, _} = live(conn, "/settings/skills")
-      render_async(restored)
-
-      restored
-      |> element("button[phx-click='edit_remote_source'][phx-value-id='remote-one']")
-      |> render_click()
-
-      assert has_element?(
-               restored,
-               "select[name='source[discovery]'] option[value='true'][selected]"
-             )
-    end)
-  end
-
-  @tag :tmp_dir
-  test "global directory switch persists and hides newly added global skills", %{
+  test "source modal remembers the saved remote connection and its settings", %{
     conn: conn,
     tmp_dir: dir
   } do
-    previous = Application.get_env(:sigma_session, :global_skills_dir)
-    global = Path.join(dir, "global")
-    Application.put_env(:sigma_session, :global_skills_dir, global)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:sigma_session, :global_skills_dir, previous),
-        else: Application.delete_env(:sigma_session, :global_skills_dir)
-    end)
-
-    write_skill(global, "visible-marker", "Initially visible")
-
     with_agent_dir(dir, fn ->
+      {:ok, _} =
+        Sigma.Session.ConfigManager.put_skill_source("remote-one", %{
+          "baseUrl" => "https://skills.test",
+          "offline" => true,
+          "discovery" => true
+        })
+
       {:ok, view, _} = live(conn, "/settings/skills")
-      assert render_async(view) =~ "visible-marker"
-      view |> element("#load-global-skills") |> render_click()
-      refute Sigma.Session.ConfigManager.load_global_skills?()
-      write_skill(global, "later-marker", "Added while disabled")
-      html = render_async(view)
-      refute html =~ "visible-marker"
-      refute html =~ "later-marker"
+      render_async(view, 2000)
+      refute render(view) =~ "https://skills.test"
+      view |> element("#configure-skills") |> render_click()
+      assert has_element?(view, "#skill-source-form", "https://skills.test")
+      view |> form("#skill-source-form", %{"source" => %{"mode" => "local"}}) |> render_submit()
+
+      assert [%{enabled?: false}] = Sigma.Session.ConfigManager.skill_sources()
       {:ok, restored, _} = live(conn, "/settings/skills")
-      refute render_async(restored) =~ "later-marker"
-      restored |> element("#load-global-skills") |> render_click()
-      assert render_async(restored) =~ "later-marker"
+      restored |> element("#configure-skills") |> render_click()
+
+      restored
+      |> form("#skill-source-form", %{"source" => %{"mode" => "remote"}})
+      |> render_change()
+
+      assert has_element?(restored, "#skill-source-form", "https://skills.test")
+      restored |> form("#skill-source-form") |> render_submit()
+
+      assert [%{source_id: "remote-one", enabled?: true, offline?: true, discovery?: true}] =
+               Sigma.Session.ConfigManager.skill_sources()
     end)
   end
 
@@ -458,6 +418,7 @@ defmodule Sigma.Web.SettingsLiveTest do
             "remote-one" => %{
               "kind" => "backplane",
               "name" => "Remote One",
+              "enabled" => false,
               "baseUrl" => "https://skills.example.test",
               "credentialId" => "remote-token",
               "accessContextId" => "client:sigma"
@@ -498,10 +459,9 @@ defmodule Sigma.Web.SettingsLiveTest do
                &(!&1.disable_model_invocation?)
              )
 
-      assert html =~ ~s(id="settings-remote-skill-sources")
-      assert html =~ "Remote One"
-      assert html =~ "Configured"
-      assert html =~ "skills.example.test"
+      assert html =~ ~s(id="skill-source-settings")
+      refute html =~ "Remote One"
+      refute html =~ "skills.example.test"
       refute html =~ global_skills_dir
       assert html =~ "global"
       assert_settings_table(html, "skills-table")
@@ -509,7 +469,9 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert_skill_selected(html, "global-skill", false)
       assert_select_all_checked(html, false)
       assert_skill_description_popover(html, "global-skill")
-      assert_skill_name_popover(html, "global-skill")
+      assert has_element?(view, "button[phx-click='preview_skill']", "global-skill")
+
+      write_skill(global_skills_dir, "new-on-disk", "Only visible after refreshing")
 
       view
       |> element("input[aria-label='Enable global-skill']")
@@ -519,6 +481,14 @@ defmodule Sigma.Web.SettingsLiveTest do
 
       assert Sigma.Session.ConfigManager.disabled_global_skills() == ["global-skill"]
       assert_skill_enabled(html, "global-skill", false)
+      refute has_element?(view, "button[title='new-on-disk']")
+
+      {:ok, reopened, _} = live(conn, "/settings/skills")
+      render_async(reopened, 2000)
+      assert has_element?(reopened, "button[title='global-skill']")
+      refute has_element?(reopened, "button[title='new-on-disk']")
+      reopened |> element("#refresh-skills") |> render_click()
+      assert render_async(reopened, 2000) =~ "new-on-disk"
 
       view
       |> form("#skills-filter-form", %{"skills" => %{"query" => "other"}})
@@ -873,18 +843,6 @@ defmodule Sigma.Web.SettingsLiveTest do
     assert css =~ "max-width: 25%;"
     assert css =~ "overflow: hidden;"
     assert css =~ "text-overflow: ellipsis;"
-  end
-
-  defp assert_skill_name_popover(html, name) do
-    tree = Floki.parse_document!(html)
-    popover_id = "skill-name-#{skill_row_suffix(tree, name)}"
-    [popover] = Floki.find(tree, "##{popover_id}")
-    assert Floki.find(tree, ".settings-skills-name-trigger[interestfor='#{popover_id}']") != []
-    assert Floki.text(popover) =~ name
-    assert Floki.attribute(popover, "popover") == ["auto"]
-
-    css = File.read!(@app_css)
-    assert css =~ ".settings-skills-name-trigger"
   end
 
   defp skill_row_suffix(tree, name) do
