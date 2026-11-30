@@ -384,7 +384,7 @@ function Message(props) {
   ]
 
   if (message.role === "user") {
-    return h(Chat, { id: targetId, placement: "end", role: "article", className: "sigma-chat-user mx-auto w-full max-w-4xl", "data-message-id": message.id },
+    return h(Chat, { id: targetId, placement: "end", role: "article", className: "sigma-chat-user w-full", "data-message-id": message.id },
       h(Chat.Header, null, message.author, " ", h(MessageTime, { timestamp: metadata.timestamp })),
       h(Chat.Bubble, { color: "secondary", collapsible: true },
         message.content && h(Markdown, { markdown: message.content, className: "chat-bubble-content" }), ...images),
@@ -396,7 +396,7 @@ function Message(props) {
   const { work, answer } = splitWork(blocks)
   const running = message.status === "streaming" || message.turnStatus === "running" ||
     work.some((block) => block.type === "tool" && block.status === "running")
-  return h(Chat.Agent, { id: targetId, timeline, role: "article", className: "sigma-chat-agent mx-auto w-full max-w-4xl", "data-message-id": message.id },
+  return h(Chat.Agent, { id: targetId, timeline, role: "article", className: "sigma-chat-agent w-full", "data-message-id": message.id },
     message.role !== "assistant" && h("div", { className: "sigma-message-role" }, message.author),
     work.length > 0 && h(Chat.Work, null,
       h(Chat.WorkSummary, null, workSummary(work, running)),

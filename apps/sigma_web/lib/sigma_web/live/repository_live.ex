@@ -44,7 +44,7 @@ defmodule Sigma.Web.RepositoryLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="flex min-h-[calc(100vh-64px)]">
+    <div class="flex min-h-[calc(100dvh-4rem)] flex-col md:flex-row">
       <!-- Sidebar -->
       <.project_sidebar
         workdir={@workdir}
@@ -53,8 +53,8 @@ defmodule Sigma.Web.RepositoryLive do
       />
 
       <!-- Content -->
-      <main class="flex-1 p-8 bg-surface text-on-surface font-sans">
-        <div class="max-w-5xl mx-auto">
+      <main class="min-w-0 flex-1 bg-surface p-4 font-sans text-on-surface md:p-8">
+        <div class="w-full">
           <div class="flex justify-between items-end mb-8 border-b border-outline-variant pb-6">
             <div>
               <h1 class="font-display text-4xl font-bold">Sessions</h1>

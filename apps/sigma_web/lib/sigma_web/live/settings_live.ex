@@ -81,73 +81,35 @@ defmodule Sigma.Web.SettingsLive do
 
   @impl true
   def render(assigns) do
+    nav_action =
+      if general_settings_action?(assigns.live_action), do: :general, else: assigns.live_action
+
+    assigns = assign(assigns, :nav_action, nav_action)
+
     ~H"""
-    <div class="flex flex-col md:flex-row min-h-[calc(100vh-64px)]">
-      <aside class="w-full md:w-56 lg:w-64 bg-secondary text-secondary-content border-r border-outline-variant p-5 shrink-0 flex flex-col">
-        <div class="flex items-center gap-2 mb-6 text-on-secondary">
-          <.dm_mdi name="cog-outline" class="w-4 h-4 opacity-70" />
-          <span class="text-xs uppercase tracking-widest font-bold opacity-70">Settings</span>
-        </div>
-
-        <nav class="flex flex-col gap-3">
+    <div class="flex min-h-[calc(100dvh-4rem)] flex-col md:flex-row has-[>nav[data-collapsed=true]]:flex-row">
+      <.dm_left_menu
+        id="settings-navigation"
+        nav_label="Settings"
+        collapsible
+        class="top-16 max-h-[50dvh] border-b border-outline-variant bg-secondary p-2 text-secondary-content [--dm-left-menu-width:100%] [--nested-menu-muted:var(--color-secondary-content)] data-[collapsed=true]:sticky data-[collapsed=true]:h-[calc(100dvh-4rem)] data-[collapsed=true]:max-h-none data-[collapsed=true]:border-r data-[collapsed=true]:border-b-0 md:sticky md:h-[calc(100dvh-4rem)] md:max-h-none md:border-r md:border-b-0 md:[--dm-left-menu-width:14rem] lg:[--dm-left-menu-width:16rem]"
+      >
+        <:title>Settings</:title>
+        <:menu :for={{action, label, icon, path} <- settings_navigation()}>
           <.dm_link
-            patch={~p"/settings/appearance"}
-            class={settings_nav_class(@live_action, :appearance)}
+            patch={path}
+            title={label}
+            aria-current={if @nav_action == action, do: if(action == :general, do: "location", else: "page")}
+            class={settings_nav_class(@nav_action, action)}
           >
-            <.dm_mdi name="palette-outline" class="w-5 h-5" />
-            <span>Appearance</span>
+            <.dm_mdi name={icon} class="size-5 shrink-0" aria-hidden="true" />
+            <span data-left-menu-label>{label}</span>
           </.dm_link>
-
-          <.dm_link patch={~p"/settings/providers"} class={settings_nav_class(@live_action, :providers)}>
-            <.dm_mdi name="robot-outline" class="w-5 h-5" />
-            <span>Providers</span>
-          </.dm_link>
-
-          <.dm_link patch={~p"/settings/models"} class={settings_nav_class(@live_action, :models)}>
-            <.dm_mdi name="view-grid-outline" class="w-5 h-5" />
-            <span>Models</span>
-          </.dm_link>
-
-          <.dm_link
-            patch={~p"/settings/credentials"}
-            class={settings_nav_class(@live_action, :credentials)}
-          >
-            <.dm_mdi name="key-outline" class="w-5 h-5" />
-            <span>Credentials</span>
-          </.dm_link>
-
-          <.dm_link
-            patch={~p"/settings/system_prompt"}
-            class={settings_nav_class(@live_action, :system_prompt)}
-          >
-            <.dm_mdi name="text-box-outline" class="w-5 h-5" />
-            <span>Context</span>
-          </.dm_link>
-
-          <.dm_link patch={~p"/settings/skills"} class={settings_nav_class(@live_action, :skills)}>
-            <.dm_mdi name="auto-fix" class="w-5 h-5" />
-            <span>Skills</span>
-          </.dm_link>
-
-          <.dm_link patch={~p"/settings/plugins"} class={settings_nav_class(@live_action, :plugins)}>
-            <.dm_mdi name="puzzle-outline" class="w-5 h-5" />
-            <span>Plugins</span>
-          </.dm_link>
-
-          <.dm_link patch={~p"/settings/mcp"} class={settings_nav_class(@live_action, :mcp)}>
-            <.dm_mdi name="server-network-outline" class="w-5 h-5" />
-            <span>MCP</span>
-          </.dm_link>
-
-          <.dm_link patch={~p"/settings/hooks"} class={settings_nav_class(@live_action, :hooks)}>
-            <.dm_mdi name="hook" class="w-5 h-5" />
-            <span>Hooks</span>
-          </.dm_link>
-        </nav>
-      </aside>
+        </:menu>
+      </.dm_left_menu>
 
       <main class="min-w-0 flex-1 p-4 md:p-8 bg-surface text-on-surface font-sans overflow-x-hidden">
-        <div class="max-w-6xl mx-auto">
+        <div class="w-full">
           <div class="mb-10 flex justify-between items-end text-on-surface border-b border-outline-variant pb-6">
             <div>
               <h1 class="font-display text-4xl font-bold mb-2 tracking-tight">Settings</h1>
@@ -155,66 +117,122 @@ defmodule Sigma.Web.SettingsLive do
             </div>
           </div>
 
-          <%= case @live_action do %>
-            <% :appearance -> %>
-              <.render_appearance theme={@theme} />
-            <% :providers -> %>
-              <.settings_async_result :let={data} assign={@settings_data}>
-                <.render_providers
-                  providers={data.providers}
-                  title_config={data.title_config}
-                  credentials={data.credentials}
-                  form={@provider_form}
-                  deleting_provider={@deleting_provider}
+          <.general_settings_layout action={@live_action}>
+            <%= case @live_action do %>
+              <% :appearance -> %>
+                <.render_appearance theme={@theme} />
+              <% :providers -> %>
+                <.settings_async_result :let={data} assign={@settings_data}>
+                  <.render_providers
+                    providers={data.providers}
+                    title_config={data.title_config}
+                    credentials={data.credentials}
+                    form={@provider_form}
+                    deleting_provider={@deleting_provider}
+                  />
+                </.settings_async_result>
+              <% :models -> %>
+                <.live_component module={Sigma.Web.ModelsSettingsComponent} id="settings-models" />
+              <% :credentials -> %>
+                <.settings_async_result :let={data} assign={@settings_data}>
+                  <.render_credentials
+                    credentials={data.credentials}
+                    form={@credential_form}
+                    deleting_credential={@deleting_credential}
+                  />
+                </.settings_async_result>
+              <% :system_prompt -> %>
+                <.render_context
+                  agents_md={@context_config["system_prompt"]}
+                  system_prompt={ContextBuilder.system_prompt_template()}
                 />
-              </.settings_async_result>
-            <% :models -> %>
-              <.live_component module={Sigma.Web.ModelsSettingsComponent} id="settings-models" />
-            <% :credentials -> %>
-              <.settings_async_result :let={data} assign={@settings_data}>
-                <.render_credentials
-                  credentials={data.credentials}
-                  form={@credential_form}
-                  deleting_credential={@deleting_credential}
+              <% :skills -> %>
+                <.settings_async_result :let={data} assign={@settings_data}>
+                  <.live_component module={Sigma.Web.RemoteSkillSourcesComponent} id="settings-remote-skill-sources" />
+                  <.render_skills
+                    result={data}
+                    query={@skills_query}
+                    selected_skill_ids={@selected_skill_ids}
+                  />
+                </.settings_async_result>
+              <% :mcp -> %>
+                <.settings_async_result :let={data} assign={@settings_data}>
+                  <.render_mcp
+                    servers={data.servers}
+                    providers={data.providers}
+                    credentials={data.credentials}
+                    deleting_server_id={@deleting_mcp_server}
+                    file={data.file}
+                    form={@mcp_form}
+                  />
+                </.settings_async_result>
+              <% :plugins -> %>
+                <.live_component module={Sigma.Web.PluginsSettingsComponent} id="settings-plugins" />
+              <% :hooks -> %>
+                <.render_hooks
+                  hooks_file={@hooks_file}
                 />
-              </.settings_async_result>
-            <% :system_prompt -> %>
-              <.render_context
-                agents_md={@context_config["system_prompt"]}
-                system_prompt={ContextBuilder.system_prompt_template()}
-              />
-            <% :skills -> %>
-              <.settings_async_result :let={data} assign={@settings_data}>
-                <.live_component module={Sigma.Web.RemoteSkillSourcesComponent} id="settings-remote-skill-sources" />
-                <.render_skills
-                  result={data}
-                  query={@skills_query}
-                  selected_skill_ids={@selected_skill_ids}
-                />
-              </.settings_async_result>
-            <% :mcp -> %>
-              <.settings_async_result :let={data} assign={@settings_data}>
-                <.render_mcp
-                  servers={data.servers}
-                  providers={data.providers}
-                  credentials={data.credentials}
-                  deleting_server_id={@deleting_mcp_server}
-                  file={data.file}
-                  form={@mcp_form}
-                />
-              </.settings_async_result>
-            <% :plugins -> %>
-              <.live_component module={Sigma.Web.PluginsSettingsComponent} id="settings-plugins" />
-            <% :hooks -> %>
-              <.render_hooks
-                hooks_file={@hooks_file}
-              />
-            <% _ -> %>
-              <.settings_loading_state />
-          <% end %>
+              <% _ -> %>
+                <.settings_loading_state />
+            <% end %>
+          </.general_settings_layout>
         </div>
       </main>
     </div>
+    """
+  end
+
+  defp settings_navigation do
+    [
+      {:general, "General", "cog-outline", ~p"/settings/providers"},
+      {:plugins, "Plugins", "puzzle-outline", ~p"/settings/plugins"},
+      {:skills, "Skills", "auto-fix", ~p"/settings/skills"},
+      {:mcp, "MCP", "server-network-outline", ~p"/settings/mcp"},
+      {:hooks, "Hooks", "hook", ~p"/settings/hooks"}
+    ]
+  end
+
+  defp general_settings_navigation do
+    [
+      {:appearance, "Appearance", "palette-outline", ~p"/settings/appearance"},
+      {:providers, "Providers", "robot-outline", ~p"/settings/providers"},
+      {:models, "Models", "view-grid-outline", ~p"/settings/models"},
+      {:credentials, "Credentials", "key-outline", ~p"/settings/credentials"},
+      {:system_prompt, "Context", "text-box-outline", ~p"/settings/system_prompt"}
+    ]
+  end
+
+  defp general_settings_action?(action) do
+    Enum.any?(general_settings_navigation(), fn {key, _, _, _} -> action == key end)
+  end
+
+  attr(:action, :atom, required: true)
+  slot(:inner_block, required: true)
+
+  defp general_settings_layout(assigns) do
+    ~H"""
+    <%= if general_settings_action?(@action) do %>
+      <div class="grid min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[13rem_minmax(0,1fr)]">
+        <.dm_left_menu
+          id="settings-general-navigation"
+          nav_label="General settings"
+          class="min-w-0 rounded-lg border border-outline-variant bg-surface-container text-on-surface [--nested-menu-fg:var(--color-on-surface-variant)] [--nested-menu-hover:var(--color-surface-container-high)] [--nested-menu-active-bg:var(--color-primary)] [--nested-menu-active-fg:var(--color-primary-content)] [&>.nested-menu]:grid [&>.nested-menu]:grid-cols-2 sm:[&>.nested-menu]:grid-cols-3 lg:[&>.nested-menu]:flex"
+        >
+          <:menu :for={{action, label, icon, path} <- general_settings_navigation()}>
+            <.dm_link patch={path} aria-current={if @action == action, do: "page"} class="min-w-0 font-medium hover:!opacity-100">
+              <.dm_mdi name={icon} class="size-4 shrink-0" aria-hidden="true" />
+              <span class="min-w-0 break-words">{label}</span>
+            </.dm_link>
+          </:menu>
+        </.dm_left_menu>
+
+        <section id="settings-general-panel" class="min-w-0 rounded-lg border border-outline-variant bg-surface-container p-4 text-on-surface sm:p-5">
+          {render_slot(@inner_block)}
+        </section>
+      </div>
+    <% else %>
+      {render_slot(@inner_block)}
+    <% end %>
     """
   end
 
@@ -735,58 +753,51 @@ defmodule Sigma.Web.SettingsLive do
         <h2 class="text-2xl font-bold font-display">Context</h2>
       </div>
 
-      <.dm_card variant="bordered" class="bg-surface-container-low">
-        <form phx-submit="save_system_prompt" class="space-y-4">
-          <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="file-document-outline" class="w-5 h-5 text-primary" />
-            <h3 class="text-lg font-bold">AGENTS.md</h3>
-          </div>
-          <.dm_markdown_input
-            id="system-prompt-editor"
-            phx-update="ignore"
-            phx-hook="MarkdownInputHook"
-            name="system_prompt"
-            value={@agents_md}
-            class="w-full"
-          />
+      <.dm_tab id="context-tabs" active_tab_name="agents-md" variant="bordered" content_class="pt-4">
+        <:tab name="agents-md">AGENTS.md</:tab>
+        <:tab name="system-prompt">System Prompt</:tab>
 
-          <div class="flex justify-end pt-4 border-t border-outline-variant">
-            <.dm_btn
-              id="system-prompt-save-btn"
-              type="submit"
-              variant="primary"
-              size="md"
+        <:tab_content name="agents-md">
+          <.dm_card variant="bordered" class="bg-surface-container-low">
+            <form phx-submit="save_system_prompt" class="space-y-4">
+              <p class="text-sm text-on-surface-variant">User-level context loaded into sessions.</p>
+              <.dm_markdown_input
+                id="system-prompt-editor"
+                phx-update="ignore"
+                phx-hook="MarkdownInputHook"
+                name="system_prompt"
+                value={@agents_md}
+                class="w-full"
+              />
+
+              <div class="flex justify-end pt-4 border-t border-outline-variant">
+                <.dm_btn
+                  id="system-prompt-save-btn"
+                  type="submit"
+                  variant="primary"
+                  size="md"
+                >
+                  Save AGENTS.md
+                </.dm_btn>
+              </div>
+            </form>
+          </.dm_card>
+        </:tab_content>
+
+        <:tab_content name="system-prompt">
+          <.dm_card variant="bordered" class="bg-surface-container-low">
+            <p class="mb-4 text-sm text-on-surface-variant">
+              Read-only default provider prompt. Runtime-only sections are shown as placeholders.
+            </p>
+            <div
+              id="system-prompt-preview"
+              class="rounded-xl border border-outline-variant bg-surface-container p-4 text-on-surface"
             >
-              Save AGENTS.md
-            </.dm_btn>
-          </div>
-        </form>
-      </.dm_card>
-
-      <.dm_card variant="bordered" class="bg-surface-container-low">
-        <:title>
-          <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="shield-text-outline" class="w-5 h-5 text-primary" />
-            <span>System Prompt</span>
-          </div>
-        </:title>
-        <div
-          id="system-prompt-preview"
-          class="max-h-[36rem] overflow-y-auto rounded-xl border border-outline-variant bg-surface-container p-4 text-on-surface"
-        >
-          <.dm_markdown content={@system_prompt} />
-        </div>
-      </.dm_card>
-
-      <div class="bg-primary/5 rounded-2xl p-6 border border-primary/10">
-        <div class="flex items-center gap-2 text-primary mb-2">
-          <.dm_mdi name="information-outline" class="w-5 h-5" />
-          <span class="font-bold">About Context</span>
-        </div>
-        <p class="text-sm text-on-surface-variant leading-relaxed">
-          AGENTS.md is user-level context loaded into sessions. The readonly system prompt below is the default provider prompt, with runtime-only sections shown as placeholders.
-        </p>
-      </div>
+              <.dm_markdown content={@system_prompt} />
+            </div>
+          </.dm_card>
+        </:tab_content>
+      </.dm_tab>
     </div>
     """
   end

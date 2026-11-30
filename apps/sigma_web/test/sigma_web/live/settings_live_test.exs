@@ -5,26 +5,48 @@ defmodule Sigma.Web.SettingsLiveTest do
   @app_css Path.expand("../../../assets/css/app.css", __DIR__)
 
   test "context page edits AGENTS.md and shows readonly system prompt", %{conn: conn} do
-    {:ok, _view, html} = live(conn, "/settings/system_prompt")
+    {:ok, view, html} = live(conn, "/settings/system_prompt")
 
     assert html =~ "Context"
-    assert html =~ "AGENTS.md"
-    assert html =~ ~s(<h3 class="text-lg font-bold">AGENTS.md</h3>)
-    assert html =~ ~s(id="system-prompt-editor")
-    assert html =~ ~s(phx-update="ignore")
-    assert html =~ ~s(id="system-prompt-preview")
-    assert html =~ "el-dm-markdown"
+
+    assert has_element?(view, ~s(#context-tabs [role="tab"][aria-selected="true"]), "AGENTS.md")
+
+    assert has_element?(
+             view,
+             ~s(#context-tabs [role="tab"][aria-selected="false"]),
+             "System Prompt"
+           )
+
+    assert has_element?(
+             view,
+             # system-prompt-editor[phx-update="ignore"])
+             ~s([data-panel-name="agents-md"]:not([hidden])
+           )
+
+    assert has_element?(
+             view,
+             ~s([data-panel-name="system-prompt"][hidden] #system-prompt-preview el-dm-markdown)
+           )
+
+    refute has_element?(view, ~s([data-panel-name="system-prompt"] form))
     assert html =~ "You are Sigma, an Elixir-based AI coding agent."
     assert html =~ "{{inject_memory}}"
     assert html =~ "{{inject_git_context}}"
   end
 
-  test "settings sidebar uses readable active and hover colors", %{conn: conn} do
+  test "settings sidebar uses the Duskmoon icon rail and readable active colors", %{conn: conn} do
     {:ok, _view, html} = live(conn, "/settings/mcp")
 
     tree = Floki.parse_document!(html)
-    [active_link] = Floki.find(tree, ~s(a[href="/settings/mcp"]))
-    [inactive_link] = Floki.find(tree, ~s(a[href="/settings/skills"]))
+    [nav] = Floki.find(tree, ~s(nav#settings-navigation[phx-hook="DuskmoonLeftMenu"]))
+
+    assert [_] =
+             Floki.find(nav, ~s(button[data-left-menu-toggle][aria-expanded="true"]))
+
+    [active_link] = Floki.find(nav, ~s(a[href="/settings/mcp"][aria-current="page"]))
+    [inactive_link] = Floki.find(nav, ~s(a[href="/settings/skills"]))
+
+    assert [_] = Floki.find(active_link, "[data-left-menu-label]")
 
     assert class_values(active_link) =~ "bg-primary"
     assert class_values(active_link) =~ "text-primary-content"
@@ -34,6 +56,41 @@ defmodule Sigma.Web.SettingsLiveTest do
     assert class_values(inactive_link) =~ "hover:bg-secondary-content/10"
     assert class_values(inactive_link) =~ "hover:text-secondary-content"
     refute class_values(inactive_link) =~ "text-primary-content"
+  end
+
+  test "general settings group the five configuration pages under one sidebar entry", %{
+    conn: conn
+  } do
+    {:ok, view, _html} = live(conn, "/settings/appearance")
+
+    assert has_element?(view, ~s(#settings-navigation a[aria-current="location"]), "General")
+
+    pages = [
+      {"/settings/providers", "Providers"},
+      {"/settings/models", "Models"},
+      {"/settings/credentials", "Credentials"},
+      {"/settings/system_prompt", "Context"},
+      {"/settings/appearance", "Appearance"}
+    ]
+
+    for {path, label} <- pages do
+      refute has_element?(view, "#settings-navigation a", label)
+      view |> element(~s(#settings-general-navigation a[href="#{path}"])) |> render_click()
+      assert_patch(view, path)
+      render_async(view, 2000)
+
+      assert has_element?(
+               view,
+               ~s(#settings-general-navigation a[href="#{path}"][aria-current="page"]),
+               label
+             )
+
+      assert has_element?(view, "#settings-general-panel h2", label)
+    end
+
+    view |> element(~s(#settings-navigation a[href="/settings/hooks"])) |> render_click()
+    assert_patch(view, "/settings/hooks")
+    refute has_element?(view, "#settings-general-navigation")
   end
 
   @tag :tmp_dir

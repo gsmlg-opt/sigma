@@ -34,8 +34,8 @@ defmodule Sigma.Web.HomeLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="max-w-6xl mx-auto py-12 px-6 text-on-surface">
-      <div :if={@live_action == :index} class="mb-12 flex justify-between items-end">
+    <div class="w-full py-12 px-4 text-on-surface md:px-6">
+      <div :if={@live_action == :index} class="mb-12 flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 class="font-display text-5xl font-bold mb-2 tracking-tight text-primary">Repositories</h1>
           <p class="text-on-surface-variant text-lg">Select a project directory to start an agent session.</p>
@@ -96,7 +96,7 @@ defmodule Sigma.Web.HomeLive do
       </div>
 
       <!-- Add Project View (New Page) -->
-      <div :if={@live_action == :add} class="max-w-2xl mx-auto">
+      <div :if={@live_action == :add} class="w-full">
         <div class="mb-8 flex items-center gap-4 text-on-surface">
            <.dm_link navigate={~p"/"} class="btn btn-ghost btn-sm btn-circle">
              <.dm_mdi name="arrow-left" class="w-5 h-5" />

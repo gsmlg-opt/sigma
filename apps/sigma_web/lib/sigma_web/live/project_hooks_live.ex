@@ -37,16 +37,16 @@ defmodule Sigma.Web.ProjectHooksLive do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="flex min-h-[calc(100vh-64px)]">
+    <div class="flex min-h-[calc(100dvh-4rem)] flex-col md:flex-row">
       <.project_sidebar
         workdir={@workdir}
         encoded_repository={@encoded_repository}
         active_item={:hooks}
       />
 
-      <main class="flex-1 p-8 bg-surface text-on-surface font-sans">
-        <div class="max-w-3xl mx-auto space-y-6">
-          <div class="flex justify-between items-end border-b border-outline-variant pb-6">
+      <main class="min-w-0 flex-1 bg-surface p-4 font-sans text-on-surface md:p-8">
+        <div class="w-full space-y-6">
+          <div class="flex flex-wrap items-end justify-between gap-4 border-b border-outline-variant pb-6">
             <div>
               <h1 class="font-display text-4xl font-bold">Project Hooks</h1>
               <p class="text-on-surface-variant mt-2 text-lg">

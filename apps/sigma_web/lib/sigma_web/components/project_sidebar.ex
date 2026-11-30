@@ -7,7 +7,7 @@ defmodule Sigma.Web.ProjectSidebar do
 
   def project_sidebar(assigns) do
     ~H"""
-    <aside class="w-80 bg-secondary text-secondary-content border-r border-outline-variant p-6 shrink-0 flex flex-col">
+    <aside class="flex w-full shrink-0 flex-col border-b border-outline-variant bg-secondary p-4 text-secondary-content md:w-56 md:border-r md:border-b-0 lg:w-80 lg:p-6">
       <div class="flex items-center gap-2 mb-1 text-on-secondary">
         <.dm_mdi name="folder-outline" class="w-4 h-4 opacity-70" />
         <span class="text-xs uppercase tracking-widest font-bold opacity-70">Workspace</span>
@@ -16,7 +16,7 @@ defmodule Sigma.Web.ProjectSidebar do
         {Path.basename(@workdir)}
       </h2>
 
-      <nav class="flex flex-col gap-2">
+      <nav class="grid grid-cols-2 gap-2 md:flex md:flex-col">
         <.dm_link
           id="project-sidebar-settings"
           navigate={~p"/repository/#{@encoded_repository}/settings"}
@@ -73,7 +73,7 @@ defmodule Sigma.Web.ProjectSidebar do
         </.dm_link>
       </nav>
 
-      <div class="mt-auto pt-6 border-t border-secondary-content/20 text-on-secondary">
+      <div class="mt-4 border-t border-secondary-content/20 pt-4 text-on-secondary md:mt-auto md:pt-6">
         <p class="text-xs opacity-60 mb-2 uppercase tracking-wider font-bold">Full Path</p>
         <code class="text-[10px] break-all opacity-80 leading-tight font-mono">{@workdir}</code>
       </div>

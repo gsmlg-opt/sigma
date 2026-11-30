@@ -898,8 +898,8 @@ defmodule Sigma.Web.SessionLive do
         </svg>
         <div class="sigma-session-transcript min-h-0 overflow-hidden">
           <section :if={@history_preview != []} id="session-history-preview" aria-label="Saved conversation" class="h-full overflow-y-auto px-4 py-5 md:px-6">
-            <p class="mx-auto mb-4 max-w-4xl text-xs text-on-surface-variant" role="status">Loading complete history…</p>
-            <article :for={message <- @history_preview} data-history-message-id={message.id} class="mx-auto mb-5 max-w-4xl text-sm">
+            <p class="mb-4 text-xs text-on-surface-variant" role="status">Loading complete history…</p>
+            <article :for={message <- @history_preview} data-history-message-id={message.id} class="mb-5 text-sm">
               <p class="mb-1 font-semibold">{message.author}</p>
               <p :if={message.text != ""} class="whitespace-pre-wrap break-words">{message.text}</p>
               <p :for={tool <- message.tools} class="mt-1 font-mono text-xs">{tool.name} · {tool.status}</p>
@@ -925,7 +925,7 @@ defmodule Sigma.Web.SessionLive do
             id="session-provider-retry"
             role="status"
             aria-live="polite"
-            class="mx-auto mb-3 max-w-4xl rounded-lg border border-error bg-error-container p-3 text-sm text-on-error-container"
+            class="mb-3 rounded-lg border border-error bg-error-container p-3 text-sm text-on-error-container"
           >
             <p class="font-semibold">Retrying model request…</p>
             <p>Retry {@provider_retry.retry_count} · retry delay {retry_delay_label(@provider_retry.delay_ms)}</p>
@@ -935,7 +935,7 @@ defmodule Sigma.Web.SessionLive do
             :if={subagent_recovery_required?(@subagents_recovery_error)}
             id="subagent-recovery"
             role="alert"
-            class="mx-auto mb-3 max-w-4xl rounded-lg border border-error bg-error-container p-4 text-sm text-on-error-container"
+            class="mb-3 rounded-lg border border-error bg-error-container p-4 text-sm text-on-error-container"
           >
             <h2 class="font-semibold">Subagent recovery is incomplete</h2>
             <p class="mt-1">
@@ -959,7 +959,7 @@ defmodule Sigma.Web.SessionLive do
             :if={@goal_recovery}
             id="goal-recovery"
             role="alert"
-            class="mx-auto mb-3 max-w-4xl rounded-lg border border-error bg-error-container p-4 text-sm text-on-error-container"
+            class="mb-3 rounded-lg border border-error bg-error-container p-4 text-sm text-on-error-container"
           >
             <h2 class="font-semibold">This session needs recovery before it can start</h2>
             <p class="mt-1">
