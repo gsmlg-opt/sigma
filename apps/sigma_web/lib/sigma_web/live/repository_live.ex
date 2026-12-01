@@ -3,17 +3,16 @@ defmodule Sigma.Web.RepositoryLive do
 
   import Sigma.Web.ProjectSidebar
 
-  alias Sigma.Session.{ConfigManager, RepoManager, SessionFiles}
+  alias Phoenix.LiveView.AsyncResult
+  alias Sigma.Session.{ConfigManager, Log, RepoManager, SessionFiles, Titles}
   alias Sigma.Web.OperationError
 
   @impl true
   def mount(%{"repository" => encoded_repository}, _session, socket) do
     case fetch_registered_repo(encoded_repository) do
       {:ok, workdir, _repo} ->
-        sessions_dir = get_sessions_dir(workdir)
-        if connected?(socket), do: Sigma.Session.Titles.subscribe(sessions_dir)
-
-        {:ok, sessions} = Sigma.Session.Log.list_session_summaries(sessions_dir)
+        sessions_dir = ConfigManager.sessions_dir(workdir)
+        if connected?(socket), do: Titles.subscribe(sessions_dir)
 
         socket =
           socket
@@ -21,12 +20,11 @@ defmodule Sigma.Web.RepositoryLive do
           |> assign(:workdir, workdir)
           |> assign(:encoded_repository, encoded_repository)
           |> assign(:sessions_dir, sessions_dir)
-          |> assign(:sessions, sessions)
           |> assign(:deleting_session, nil)
           |> assign(:renaming_session, nil)
           |> assign(:renaming_title, nil)
 
-        {:ok, socket}
+        {:ok, refresh_sessions(socket)}
 
       {:error, :unknown_repository} ->
         {:ok, redirect_unknown_repository(socket)}
@@ -34,11 +32,8 @@ defmodule Sigma.Web.RepositoryLive do
   end
 
   @impl true
-  def handle_info({:session_title_updated, _title}, socket) do
-    case Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir) do
-      {:ok, sessions} -> {:noreply, assign(socket, :sessions, sessions)}
-      {:error, _} -> {:noreply, socket}
-    end
+  def handle_info({:session_title_updated, %{"sessionId" => id, "title" => title}}, socket) do
+    {:noreply, update_session_title(socket, id, title)}
   end
 
   @impl true
@@ -62,160 +57,174 @@ defmodule Sigma.Web.RepositoryLive do
             </div>
           </div>
 
-          <div
-            :if={Enum.empty?(@sessions)}
-            class="text-center py-20 bg-surface-container-low rounded-3xl border-2 border-dashed border-outline-variant"
-          >
-            <.dm_mdi name="message-off-outline" class="w-12 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
-            <h3 class="text-xl font-semibold text-on-surface">No sessions yet</h3>
-            <p class="text-on-surface-variant mt-2 max-w-sm mx-auto">
-              Start your first session to begin collaborating with ∑ on this project.
-            </p>
-            <.dm_btn
-              id="start-first-session-btn"
-              phx-click="new_session"
-              variant="primary"
-              size="lg"
-              class="mt-8"
-            >
-              Start First Session
-            </.dm_btn>
-          </div>
-
-          <div :if={!Enum.empty?(@sessions)} class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-            <.dm_card
-              :for={s <- @sessions}
-              variant="bordered"
-              class="h-full group interactive hover:shadow-xl transition-all duration-300 bg-surface-container-low"
-            >
-              <:title class="min-w-0 flex-1 overflow-hidden">
-                <form
-                  :if={@renaming_session == s.session_id}
-                  id={"rename-form-#{s.session_id}"}
-                  phx-submit="save_rename_title"
-                  class="flex w-full min-w-0 items-center gap-2 py-1"
-                >
-                  <input type="hidden" name="_id" value={s.session_id} />
-                  <input
-                    type="text"
-                    name="title"
-                    id={"rename-input-#{s.session_id}"}
-                    value={@renaming_title}
-                    maxlength="120"
-                    autofocus
-                    aria-label="Session title"
-                    placeholder="Session title"
-                    phx-blur="save_rename_title"
-                    phx-value-id={s.session_id}
-                    phx-keydown="rename_keydown"
-                    phx-key="Escape"
-                    class="flex-1 min-w-0 px-2 py-1 text-base font-semibold bg-surface text-on-surface rounded-lg border border-primary focus:outline-none focus:ring-2 focus:ring-primary/40"
-                  />
-                  <div class="flex items-center gap-1 shrink-0">
-                    <.dm_btn
-                      id={"save-title-#{s.session_id}"}
-                      type="submit"
-                      variant="primary"
-                      size="sm"
-                      shape="circle"
-                      title="Save title"
-                      aria-label="Save title"
-                    >
-                      <.dm_mdi name="check" class="w-4 h-4" />
-                    </.dm_btn>
-                    <.dm_btn
-                      id={"cancel-title-#{s.session_id}"}
-                      type="button"
-                      onmousedown="event.preventDefault()"
-                      phx-click="cancel_rename_title"
-                      variant="ghost"
-                      size="sm"
-                      shape="circle"
-                      title="Cancel"
-                      aria-label="Cancel rename"
-                    >
-                      <.dm_mdi name="close" class="w-4 h-4" />
-                    </.dm_btn>
-                  </div>
-                </form>
-
-                <div
-                  :if={@renaming_session != s.session_id}
-                  class="flex w-full min-w-0 max-w-full items-center justify-between gap-3 overflow-hidden py-1 text-on-surface"
-                >
-                  <div
-                    class="flex min-w-0 flex-1 items-center gap-3 overflow-hidden cursor-pointer select-none"
-                    id={"session-title-container-#{s.session_id}"}
-                    phx-hook="SessionTitleDblClick"
-                    data-session-id={s.session_id}
-                    title="Double-click to rename"
-                  >
-                    <div class="p-2 bg-primary/10 rounded-lg text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors duration-300 shrink-0">
-                      <.dm_mdi name="chat-processing-outline" class="w-5 h-5" />
-                    </div>
-                    <span class="block min-w-0 truncate font-bold text-lg" title={s.session_id}>{s.title}</span>
-                  </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    <.dm_btn
-                      id={"rename-session-#{s.session_id}"}
-                      phx-click="start_rename_title"
-                      phx-value-id={s.session_id}
-                      variant="ghost"
-                      size="sm"
-                      shape="circle"
-                      class="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
-                      title="Rename session"
-                      aria-label="Rename session"
-                    >
-                      <.dm_mdi name="pencil-outline" class="w-4 h-4 text-on-surface-variant" />
-                    </.dm_btn>
-                    <.dm_btn
-                      id={"delete-session-#{s.session_id}"}
-                      phx-click="delete_session"
-                      phx-value-id={s.session_id}
-                      variant="ghost"
-                      size="sm"
-                      shape="circle"
-                      class="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
-                      title="Delete session"
-                      aria-label="Delete session"
-                    >
-                      <.dm_mdi name="delete-outline" class="w-4 h-4 text-error" />
-                    </.dm_btn>
-                  </div>
-                </div>
-              </:title>
-
-              <div class="py-6 px-1">
-                <p class="text-on-surface-variant text-sm italic opacity-60">
-                  {s.latest_user_preview || "Session log available"}
-                </p>
-                <p :if={s.cwd_missing?} class="mt-2 text-xs text-warning">
-                  Recorded working directory is missing; this session can be adopted.
-                </p>
-                <.dm_btn
-                  :if={s.cwd_missing?}
-                  id={"adopt-session-#{s.session_id}"}
-                  phx-click="adopt_session"
-                  phx-value-id={s.session_id}
-                  variant="ghost"
-                  size="sm"
-                  class="mt-3"
-                >
-                  Adopt into this repository
-                </.dm_btn>
+          <.async_result :let={sessions} assign={@sessions}>
+            <:loading>
+              <div id="repository-sessions-loading" role="status" class="flex items-center gap-3 py-6">
+                <.dm_loading_spinner size="sm" />
+                Loading sessions…
               </div>
+            </:loading>
+            <:failed>
+              <div id="repository-sessions-error" role="alert" class="flex flex-wrap items-center gap-3 py-6">
+                Could not load sessions.
+                <.dm_btn phx-click="retry_sessions" variant="outline" size="sm">Retry</.dm_btn>
+              </div>
+            </:failed>
+            <div
+              :if={Enum.empty?(sessions)}
+              class="text-center py-20 bg-surface-container-low rounded-3xl border-2 border-dashed border-outline-variant"
+            >
+              <.dm_mdi name="message-off-outline" class="w-12 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
+              <h3 class="text-xl font-semibold text-on-surface">No sessions yet</h3>
+              <p class="text-on-surface-variant mt-2 max-w-sm mx-auto">
+                Start your first session to begin collaborating with ∑ on this project.
+              </p>
+              <.dm_btn
+                id="start-first-session-btn"
+                phx-click="new_session"
+                variant="primary"
+                size="lg"
+                class="mt-8"
+              >
+                Start First Session
+              </.dm_btn>
+            </div>
 
-              <:action>
-                <.dm_link
-                  navigate={~p"/repository/#{@encoded_repository}/sessions/#{s.session_id}"}
-                  class="btn btn-primary w-full"
-                >
-                  Open Session
-                </.dm_link>
-              </:action>
-            </.dm_card>
-          </div>
+            <div :if={!Enum.empty?(sessions)} class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+              <.dm_card
+                :for={s <- sessions}
+                variant="bordered"
+                class="h-full group interactive hover:shadow-xl transition-all duration-300 bg-surface-container-low"
+              >
+                <:title class="min-w-0 flex-1 overflow-hidden">
+                  <form
+                    :if={@renaming_session == s.session_id}
+                    id={"rename-form-#{s.session_id}"}
+                    phx-submit="save_rename_title"
+                    class="flex w-full min-w-0 items-center gap-2 py-1"
+                  >
+                    <input type="hidden" name="_id" value={s.session_id} />
+                    <input
+                      type="text"
+                      name="title"
+                      id={"rename-input-#{s.session_id}"}
+                      value={@renaming_title}
+                      maxlength="120"
+                      autofocus
+                      aria-label="Session title"
+                      placeholder="Session title"
+                      phx-blur="save_rename_title"
+                      phx-value-id={s.session_id}
+                      phx-keydown="rename_keydown"
+                      phx-key="Escape"
+                      class="flex-1 min-w-0 px-2 py-1 text-base font-semibold bg-surface text-on-surface rounded-lg border border-primary focus:outline-none focus:ring-2 focus:ring-primary/40"
+                    />
+                    <div class="flex items-center gap-1 shrink-0">
+                      <.dm_btn
+                        id={"save-title-#{s.session_id}"}
+                        type="submit"
+                        variant="primary"
+                        size="sm"
+                        shape="circle"
+                        title="Save title"
+                        aria-label="Save title"
+                      >
+                        <.dm_mdi name="check" class="w-4 h-4" />
+                      </.dm_btn>
+                      <.dm_btn
+                        id={"cancel-title-#{s.session_id}"}
+                        type="button"
+                        onmousedown="event.preventDefault()"
+                        phx-click="cancel_rename_title"
+                        variant="ghost"
+                        size="sm"
+                        shape="circle"
+                        title="Cancel"
+                        aria-label="Cancel rename"
+                      >
+                        <.dm_mdi name="close" class="w-4 h-4" />
+                      </.dm_btn>
+                    </div>
+                  </form>
+
+                  <div
+                    :if={@renaming_session != s.session_id}
+                    class="flex w-full min-w-0 max-w-full items-center justify-between gap-3 overflow-hidden py-1 text-on-surface"
+                  >
+                    <div
+                      class="flex min-w-0 flex-1 items-center gap-3 overflow-hidden cursor-pointer select-none"
+                      id={"session-title-container-#{s.session_id}"}
+                      phx-hook="SessionTitleDblClick"
+                      data-session-id={s.session_id}
+                      title="Double-click to rename"
+                    >
+                      <div class="p-2 bg-primary/10 rounded-lg text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors duration-300 shrink-0">
+                        <.dm_mdi name="chat-processing-outline" class="w-5 h-5" />
+                      </div>
+                      <span class="block min-w-0 truncate font-bold text-lg" title={s.session_id}>{s.title}</span>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                      <.dm_btn
+                        id={"rename-session-#{s.session_id}"}
+                        phx-click="start_rename_title"
+                        phx-value-id={s.session_id}
+                        variant="ghost"
+                        size="sm"
+                        shape="circle"
+                        class="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                        title="Rename session"
+                        aria-label="Rename session"
+                      >
+                        <.dm_mdi name="pencil-outline" class="w-4 h-4 text-on-surface-variant" />
+                      </.dm_btn>
+                      <.dm_btn
+                        id={"delete-session-#{s.session_id}"}
+                        phx-click="delete_session"
+                        phx-value-id={s.session_id}
+                        variant="ghost"
+                        size="sm"
+                        shape="circle"
+                        class="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                        title="Delete session"
+                        aria-label="Delete session"
+                      >
+                        <.dm_mdi name="delete-outline" class="w-4 h-4 text-error" />
+                      </.dm_btn>
+                    </div>
+                  </div>
+                </:title>
+
+                <div class="py-6 px-1">
+                  <p class="text-on-surface-variant text-sm italic opacity-60">
+                    {s.latest_user_preview || "Session log available"}
+                  </p>
+                  <p :if={s.cwd_missing?} class="mt-2 text-xs text-warning">
+                    Recorded working directory is missing; this session can be adopted.
+                  </p>
+                  <.dm_btn
+                    :if={s.cwd_missing?}
+                    id={"adopt-session-#{s.session_id}"}
+                    phx-click="adopt_session"
+                    phx-value-id={s.session_id}
+                    variant="ghost"
+                    size="sm"
+                    class="mt-3"
+                  >
+                    Adopt into this repository
+                  </.dm_btn>
+                </div>
+
+                <:action>
+                  <.dm_link
+                    navigate={~p"/repository/#{@encoded_repository}/sessions/#{s.session_id}"}
+                    class="btn btn-primary w-full"
+                  >
+                    Open Session
+                  </.dm_link>
+                </:action>
+              </.dm_card>
+            </div>
+          </.async_result>
         </div>
       </main>
 
@@ -255,6 +264,8 @@ defmodule Sigma.Web.RepositoryLive do
   end
 
   @impl true
+  def handle_event("retry_sessions", _, socket), do: {:noreply, refresh_sessions(socket)}
+
   def handle_event("theme_changed", _, socket) do
     {:noreply, socket}
   end
@@ -286,11 +297,10 @@ defmodule Sigma.Web.RepositoryLive do
              socket.assigns.sessions_dir
            ) do
         {:ok, _deleted} ->
-          {:ok, sessions} = Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
-
           {:noreply,
            socket
-           |> assign(sessions: sessions, deleting_session: nil)
+           |> assign(deleting_session: nil)
+           |> refresh_sessions()
            |> put_flash(:info, "Session deleted successfully.")}
 
         {:error, reason} ->
@@ -312,7 +322,7 @@ defmodule Sigma.Web.RepositoryLive do
     id = Map.get(params, "id")
 
     if SessionFiles.valid_session_id?(id) do
-      session = Enum.find(socket.assigns.sessions, &(&1.session_id == id))
+      session = Enum.find(socket.assigns.sessions.result || [], &(&1.session_id == id))
       current_title = (session && session.title) || id
 
       {:noreply,
@@ -359,14 +369,12 @@ defmodule Sigma.Web.RepositoryLive do
           {:noreply, assign(socket, renaming_session: nil, renaming_title: nil)}
 
         true ->
-          case Sigma.Session.Titles.set_manual(socket.assigns.sessions_dir, id, new_title) do
+          case Titles.set_manual(socket.assigns.sessions_dir, id, new_title) do
             :ok ->
-              {:ok, fresh_sessions} =
-                Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
-
               {:noreply,
                socket
-               |> assign(sessions: fresh_sessions, renaming_session: nil, renaming_title: nil)
+               |> update_session_title(id, new_title)
+               |> assign(renaming_session: nil, renaming_title: nil)
                |> put_flash(:info, "Session title updated.")}
 
             {:error, reason} ->
@@ -403,12 +411,9 @@ defmodule Sigma.Web.RepositoryLive do
 
       case result do
         {:ok, _adopted} ->
-          {:ok, sessions} =
-            Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
-
           {:noreply,
            socket
-           |> assign(:sessions, sessions)
+           |> refresh_sessions()
            |> put_flash(:info, "Session adopted into this repository.")}
 
         {:error, reason} ->
@@ -427,9 +432,38 @@ defmodule Sigma.Web.RepositoryLive do
      )}
   end
 
-  defp get_sessions_dir(workdir) do
-    ConfigManager.ensure_sessions_dir(workdir)
+  defp refresh_sessions(socket) do
+    workdir = socket.assigns.workdir
+
+    socket
+    |> cancel_async(:sessions)
+    |> assign_async(:sessions, fn ->
+      with {:ok, sessions} <-
+             workdir |> ConfigManager.ensure_sessions_dir() |> Log.list_session_summaries() do
+        {:ok, %{sessions: sessions}}
+      end
+    end)
   end
+
+  defp update_session_title(
+         %{assigns: %{sessions: %AsyncResult{ok?: true, loading: nil, result: sessions} = result}} =
+           socket,
+         id,
+         title
+       ) do
+    if Enum.any?(sessions, &(&1.session_id == id)) do
+      updated =
+        Enum.map(sessions, fn session ->
+          if session.session_id == id, do: %{session | title: title || id}, else: session
+        end)
+
+      assign(socket, :sessions, AsyncResult.ok(result, updated))
+    else
+      refresh_sessions(socket)
+    end
+  end
+
+  defp update_session_title(socket, _id, _title), do: refresh_sessions(socket)
 
   defp fetch_registered_repo(encoded_repository) do
     with {:ok, workdir} <- Base.url_decode64(encoded_repository, padding: false),

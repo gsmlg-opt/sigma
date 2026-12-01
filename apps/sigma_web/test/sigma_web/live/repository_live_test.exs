@@ -20,6 +20,8 @@ defmodule Sigma.Web.RepositoryLiveTest do
       encoded = Base.url_encode64(workdir, padding: false)
       {:ok, first, _} = live(conn, "/repository/#{encoded}")
       {:ok, second, _} = live(conn, "/repository/#{encoded}")
+      render_async(first)
+      render_async(second)
       render_click(first, "start_rename_title", %{"id" => "shared"})
 
       render_submit(first, "save_rename_title", %{
@@ -39,6 +41,30 @@ defmodule Sigma.Web.RepositoryLiveTest do
       {:ok, after_confirm} = Sigma.Session.Titles.read(directory, "shared")
       assert after_confirm["title_state"]["source"] == "manual"
       assert after_confirm["title_state"]["revision"] == before["title_state"]["revision"] + 1
+    end)
+  end
+
+  @tag :tmp_dir
+  test "renders the project shell before loading session summaries", %{
+    conn: conn,
+    tmp_dir: tmp_dir
+  } do
+    with_agent_dir(tmp_dir, fn ->
+      {:ok, _repo} = RepoManager.add_repo(tmp_dir, name: "Repo")
+      write_session_files!(ConfigManager.sessions_dir(tmp_dir), "async-session")
+      encoded = Base.url_encode64(tmp_dir, padding: false)
+      route = "/repository/#{encoded}"
+
+      initial = conn |> get(route) |> html_response(200)
+      assert initial =~ "Sessions"
+      assert initial =~ ~s(id="repository-sessions-loading")
+      refute initial =~ "async-session"
+      refute initial =~ "No sessions yet"
+
+      {:ok, view, _html} = live(conn, route)
+      loaded = render_async(view)
+      assert loaded =~ "async-session"
+      refute loaded =~ ~s(id="repository-sessions-loading")
     end)
   end
 
@@ -70,7 +96,8 @@ defmodule Sigma.Web.RepositoryLiveTest do
         File.rm_rf(ConfigManager.sessions_dir(tmp_dir))
       end)
 
-      {:ok, _view, html} = live(conn, "/repository/#{encoded_repository}")
+      {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      html = render_async(view)
 
       assert html =~ "Settings"
       assert html =~ "Skills"
@@ -125,7 +152,8 @@ defmodule Sigma.Web.RepositoryLiveTest do
       write_session_files!(ConfigManager.sessions_dir(workdir), session_id)
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
-      {:ok, _view, html} = live(conn, "/repository/#{encoded_repository}")
+      {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      html = render_async(view)
       document = LazyHTML.from_document(html)
 
       assert document
@@ -162,7 +190,8 @@ defmodule Sigma.Web.RepositoryLiveTest do
       write_session_files!(sessions_dir, "keep-me")
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
-      {:ok, view, html} = live(conn, "/repository/#{encoded_repository}")
+      {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      html = render_async(view)
 
       assert html =~ "delete-me"
       assert html =~ "keep-me"
@@ -178,7 +207,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
       assert File.exists?(Path.join(sessions_dir, "keep-me.jsonl"))
       assert File.exists?(Path.join(sessions_dir, "keep-me.meta.json"))
 
-      html = render(view)
+      html = render_async(view)
       refute html =~ "delete-me"
       refute html =~ ~s(id="delete-session-modal")
       assert html =~ "keep-me"
@@ -210,7 +239,8 @@ defmodule Sigma.Web.RepositoryLiveTest do
       )
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
-      {:ok, view, html} = live(conn, "/repository/#{encoded_repository}")
+      {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      html = render_async(view)
 
       assert html =~ "orphan"
       assert html =~ "Recorded working directory is missing"
@@ -218,7 +248,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       html = render_click(view, "adopt_session", %{"id" => "orphan"})
       assert html =~ "Session adopted into this repository."
-      refute html =~ "Recorded working directory is missing"
+      refute render_async(view) =~ "Recorded working directory is missing"
 
       metadata =
         sessions_dir
@@ -554,7 +584,8 @@ defmodule Sigma.Web.RepositoryLiveTest do
       write_session_files!(sessions_dir, "session-to-rename")
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
-      {:ok, view, html} = live(conn, "/repository/#{encoded_repository}")
+      {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      html = render_async(view)
 
       assert html =~ ~s(id="rename-session-session-to-rename")
 
@@ -582,6 +613,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "start_rename_title", %{"id" => "rename-me"})
 
@@ -620,6 +652,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "start_rename_title", %{"id" => "cancel-me"})
       assert render(view) =~ ~s(id="rename-form-cancel-me")
@@ -652,6 +685,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "start_rename_title", %{"id" => "empty-me"})
 
@@ -682,6 +716,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "start_rename_title", %{"id" => "blur-race"})
       render_click(view, "cancel_rename_title")
@@ -722,6 +757,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "start_rename_title", %{"id" => "length-test"})
 
@@ -766,6 +802,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "start_rename_title", %{"id" => "error-test"})
 
