@@ -337,9 +337,9 @@ button.btn:focus-visible {
   flex-direction: column;
   width: 100%;
   min-width: 0;
-  height: var(--sigma-terminal-height, 22rem);
+  height: var(--sigma-terminal-height, min(22rem, calc((100dvh - 64px) * 0.45)));
   min-height: 0;
-  max-height: min(calc((100dvh - 64px) * 0.45), 100%);
+  max-height: 100%;
   overflow: hidden;
   border-top: 1px solid var(--color-outline-variant);
   background: var(--color-surface);
@@ -357,6 +357,31 @@ button.btn:focus-visible {
   width: 100vw;
   height: 100dvh;
   max-height: none;
+}
+
+.sigma-terminal-resize-handle {
+  display: grid;
+  flex: 0 0 0.625rem;
+  place-items: center;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.sigma-terminal-resize-handle::before {
+  content: "";
+  width: 2rem;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--color-outline);
+}
+
+.sigma-terminal-resize-handle:is(:hover, :active)::before {
+  background: var(--color-primary);
+}
+
+.sigma-terminal-panel.is-maximized .sigma-terminal-resize-handle {
+  display: none;
 }
 
 .sigma-terminal-toolbar,

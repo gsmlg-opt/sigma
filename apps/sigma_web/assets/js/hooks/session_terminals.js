@@ -5,6 +5,16 @@ const storagePrefix = "sigma:terminal-presentation:"
 const inputFrameBytes = 16 * 1024
 const maxWriteBatchBytes = 64 * 1024
 const heightSteps = [240, 360, 480]
+const terminalHeightProperty = "--sigma-terminal-height"
+
+function clampTerminalHeight(height) {
+  return Math.max(192, Math.round(height))
+}
+
+function applyPanelHeight(element, height) {
+  if (Number.isFinite(height)) element.style.setProperty(terminalHeightProperty, `${clampTerminalHeight(height)}px`)
+  else element.style.removeProperty(terminalHeightProperty)
+}
 
 const emptyPresentation = (panelOpen = true) => ({
   selectedId: null,
@@ -113,7 +123,7 @@ function createInstance(host) {
     panel: null,
     terminalId: null,
     generation: null,
-    lastSize: null,
+    lastResize: null,
     canonicalSize: null,
     renderedSequence: 0,
     receivedSequence: 0,
@@ -264,6 +274,7 @@ export const SessionTerminals = {
     this.installEvents()
     this.installKeyboardNavigation()
     this.installPresentationControls()
+    this.installHeightResize()
     this.installResizeTracking()
     this.installHeartbeat()
     this.applyPresentation()
@@ -277,15 +288,23 @@ export const SessionTerminals = {
   },
   disconnected() {
     this.disconnectedFromServer = true
-    this.instances.forEach((instance) => { instance.inputBatch = null })
+    this.instances.forEach((instance) => {
+      instance.inputBatch = null
+      instance.lastResize = null
+    })
   },
-  reconnected() { this.disconnectedFromServer = false },
+  reconnected() {
+    this.disconnectedFromServer = false
+    this.syncHosts()
+  },
   destroyed() {
     this.resizeObserver?.disconnect()
     globalThis.window?.removeEventListener?.("resize", this.onResize)
     globalThis.window?.clearInterval?.(this.heartbeatTimer)
     this.el.removeEventListener("keydown", this.onTabKeydown)
     this.el.removeEventListener("click", this.onPresentationClick)
+    this.heightResizeListeners?.abort()
+    if (this.heightDrag) this.el.ownerDocument.documentElement.releasePointerCapture(this.heightDrag.pointerId)
     this.eventRefs?.forEach((ref) => this.removeHandleEvent?.(ref))
     this.instances.forEach((instance) => this.disposeInstance(instance))
     this.instances.clear()
@@ -334,11 +353,57 @@ export const SessionTerminals = {
     }
     this.el.addEventListener("click", this.onPresentationClick)
   },
+  installHeightResize() {
+    const handle = this.el.querySelector("#session-terminal-resize-handle")
+    // Keep pointer capture on an element that LiveView cannot move during a patch.
+    const pointerTarget = this.el.ownerDocument.documentElement
+    this.heightResizeListeners = new AbortController()
+    const options = { signal: this.heightResizeListeners.signal }
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || this.heightDrag || this.presentation.maximized) return
+      const startHeight = this.el.getBoundingClientRect().height
+      pointerTarget.setPointerCapture(event.pointerId)
+      this.heightDrag = { pointerId: event.pointerId, startY: event.clientY, startHeight }
+      event.preventDefault()
+    }, options)
+
+    pointerTarget.addEventListener("pointermove", (event) => {
+      const drag = this.heightDrag
+      if (drag?.pointerId !== event.pointerId || this.presentation.maximized) return
+      drag.height = drag.startHeight + drag.startY - event.clientY
+      applyPanelHeight(this.el, drag.height)
+    }, options)
+
+    const finish = (event) => {
+      const drag = this.heightDrag
+      if (drag?.pointerId !== event.pointerId) return
+      this.heightDrag = null
+
+      if (event.type === "pointerup" && Number.isFinite(drag.height) && !this.presentation.maximized) {
+        const height = this.el.getBoundingClientRect().height
+        if (Math.round(height) !== Math.round(drag.startHeight)) {
+          this.presentation.height = clampTerminalHeight(height)
+          this.persistPresentation()
+          const selected = this.presentation.selectedId
+          const instance = [...this.instances.values()].find((candidate) => candidate.terminalId === selected)
+          if (instance?.controller === false) this.requestSelection(selected, true)
+        }
+      }
+
+      applyPanelHeight(this.el, this.presentation.height)
+      this.updatePresentationControls()
+    }
+
+    pointerTarget.addEventListener("pointerup", finish, options)
+    pointerTarget.addEventListener("lostpointercapture", finish, options)
+  },
   installResizeTracking() {
-    this.onResize = () => this.syncHosts()
+    this.onResize = () => {
+      this.instances.forEach((instance) => this.fit(instance.panel, instance))
+    }
     if (typeof globalThis.ResizeObserver === "function") {
       this.resizeObserver = new globalThis.ResizeObserver(this.onResize)
-      this.resizeObserver.observe(this.el)
     }
     globalThis.window?.addEventListener?.("resize", this.onResize)
   },
@@ -402,8 +467,7 @@ export const SessionTerminals = {
 
     this.el.classList.toggle("is-collapsed", !this.presentation.panelOpen)
     this.el.classList.toggle("is-maximized", this.presentation.maximized)
-    if (Number.isFinite(this.presentation.height)) this.el.style.setProperty("--sigma-terminal-height", `${Math.min(900, Math.max(192, this.presentation.height))}px`)
-    else this.el.style.removeProperty("--sigma-terminal-height")
+    applyPanelHeight(this.el, this.heightDrag?.height ?? this.presentation.height)
 
     this.updatePresentationControls()
 
@@ -473,6 +537,7 @@ export const SessionTerminals = {
       if (!instance) {
         instance = createInstance(host)
         this.instances.set(key, instance)
+        this.resizeObserver?.observe(host)
         instance.subscriptions.push(instance.terminal.onData((data) =>
           SessionTerminals.sendInput.call(this, instance, data)
         ))
@@ -697,6 +762,8 @@ export const SessionTerminals = {
         attachment_id: frame.attachment_id,
         control_epoch: frame.control_epoch
       }
+      if (instance.controller) afterPaint(() => SessionTerminals.fit.call(this, instance.panel, instance))
+      else instance.lastResize = null
     }
   },
   setResynced(frame) {
@@ -704,16 +771,19 @@ export const SessionTerminals = {
     if (matchesServerFrame(instance, frame)) {
       instance.resynced = frame.resynced === true
       instance.recoveryId = frame.recovery_id || instance.recoveryId
+      if (instance.resynced) afterPaint(() => SessionTerminals.fit.call(this, instance.panel, instance))
+      else instance.lastResize = null
     }
   },
   fit(panel, instance) {
-    if (!canResize(panel, instance)) return
+    if (this.disconnectedFromServer || !canResize(panel, instance)) return
     const proposed = instance.fit.proposeDimensions?.()
-    const size = proposed && { cols: proposed.cols, rows: proposed.rows }
-    if (!size) return
-    if (size.cols <= 0 || size.rows <= 0 || (instance.lastSize && size.cols === instance.lastSize.cols && size.rows === instance.lastSize.rows)) return
-    instance.lastSize = size
-    pushTerminalEvent(this, "terminal_resize", { ...instance.fence, ...size })
+    if (!proposed || proposed.cols <= 0 || proposed.rows <= 0) return
+    const request = { ...instance.fence, cols: proposed.cols, rows: proposed.rows }
+    const key = JSON.stringify(request)
+    if (instance.lastResize === key) return
+    instance.lastResize = key
+    pushTerminalEvent(this, "terminal_resize", request)
   },
   applyCanonicalSize(instance, size) {
     if (!Number.isInteger(size?.cols) || !Number.isInteger(size?.rows) || size.cols <= 0 || size.rows <= 0) return
@@ -725,6 +795,7 @@ export const SessionTerminals = {
   disposeInstance(instance) {
     if (instance.disposed) return
     instance.disposed = true
+    this.resizeObserver?.unobserve(instance.host)
     instance.subscriptions.forEach((subscription) => subscription.dispose())
     instance.terminal.dispose()
   }

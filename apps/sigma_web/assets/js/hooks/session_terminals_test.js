@@ -376,6 +376,62 @@ describe("session terminal authority and rendering", () => {
     expect(maximize.attributes.get("aria-pressed")).toBe("false")
   })
 
+  test("previews a terminal height drag and saves the rendered height on release", () => {
+    const handle = new EventTarget()
+    const pointerTarget = new EventTarget()
+    const captures = []
+    const saved = []
+    let requestedHeight = 352
+    pointerTarget.setPointerCapture = (pointerId) => captures.push(pointerId)
+
+    const context = {
+      presentation: presentation(),
+      instances: new Map([["terminal-1", { terminalId: "terminal-1", controller: false }]]),
+      el: {
+        ownerDocument: { documentElement: pointerTarget },
+        querySelector: () => handle,
+        getBoundingClientRect: () => ({ height: Math.min(requestedHeight, 405) }),
+        style: {
+          setProperty: (_name, value) => { requestedHeight = Number.parseInt(value, 10) },
+          removeProperty: () => { requestedHeight = 352 }
+        }
+      },
+      persistPresentation() { saved.push(this.presentation.height) },
+      requestSelection(id, explicit) { expect([id, explicit]).toEqual(["terminal-1", true]) },
+      updatePresentationControls() {}
+    }
+    const pointer = (type, clientY, pointerId = 1) => {
+      const target = type === "pointerdown" ? handle : pointerTarget
+      target.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), {
+        button: 0, clientY, pointerId
+      }))
+    }
+
+    SessionTerminals.installHeightResize.call(context)
+    pointer("pointerdown", 500)
+    pointer("pointermove", 400, 2)
+    expect(requestedHeight).toBe(352)
+    pointer("pointermove", 400)
+    expect(requestedHeight).toBe(452)
+    expect(saved).toEqual([])
+    pointer("pointerup", 400)
+    pointer("lostpointercapture", 400)
+    expect(saved).toEqual([405])
+    expect(requestedHeight).toBe(405)
+
+    pointer("pointerdown", 447)
+    pointer("pointermove", 800)
+    expect(requestedHeight).toBe(192)
+    pointer("lostpointercapture", 800)
+    expect(requestedHeight).toBe(405)
+    expect(saved).toEqual([405])
+
+    context.presentation.maximized = true
+    pointer("pointerdown", 447)
+    expect(captures).toEqual([1, 1])
+    context.heightResizeListeners.abort()
+  })
+
   test("gates input and resize on controller, resync, visibility, and measured host", () => {
     const instance = {
       controller: true,
@@ -815,7 +871,7 @@ describe("session terminal authority and rendering", () => {
       controller: true,
       resynced: true,
       disposed: false,
-      lastSize: null,
+      lastResize: null,
       fence: { terminal_id: "terminal-1", generation: 3, catalog_revision: 8, attachment_id: "attachment-1", control_epoch: 5 },
       host: { getBoundingClientRect: () => ({ width: 800, height: 320 }) },
       fit: { proposeDimensions: () => ({ cols: 100, rows: 30 }) },
@@ -825,8 +881,12 @@ describe("session terminal authority and rendering", () => {
 
     SessionTerminals.fit.call(context, panel, instance)
     SessionTerminals.fit.call(context, panel, instance)
+    instance.fence = { ...instance.fence, catalog_revision: 9 }
+    SessionTerminals.fit.call(context, panel, instance)
 
-    expect(events).toEqual([["terminal_resize", { terminal_id: "terminal-1", generation: 3, catalog_revision: 8, attachment_id: "attachment-1", control_epoch: 5, cols: 100, rows: 30 }]])
+    expect(events).toEqual([8, 9].map((catalog_revision) => [
+      "terminal_resize", { terminal_id: "terminal-1", generation: 3, catalog_revision, attachment_id: "attachment-1", control_epoch: 5, cols: 100, rows: 30 }
+    ]))
     expect(events.flat()).not.toContain("terminal_create")
     expect(events.flat()).not.toContain("terminal_close")
   })

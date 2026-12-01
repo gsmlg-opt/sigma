@@ -71,6 +71,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
       data-terminal-selected={@selected_id}
       aria-label="Session terminals"
     >
+      <div id="session-terminal-resize-handle" class="sigma-terminal-resize-handle" aria-hidden="true"></div>
       <div class="sigma-terminal-toolbar">
         <div class="sigma-terminal-title" title={catalog_title(@catalog)}>
           <.dm_mdi name="console-line" class="h-4 w-4" />
