@@ -58,28 +58,29 @@ defmodule Sigma.Web.HomeLive do
         </.dm_link>
       </div>
 
-      <div :if={@live_action == :index && !Enum.empty?(@repos)} class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+      <div :if={@live_action == :index && !Enum.empty?(@repos)} class="grid grid-cols-[repeat(auto-fill,minmax(0,20rem))] gap-5">
         <.dm_card
           :for={repo <- @repos}
           variant="bordered"
+          padding="sm"
           class="h-full group interactive transition-all duration-300 hover:border-primary/50 hover:shadow-xl bg-surface-container-low"
         >
           <:title>
             <div class="flex items-center gap-3 py-1">
-              <div class="p-3 bg-primary/10 rounded-xl text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors duration-300">
+              <div class="shrink-0 p-3 bg-primary/10 rounded-xl text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors duration-300">
                 <.dm_mdi name={if is_git_repo?(repo["path"]), do: "git", else: "folder-sync"} class="w-6 h-6" />
               </div>
-              <span class="truncate font-bold text-xl tracking-tight">{repo["name"]}</span>
+              <span class="truncate font-bold text-xl tracking-tight" title={repo["name"]}>{repo["name"]}</span>
             </div>
           </:title>
-          
-          <div class="py-6 px-1">
+
+          <div class="py-3">
             <div class="flex items-center gap-2 text-on-surface-variant opacity-40 mb-1">
                <.dm_mdi name="map-marker-outline" class="w-3 h-3" />
                <span class="text-[10px] font-bold uppercase tracking-widest">Local Path</span>
             </div>
-            <code class="text-[11px] break-all leading-relaxed font-mono opacity-70 block bg-surface-container rounded-lg p-2 border border-outline-variant">
-              {repo["path"]}
+            <code class="block rounded-lg border border-outline-variant bg-surface-container p-2 font-mono text-[11px] leading-4 opacity-70" title={repo["path"]}>
+              <span class="line-clamp-2 min-h-8 break-all">{repo["path"]}</span>
             </code>
           </div>
 
