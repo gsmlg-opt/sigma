@@ -127,6 +127,33 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     :exit, cause -> error(:unavailable, "plugin installation host is unavailable", cause)
   end
 
+  def enabled_installations(config) do
+    config
+    |> then(&apply(ConfigManager, :plugin_marketplaces, [&1]))
+    |> Enum.reduce_while({:ok, []}, fn source, {:ok, accumulated} ->
+      with {:ok, host} <- open(source),
+           {:ok, receipts} <- installed(host) do
+        enabled =
+          Enum.filter(receipts, fn receipt ->
+            apply(ConfigManager, :plugin_enabled?, [
+              config,
+              host.registry_url,
+              receipt["plugin_id"],
+              true
+            ])
+          end)
+
+        {:cont, {:ok, Enum.reverse(enabled, accumulated)}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, receipts} -> {:ok, Enum.reverse(receipts)}
+      error -> error
+    end
+  end
+
   def install_marketplace(host, plugin_id, release_id) do
     GenServer.call(
       host.writer,

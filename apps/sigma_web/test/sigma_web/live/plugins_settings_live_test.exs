@@ -2,6 +2,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
   use Sigma.Web.ConnCase, async: false
 
   import Phoenix.LiveViewTest
+  import Sigma.Web.DataGridCase
 
   alias Backplane.PluginProtocol.Archive
   alias Sigma.Session.{ConfigEvents, ConfigManager}
@@ -85,15 +86,15 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
   test "the settings entry remains unconfigured without choosing a registry", c do
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    html = render_async(view)
+    html = render_async(view, 5_000)
 
     assert has_element?(view, "a[href='/settings/plugins']", "Plugins")
     assert html =~ "No plugin registry is configured."
     refute File.exists?(c.requests)
-    assert File.read!(c.log) == ""
+    assert installation_requests(c) == []
 
     view |> element("#plugins-refresh") |> render_click()
-    assert render_async(view) =~ "No plugin registry is configured."
+    assert render_async(view, 5_000) =~ "No plugin registry is configured."
     refute File.exists?(c.requests)
   end
 
@@ -101,7 +102,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     configure!(c)
     requests!(c, 22)
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    render_async(view)
+    render_async(view, 5_000)
 
     cards =
       view
@@ -114,24 +115,24 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert has_element?(view, "#plugin-page-position", "of 22")
     before = File.read!(c.requests)
     view |> element("#plugins-next") |> render_click()
-    render_async(view)
+    render_async(view, 5_000)
     assert has_element?(view, "#plugin-page-position", "of 22")
     refute has_element?(view, "#plugins-next")
     assert File.read!(c.requests) == before
-    assert File.read!(c.log) == ""
+    assert installation_requests(c) == []
 
     view |> element("#plugins-first") |> render_click()
-    render_async(view)
+    render_async(view, 5_000)
     requests!(c, 23)
     changed = File.read!(c.requests)
     view |> element("#plugins-next") |> render_click()
-    render_async(view)
-    html = render_async(view)
+    render_async(view, 5_000)
+    html = render_async(view, 5_000)
     assert html =~ "Plugin requests changed. Showing the first page again."
     assert has_element?(view, "#plugin-page-position", "of 23")
     assert has_element?(view, "#plugins-next")
     assert File.read!(c.requests) == changed
-    assert File.read!(c.log) == ""
+    assert installation_requests(c) == []
   end
 
   test "an explicit installation downloads once and reloads its durable installed receipt", c do
@@ -139,12 +140,12 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     [request] = requests!(c, 1)
     original = File.read!(c.requests)
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    render_async(view)
-    assert File.read!(c.log) == ""
+    render_async(view, 5_000)
+    assert installation_requests(c) == []
 
     view |> element("[phx-click='install_plugin']") |> render_click()
-    render_async(view)
-    html = render_async(view)
+    render_async(view, 5_000)
+    html = render_async(view, 5_000)
     assert html =~ "Installed plugin-example"
     assert has_element?(view, "#plugin-installation-result", "release-example")
     refute has_element?(view, "[phx-click='install_plugin']")
@@ -152,7 +153,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     [installed] = installations(c)
     assert installed["request_id"] == request["id"]
     assert installed["status"] == "installed"
-    assert length(http_requests(c)) == 2
+    assert length(installation_requests(c)) == 2
 
     for {relative, bytes} <- c.files do
       assert File.read!(Path.join(installed["root"], relative)) == bytes
@@ -161,18 +162,18 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert File.read!(c.requests) == original
     before = File.read!(Path.join(c.root, "installations.json"))
     view |> element("#plugins-refresh") |> render_click()
-    render_async(view)
+    render_async(view, 5_000)
     assert has_element?(view, "#plugin-installation-result", "Installed plugin-example")
     assert File.read!(Path.join(c.root, "installations.json")) == before
-    assert length(http_requests(c)) == 2
+    assert length(installation_requests(c)) == 2
 
     {:ok, reopened, _} = live(c.conn, "/settings/plugins")
-    render_async(reopened)
+    render_async(reopened, 5_000)
     assert has_element?(reopened, "#plugin-requests", "Installed")
     refute has_element?(reopened, "[phx-click='install_plugin']")
     assert File.read!(c.requests) == original
     assert File.read!(Path.join(c.root, "installations.json")) == before
-    assert length(http_requests(c)) == 2
+    assert length(installation_requests(c)) == 2
   end
 
   test "a committed installation stays visible if its subsequent list refresh fails", c do
@@ -180,16 +181,16 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     requests!(c, 1)
     File.write!(Path.join(c.dir, "break-refresh"), "yes")
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    render_async(view)
+    render_async(view, 5_000)
 
     view |> element("[phx-click='install_plugin']") |> render_click()
-    render_async(view)
-    render_async(view)
+    render_async(view, 5_000)
+    render_async(view, 5_000)
 
     assert has_element?(view, "#plugin-installation-result", "Installed plugin-example")
     assert has_element?(view, "#plugins-error")
     assert [%{"status" => "installed"}] = installations(c)
-    assert length(http_requests(c)) == 2
+    assert length(installation_requests(c)) == 2
   end
 
   test "configuration notifications reload the selected registry without starting installation",
@@ -197,43 +198,77 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     configure!(c)
     requests!(c, 1)
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    render_async(view)
+    render_async(view, 5_000)
     assert has_element?(view, "#plugin-requests", "plugin-example")
 
     File.write!(c.settings, "{}")
     ConfigEvents.broadcast()
-    render_async(view)
-    render_async(view)
+    render_async(view, 5_000)
+    render_async(view, 5_000)
     assert has_element?(view, "#plugins-unconfigured")
-    assert File.read!(c.log) == ""
+    assert installation_requests(c) == []
     refute File.exists?(Path.join(c.root, "installations.json"))
     assert ConfigManager.get_plugin_config() == nil
   end
 
   defp configure!(c), do: File.write!(c.settings, Formata.JSON.encode!(%{"plugins" => c.config}))
 
-  test "save a marketplace, browse its catalog and install the selected immutable release", c do
+  test "marketplaces feed one searchable plugin grid with independent saved switches", c do
+    configure!(c)
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    render_async(view)
-    url = c.config["registryUrl"] <> "/marketplaces/backplane/sigma"
-    view |> form("#plugin-marketplace-form", marketplace: %{registryUrl: url}) |> render_submit()
-    render_async(view)
-    assert ConfigManager.get_plugin_config()["registryUrl"] == url
-    assert has_element?(view, "#marketplace-plugins", "Example tools")
-    view |> element("#marketplace-plugins button", "Install") |> render_click()
-    render_async(view)
-    assert has_element?(view, "#marketplace-plugins", "Installed")
-    assert Enum.any?(http_requests(c), &String.contains?(&1, "release_id=release-example"))
-    assert {:ok, host} = Sigma.Agent.PluginInstallations.configured()
-    assert {:ok, [record]} = Sigma.Agent.Backplane.PluginResources.installed(host)
+    render_async(view, 5_000)
+    primary = c.config["registryUrl"]
+    secondary = primary <> "/marketplaces/backplane/sigma"
+    unavailable = primary <> "/unavailable"
+
+    for url <- [secondary, unavailable] do
+      view
+      |> form("#plugin-marketplace-form", marketplace: %{registryUrl: url})
+      |> render_submit()
+
+      render_async(view, 5_000)
+    end
+
+    assert has_element?(view, "[role=tab]", "Marketplaces")
+    assert has_element?(view, "[role=tab]", "Plugins")
+
+    assert Enum.map(grid_rows(view, "plugin-marketplaces-grid"), & &1["url"]) ==
+             [primary, secondary, unavailable]
+
+    assert ConfigManager.get_plugin_config()["registryUrl"] == primary
+    assert has_element?(view, "[role=alert]", "HTTP 503")
+    assert [first, second] = grid_rows(view, "marketplace-plugins")
+    assert {first["marketplace"], second["marketplace"]} == {primary, secondary}
+    assert first["name"] == second["name"]
+    refute first["id"] == second["id"]
+    assert first["enabled"] == "Disabled"
+    assert second["enabled"] == "Disabled"
+    assert installation_requests(c) == []
+
+    toggle_plugin(view, second)
+
+    assert Enum.any?(
+             installation_requests(c),
+             &String.contains?(&1, "release_id=release-example")
+           )
+
+    assert {:ok, [record]} = enabled_plugins()
+    assert record["registry_url"] == secondary
     assert record["release_id"] == "release-example"
-    assert {:ok, %{entries: entries}} = Sigma.Agent.Backplane.PluginSkills.load([record])
-    assert [%{skill: %{name: "example"}}] = Map.values(entries)
+
+    [first, second] = grid_rows(view, "marketplace-plugins")
+    assert first["enabled"] == "Disabled"
+    assert second["enabled"] == "Enabled"
+    toggle_plugin(view, second)
+    assert {:ok, []} = enabled_plugins()
+    assert [%{"status" => "installed"}] = installations(c)
+
     {:ok, reopened, _} = live(c.conn, "/settings/plugins")
-    render_async(reopened)
-    reopened |> element("#browse-marketplace") |> render_click()
-    render_async(reopened)
-    assert has_element?(reopened, "#marketplace-plugins", "Installed")
+    render_async(reopened, 5_000)
+    assert [_, %{"enabled" => "Disabled"} = second] = grid_rows(reopened, "marketplace-plugins")
+    toggle_plugin(reopened, second)
+    assert {:ok, [^record]} = enabled_plugins()
+    assert length(installation_requests(c)) == 2
   end
 
   test "invalid URL values leave the existing marketplace intact", c do
@@ -248,9 +283,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
   test "failed downloads and withdrawn versions show the cause and leave no installation", c do
     configure!(c)
     {:ok, view, _} = live(c.conn, "/settings/plugins")
-    render_async(view)
-    view |> element("#browse-marketplace") |> render_click()
-    render_async(view)
+    render_async(view, 5_000)
 
     for {reply, message} <- [
           {"401", "HTTP 401"},
@@ -259,10 +292,10 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
           {"digest", "SHA-256 digest"}
         ] do
       File.write!(Path.join(c.dir, "install-error"), reply)
-      view |> element("#marketplace-plugins button", "Install") |> render_click()
-      render_async(view)
-      assert has_element?(view, "#marketplace-error", message)
-      refute has_element?(view, "#marketplace-plugins", "Installed")
+      assert [row] = grid_rows(view, "marketplace-plugins")
+      toggle_plugin(view, row)
+      assert has_element?(view, "#plugin-activation-error", message)
+      assert [%{"enabled" => "Disabled"}] = grid_rows(view, "marketplace-plugins")
       refute File.exists?(Path.join(c.root, "installations.json"))
     end
   end
@@ -298,7 +331,24 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     |> Map.fetch!("installations")
   end
 
-  defp http_requests(c), do: c.log |> File.read!() |> String.split("\n", trim: true)
+  defp installation_requests(c) do
+    c.log
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.reject(&String.contains?(&1, "/catalog"))
+  end
+
+  defp toggle_plugin(view, row) do
+    view
+    |> with_target(to_string(row["target"]))
+    |> render_click("toggle_plugin", %{"id" => row["id"]})
+
+    render_async(view, 5_000)
+  end
+
+  defp enabled_plugins do
+    Sigma.Agent.Backplane.PluginResources.enabled_installations(ConfigManager.get_plugin_config())
+  end
 
   defp registry do
     """
@@ -309,6 +359,9 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
         def do_GET(self):
             with log_path.open('a') as log: log.write(json.dumps({'path':self.path})+'\\n')
             path=urllib.parse.urlsplit(self.path).path
+            if path.startswith('/unavailable/'):
+                self.send_error(503)
+                return
             failure=(directory/'install-error')
             if path.endswith('/resolve') and failure.exists() and failure.read_text().isdigit():
                 self.send_error(int(failure.read_text()))

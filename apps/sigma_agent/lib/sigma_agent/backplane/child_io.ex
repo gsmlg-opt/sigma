@@ -43,7 +43,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   alias Sigma.Coding.{Dispatcher, Tool}
   alias Sigma.Session.{Log, Writer}
 
-  @config_keys ~w(model provider provider_options system_prompt session_context context_limit cwd tools mcp_servers mcp_clients mcp_client_source hook_specs dispatcher_opts policy task_supervisor mcp_hook_executor native_tools native_memory_root native_archive native_plugins)a
+  @config_keys ~w(model provider provider_options system_prompt session_context context_limit cwd tools mcp_servers mcp_clients mcp_client_source hook_specs dispatcher_opts policy task_supervisor mcp_hook_executor native_tools native_memory_root native_archive native_plugins configured_plugin_activation)a
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -972,10 +972,10 @@ defmodule Sigma.Agent.Backplane.ChildIO do
         else: []
 
     discovery =
-      case partition_tools(state, tools) do
-        {_, []} -> if(state.config[:native_plugins], do: NativeTools.discovery_names(), else: [])
-        _ -> NativeTools.discovery_names()
-      end
+      if state.config[:native_plugins] || state.config[:configured_plugin_activation] ||
+           elem(partition_tools(state, tools), 1) != [],
+         do: NativeTools.discovery_names(),
+         else: []
 
     plugins = if state.config[:native_plugins], do: NativeTools.plugin_names(), else: []
 
@@ -1137,6 +1137,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
            workspace: state.config.cwd,
            owner_pid: self(),
            plugins: state.config[:native_plugins],
+           configured_plugin_activation: state.config[:configured_plugin_activation],
            host_retirement: state.host_retirement,
            lifetime_recovery:
              if(state.lifetime_recovery,
@@ -1580,7 +1581,8 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   end
 
   defp persist_provider_failure(%{persistence_error: error} = state, _snapshot)
-       when not is_nil(error), do: {{:error, error}, state}
+       when not is_nil(error),
+       do: {{:error, error}, state}
 
   defp persist_provider_failure(state, snapshot) do
     case CanonicalHistory.failed_message(snapshot) do

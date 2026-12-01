@@ -70,6 +70,7 @@ defmodule Sigma.Agent do
     :subagents,
     :native_memory_root,
     :native_plugins,
+    :configured_plugin_activation,
     :start_hook_pending,
     :hook_async_contexts,
     :hook_async_runtime,
@@ -492,6 +493,7 @@ defmodule Sigma.Agent do
         Keyword.get_lazy(opts, :native_plugins, fn ->
           apply(Sigma.Session.ConfigManager, :get_plugin_config, [])
         end),
+      configured_plugin_activation: not Keyword.has_key?(opts, :native_plugins),
       subagents: opts[:subagents]
     }
 

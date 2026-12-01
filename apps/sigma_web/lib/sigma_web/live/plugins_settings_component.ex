@@ -8,6 +8,7 @@ defmodule Sigma.Web.PluginsSettingsComponent do
     {:ok,
      assign(socket,
        initialized: false,
+       config_revision: 0,
        host: nil,
        page: nil,
        loading: false,
@@ -22,60 +23,81 @@ defmodule Sigma.Web.PluginsSettingsComponent do
   def update(assigns, socket) do
     refresh? = not socket.assigns.initialized or Map.get(assigns, :refresh, false)
     socket = assign(socket, assigns)
-    {:ok, if(refresh?, do: load_page(socket, %{}), else: socket)}
+
+    {:ok,
+     if(refresh?,
+       do: socket |> update(:config_revision, &(&1 + 1)) |> load_page(%{}),
+       else: socket
+     )}
   end
 
   @impl true
   def render(assigns) do
     ~H"""
-    <section id={@id} class="space-y-6">
+    <section id={@id} class="min-w-0 space-y-6">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 class="text-2xl font-bold">Plugins</h2>
-          <p class="mt-1 text-sm text-on-surface-variant">Review plugin requests and install their packages. Installed skills are available on the next agent turn.</p>
+          <p class="mt-1 text-sm text-on-surface-variant">Manage marketplaces and choose which plugins are available on the next agent turn.</p>
         </div>
-        <.dm_btn id="plugins-refresh" phx-click="refresh_plugins" phx-target={@myself} variant="outline" disabled={@loading}>Refresh</.dm_btn>
       </div>
 
-      <.live_component module={Sigma.Web.PluginMarketplaceComponent} id="plugin-marketplace" config_revision={@page && @page["revision"]} />
+      <.dm_tab id="plugin-settings-tabs" active_tab_name="marketplaces" variant="bordered" content_class="min-w-0 pt-4">
+        <:tab name="marketplaces">Marketplaces</:tab>
+        <:tab name="plugins">Plugins</:tab>
 
-      <p :if={@notice} role="status" class="text-on-surface-variant">{@notice}</p>
-      <p :if={@error} id="plugins-error" role="alert" class="text-error">{@error}</p>
-      <p :if={@loading} role="status">Loading plugin requests…</p>
-      <p :if={@installing} role="status">Installing the requested plugin package…</p>
+        <:tab_content name="marketplaces">
+          <.live_component module={Sigma.Web.PluginMarketplaceComponent} id="plugin-marketplace" panel={:marketplaces} config_revision={@config_revision} />
+        </:tab_content>
 
-      <div :if={@installation} id="plugin-installation-result" role="status" class="rounded-xl border border-success/30 bg-success/10 p-4 space-y-2">
-        <p class="font-bold">Installed {@installation["pluginId"]}</p>
-        <p class="text-sm break-all">Release: {@installation["releaseId"]}</p>
-        <p class="text-xs text-on-surface-variant break-all">Registry: {@installation["registryUrl"]}</p>
-        <p class="text-sm">Its skills will be available on the next agent turn.</p>
-      </div>
+        <:tab_content name="plugins" class="space-y-6">
+          <.live_component module={Sigma.Web.PluginMarketplaceComponent} id="plugin-catalogs" panel={:plugins} config_revision={@config_revision} catalog_revision={@page && @page["revision"]} />
 
-      <%= if @page do %>
-        <%= if @page["configured"] do %>
-          <p class="text-sm text-on-surface-variant break-all">Registry: {@page["registryUrl"]}</p>
-          <p :if={@page["total"] == 0} id="plugins-empty" class="text-on-surface-variant">No plugin installation requests yet.</p>
-          <div id="plugin-requests" class="grid gap-4 lg:grid-cols-2">
-            <.dm_card :for={request <- @page["items"]} id={request_dom_id(request["requestId"])} variant="bordered" class="min-w-0 bg-surface-container-low">
-              <:title>{request["pluginId"]}</:title>
-              <p class="text-sm font-medium">{status_label(request["status"])}</p>
-              <p :if={request["releaseId"]} class="mt-2 text-sm break-all">Release: {request["releaseId"]}</p>
-              <p class="mt-2 text-xs text-on-surface-variant break-all">Request: {request["requestId"]}</p>
-              <p class="text-xs text-on-surface-variant">Requested: {format_time(request["requestedAt"])}</p>
-              <.dm_btn :if={request["status"] in ["requested", "installing"]} id={install_dom_id(request["requestId"])} phx-click="install_plugin" phx-value-request-id={request["requestId"]} phx-target={@myself} variant="primary" size="sm" class="mt-4" disabled={@installing != nil or @loading}>
-                {if request["status"] == "installing", do: "Check installation", else: "Install package"}
-              </.dm_btn>
-            </.dm_card>
+          <div class="flex items-center justify-between gap-3">
+            <h3 class="text-lg font-semibold">Installation requests</h3>
+            <.dm_btn id="plugins-refresh" type="button" variant="ghost" shape="circle" class="p-0" phx-click="refresh_plugins" phx-target={@myself} disabled={@loading} aria-label="Refresh plugin requests" title="Refresh plugin requests">
+              <.dm_mdi name="refresh" width="20" height="20" />
+            </.dm_btn>
           </div>
-          <div :if={@page["total"] > 0} class="flex flex-wrap items-center gap-3">
-            <p id="plugin-page-position" class="text-sm text-on-surface-variant">Showing {@page["offset"] + 1}–{@page["offset"] + length(@page["items"])} of {@page["total"]}</p>
-            <.dm_btn :if={@page["offset"] > 0} id="plugins-first" phx-click="refresh_plugins" phx-target={@myself} variant="outline" disabled={@loading}>First page</.dm_btn>
-            <.dm_btn :if={@page["nextOffset"] != nil} id="plugins-next" phx-click="next_plugins" phx-target={@myself} variant="outline" disabled={@loading}>Next page</.dm_btn>
+          <p :if={@notice} role="status" class="text-on-surface-variant">{@notice}</p>
+          <p :if={@error} id="plugins-error" role="alert" class="text-error">{@error}</p>
+          <p :if={@loading} role="status">Loading plugin requests…</p>
+          <p :if={@installing} role="status">Installing the requested plugin package…</p>
+
+          <div :if={@installation} id="plugin-installation-result" role="status" class="rounded-xl border border-success/30 bg-success/10 p-4 space-y-2">
+            <p class="font-bold">Installed {@installation["pluginId"]}</p>
+            <p class="text-sm break-all">Release: {@installation["releaseId"]}</p>
+            <p class="text-xs text-on-surface-variant break-all">Registry: {@installation["registryUrl"]}</p>
+            <p class="text-sm">Check the plugin list to manage activation.</p>
           </div>
-        <% else %>
-          <p id="plugins-unconfigured" class="text-on-surface-variant">No plugin registry is configured.</p>
-        <% end %>
-      <% end %>
+
+          <%= if @page do %>
+            <%= if @page["configured"] do %>
+              <p class="text-sm text-on-surface-variant break-all">Registry: {@page["registryUrl"]}</p>
+              <p :if={@page["total"] == 0} id="plugins-empty" class="text-on-surface-variant">No plugin installation requests yet.</p>
+              <div id="plugin-requests" class="grid gap-4 lg:grid-cols-2">
+                <.dm_card :for={request <- @page["items"]} id={request_dom_id(request["requestId"])} variant="bordered" class="min-w-0 bg-surface-container-low">
+                  <:title>{request["pluginId"]}</:title>
+                  <p class="text-sm font-medium">{status_label(request["status"])}</p>
+                  <p :if={request["releaseId"]} class="mt-2 text-sm break-all">Release: {request["releaseId"]}</p>
+                  <p class="mt-2 text-xs text-on-surface-variant break-all">Request: {request["requestId"]}</p>
+                  <p class="text-xs text-on-surface-variant">Requested: {format_time(request["requestedAt"])}</p>
+                  <.dm_btn :if={request["status"] in ["requested", "installing"]} id={install_dom_id(request["requestId"])} phx-click="install_plugin" phx-value-request-id={request["requestId"]} phx-target={@myself} variant="primary" size="sm" class="mt-4" disabled={@installing != nil or @loading}>
+                    {if request["status"] == "installing", do: "Check installation", else: "Install package"}
+                  </.dm_btn>
+                </.dm_card>
+              </div>
+              <div :if={@page["total"] > 0} class="flex flex-wrap items-center gap-3">
+                <p id="plugin-page-position" class="text-sm text-on-surface-variant">Showing {@page["offset"] + 1}–{@page["offset"] + length(@page["items"])} of {@page["total"]}</p>
+                <.dm_btn :if={@page["offset"] > 0} id="plugins-first" phx-click="refresh_plugins" phx-target={@myself} variant="outline" disabled={@loading}>First page</.dm_btn>
+                <.dm_btn :if={@page["nextOffset"] != nil} id="plugins-next" phx-click="next_plugins" phx-target={@myself} variant="outline" disabled={@loading}>Next page</.dm_btn>
+              </div>
+            <% else %>
+              <p id="plugins-unconfigured" class="text-on-surface-variant">No plugin registry is configured.</p>
+            <% end %>
+          <% end %>
+        </:tab_content>
+      </.dm_tab>
     </section>
     """
   end

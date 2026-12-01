@@ -17,7 +17,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
   alias Sigma.Agent.{PluginInstallations, Runtime, Subagents}
   alias Sigma.Coding.Hooks.Spec
   alias Sigma.Coding.Hooks.Spec.Command
-  alias Sigma.Session.{Log, Writer}
+  alias Sigma.Session.{ConfigManager, Log, Writer}
 
   @moduletag :tmp_dir
   @root "plugins-functional"
@@ -781,6 +781,72 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert Enum.filter(plugin_events(package), &(&1["method"] == "tools/call")) == calls
     assert length(http_requests(c)) == 2
     assert package_state(c, installed) == before
+  end
+
+  test "an existing root pins marketplace activation per turn for both skills and MCP", c do
+    previous = Application.fetch_env(:sigma_session, :agent_dir)
+    agent_dir = Path.join(c.dir, "agent")
+    Application.put_env(:sigma_session, :agent_dir, agent_dir)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:sigma_session, :agent_dir, value)
+        :error -> Application.delete_env(:sigma_session, :agent_dir)
+      end
+    end)
+
+    agent = session!(c, [], :configured)
+    root = prompt!(agent)
+    {root, []} = plugin_skills!(root)
+    finish!(root, agent, c)
+
+    File.mkdir_p!(agent_dir)
+
+    File.write!(
+      Path.join(agent_dir, "settings.json"),
+      Formata.JSON.encode!(%{"plugins" => c.config})
+    )
+
+    secondary = c.config["registryUrl"] <> "/second"
+    assert :ok = ConfigManager.add_plugin_marketplace(secondary, "")
+    package = package!(%{c | config: %{c.config | "registryUrl" => secondary}})
+
+    assert {:ok, installed} =
+             PluginInstallations.set_enabled(secondary, "plugin-example", "release-example", true)
+
+    receipts = Path.join(c.config["requestsRoot"], "installations.json")
+    before = file_state(receipts)
+
+    root = prompt!(agent)
+    {root, skill} = plugin_skill!(root)
+    {root, function} = plugin_function!(root)
+    assert [first_process] = plugin_starts(package)
+
+    assert {:ok, nil} = PluginInstallations.set_enabled(secondary, "plugin-example", nil, false)
+    {root, still_bound} = plugin_skill!(root)
+    assert still_bound["reference"] == skill["reference"]
+    root = call!(root, function, %{"value" => "still bound"})
+    assert data!(root, function) == %{"plugin" => "example", "value" => "still bound"}
+    finish!(root, agent, c)
+
+    root = prompt!(agent)
+    {root, []} = plugin_skills!(root)
+    refute function in names(root)
+    assert [^first_process] = plugin_starts(package)
+    finish!(root, agent, c)
+
+    assert {:ok, ^installed} =
+             PluginInstallations.set_enabled(secondary, "plugin-example", nil, true)
+
+    root = prompt!(agent)
+    {root, skill_again} = plugin_skill!(root)
+    assert skill_again["reference"] == skill["reference"]
+    {root, ^function} = plugin_function!(root)
+    assert length(plugin_starts(package)) == 2
+    finish!(root, agent, c)
+    assert length(http_requests(c)) == 2
+    assert file_state(receipts) == before
+    refute File.exists?(c.requests)
   end
 
   test "installed plugins join the next real root and child runs with owned MCP catalogs and immutable skills",
@@ -1601,7 +1667,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     """
   end
 
-  defp session!(c, extra \\ []) do
+  defp session!(c, extra \\ [], plugin_config \\ :explicit) do
     # Match the Web/Protocol resume hosts: the transcript path connects the
     # Writer, while callers supply the saved history and selected context.
     assert {:ok, snapshot} = Log.snapshot(c.path)
@@ -1625,6 +1691,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       options: [test_pid: self()]
     ]
 
+    opts = if plugin_config == :configured, do: Keyword.delete(opts, :native_plugins), else: opts
     assert {:ok, handle} = Runtime.get_session(c.dir, @root, Keyword.merge(opts, extra))
     assert :ok = Sigma.Agent.subscribe(handle.agent)
     handle.agent

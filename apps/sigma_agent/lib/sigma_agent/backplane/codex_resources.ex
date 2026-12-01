@@ -101,6 +101,8 @@ defmodule Sigma.Agent.Backplane.CodexResources do
              dynamic_binding: nil,
              candidates: [],
              plugin_resources: plugins,
+             plugin_activation_config:
+               if(opts[:configured_plugin_activation], do: :configured, else: opts[:plugins]),
              plugin_installations: [],
              plugin_runtime: nil,
              plugin_binding: nil,
@@ -597,7 +599,7 @@ defmodule Sigma.Agent.Backplane.CodexResources do
     }
 
     with {:ok, plugin_host} <- PluginResources.refresh(state.plugin_resources),
-         {:ok, plugins} <- PluginResources.installed(plugin_host),
+         {:ok, plugins} <- PluginResources.enabled_installations(plugin_activation_config(state)),
          {:ok, memories} <- MemoryResources.open(root: state.memory_root),
          {:ok, notes} <- open_notes(state.archive),
          {:ok, runtime} <-
@@ -629,6 +631,11 @@ defmodule Sigma.Agent.Backplane.CodexResources do
       end
     end
   end
+
+  defp plugin_activation_config(%{plugin_activation_config: :configured}),
+    do: apply(ConfigManager, :get_plugin_config, [])
+
+  defp plugin_activation_config(state), do: state.plugin_activation_config
 
   defp open_notes(nil), do: {:ok, nil}
   defp open_notes(archive), do: NotesResources.open(root_transcript: archive.root_transcript)

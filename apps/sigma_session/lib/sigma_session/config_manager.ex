@@ -813,8 +813,57 @@ defmodule Sigma.Session.ConfigManager do
     transaction(fn -> load_json(@settings_file, %{})["plugins"] end)
   end
 
-  def set_plugin_marketplace(url, credential_id)
-      when is_binary(url) and is_binary(credential_id) do
+  def plugin_marketplaces(config) when is_map(config) do
+    primary = Map.take(config, ~w(registryUrl credentialId headers))
+
+    [primary | List.wrap(config["marketplaces"])]
+    |> Enum.flat_map(fn
+      %{"registryUrl" => url} = source when is_binary(url) and url != "" ->
+        [Map.put(source, "registryUrl", String.trim_trailing(url, "/"))]
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq_by(& &1["registryUrl"])
+    |> Enum.map(&Map.merge(Map.take(config, ["requestsRoot"]), &1))
+  end
+
+  def plugin_marketplaces(_), do: []
+
+  def plugin_enabled?(config, url, id, installed?) do
+    get_in(config, ["activation", url, id]) != false and installed?
+  end
+
+  def set_plugin_enabled(url, id, enabled?)
+      when is_binary(url) and is_binary(id) and is_boolean(enabled?) do
+    transaction(fn ->
+      settings = load_json(@settings_file, %{})
+      config = settings["plugins"]
+
+      if Enum.any?(plugin_marketplaces(config), &(&1["registryUrl"] == url)) do
+        activation =
+          Map.update(
+            config["activation"] || %{},
+            url,
+            %{id => enabled?},
+            &Map.put(&1, id, enabled?)
+          )
+
+        save_plugin_config(settings, Map.put(config, "activation", activation))
+      else
+        {:error, :marketplace_changed}
+      end
+    end)
+  end
+
+  def add_plugin_marketplace(url, credential_id),
+    do: update_plugin_marketplace(url, credential_id, :add)
+
+  def set_plugin_marketplace(url, credential_id),
+    do: update_plugin_marketplace(url, credential_id, :set)
+
+  defp update_plugin_marketplace(url, credential_id, operation)
+       when is_binary(url) and is_binary(credential_id) do
     url = url |> String.trim() |> String.trim_trailing("/")
 
     transaction(fn ->
@@ -822,25 +871,40 @@ defmodule Sigma.Session.ConfigManager do
            when scheme in ["http", "https"] and is_binary(host) and host != "" <- URI.new(url),
            true <- credential_id == "" or credential_available?(credential_id) do
         settings = load_json(@settings_file, %{})
-        old = settings["plugins"] || %{}
-        # Preserve manually configured headers only for their original endpoint.
-        config = if old["registryUrl"] == url, do: old, else: Map.take(old, ["requestsRoot"])
+        old = if is_map(settings["plugins"]), do: settings["plugins"], else: %{}
+        source = %{"registryUrl" => url, "credentialId" => credential_id}
 
-        config =
-          config
-          |> Map.put("registryUrl", url)
-          |> Map.put("credentialId", credential_id)
+        case operation do
+          :add ->
+            cond do
+              Enum.any?(plugin_marketplaces(old), &(&1["registryUrl"] == url)) ->
+                {:error, :marketplace_already_added}
 
-        :ok = save_json(@settings_file, Map.put(settings, "plugins", config))
-        Sigma.Session.ConfigEvents.broadcast()
-        :ok
+              !is_binary(old["registryUrl"]) or old["registryUrl"] == "" ->
+                save_plugin_config(settings, Map.merge(Map.delete(old, "headers"), source))
+
+              true ->
+                sources = List.wrap(old["marketplaces"]) ++ [source]
+                save_plugin_config(settings, Map.put(old, "marketplaces", sources))
+            end
+
+          :set ->
+            config = if old["registryUrl"] == url, do: old, else: Map.delete(old, "headers")
+            save_plugin_config(settings, Map.merge(config, source))
+        end
       else
         _ -> {:error, :invalid_marketplace}
       end
     end)
   end
 
-  def set_plugin_marketplace(_, _), do: {:error, :invalid_marketplace}
+  defp update_plugin_marketplace(_, _, _), do: {:error, :invalid_marketplace}
+
+  defp save_plugin_config(settings, config) do
+    :ok = save_json(@settings_file, Map.put(settings, "plugins", config))
+    Sigma.Session.ConfigEvents.broadcast()
+    :ok
+  end
 
   def save_mcp_config(config) do
     transaction(fn ->

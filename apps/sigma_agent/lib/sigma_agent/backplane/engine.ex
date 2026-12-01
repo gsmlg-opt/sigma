@@ -501,9 +501,10 @@ defmodule Sigma.Agent.Backplane.Engine do
 
     {_, deferred} = partition_tools(state)
 
+    # A settings-backed binding may find plugins configured after the Agent started.
     discovery =
       if deferred != [] or plugin_tools not in [nil, []] or
-           (is_nil(plugin_tools) and not is_nil(state.native_plugins)),
+           (is_nil(plugin_tools) and (state.native_plugins || state.configured_plugin_activation)),
          do: NativeTools.discovery_names(),
          else: []
 

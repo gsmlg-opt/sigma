@@ -18,16 +18,53 @@ defmodule Sigma.Agent.PluginInstallations do
     PluginResources.open(apply(ConfigManager, :get_plugin_config, []))
   end
 
-  def marketplace(host) do
-    with {:ok, %{"data" => items}} when is_list(items) <- Client.catalog(host.client),
-         {:ok, installed} <- PluginResources.installed(host),
-         true <- Enum.all?(items, &marketplace_entry?/1) do
-      versions = Map.new(installed, &{&1["plugin_id"], &1["release_id"]})
-      {:ok, Enum.map(items, &Map.put(&1, "installed_release", versions[&1["plugin_id"]]))}
+  def marketplace(source) do
+    with {:ok, host} <- PluginResources.open(source),
+         {:ok, installed} <- PluginResources.installed(host) do
+      case catalog(host.client, nil, MapSet.new(), []) do
+        {:ok, entries} -> {join_installations(entries, installed), nil}
+        {:error, error} -> {join_installations([], installed), error}
+      end
+    else
+      {:error, error} -> {[], error}
+    end
+  end
+
+  defp catalog(client, cursor, seen, pages) do
+    with {:ok, %{"data" => entries} = page} when is_list(entries) <-
+           Client.catalog(client, cursor: cursor),
+         true <- Enum.all?(entries, &marketplace_entry?/1) do
+      pages = [entries | pages]
+
+      case page["next_cursor"] do
+        nil ->
+          {:ok, pages |> Enum.reverse() |> Enum.concat() |> Enum.uniq_by(& &1["plugin_id"])}
+
+        next when is_binary(next) and next != "" ->
+          if MapSet.member?(seen, next),
+            do: {:error, :invalid_marketplace_catalog},
+            else: catalog(client, next, MapSet.put(seen, next), pages)
+
+        _ ->
+          {:error, :invalid_marketplace_catalog}
+      end
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_marketplace_catalog}
     end
+  end
+
+  defp join_installations(entries, installed) do
+    versions = Map.new(installed, &{&1["plugin_id"], &1["release_id"]})
+    ids = MapSet.new(entries, & &1["plugin_id"])
+
+    installed_only =
+      for {id, release} <- versions, not MapSet.member?(ids, id) do
+        %{"plugin_id" => id, "name" => id, "installed_release" => release}
+      end
+
+    Enum.map(entries, &Map.put(&1, "installed_release", versions[&1["plugin_id"]])) ++
+      installed_only
   end
 
   defp marketplace_entry?(%{"plugin_id" => id, "release_id" => release, "name" => name}),
@@ -35,9 +72,41 @@ defmodule Sigma.Agent.PluginInstallations do
 
   defp marketplace_entry?(_), do: false
 
-  def install_from_marketplace(host, plugin_id, release_id) do
-    with {:ok, installed} <- PluginResources.install_marketplace(host, plugin_id, release_id),
-         do: {:ok, receipt(installed)}
+  def set_enabled(url, id, release, enabled?) do
+    with {:ok, source} <- configured_marketplace(url),
+         {:ok, installed} <- prepare_activation(source, id, release, enabled?),
+         :ok <- apply(ConfigManager, :set_plugin_enabled, [url, id, enabled?]) do
+      {:ok, installed}
+    end
+  end
+
+  def install_release(url, id, release) do
+    with {:ok, source} <- configured_marketplace(url),
+         {:ok, host} <- PluginResources.open(source),
+         do: PluginResources.install_marketplace(host, id, release)
+  end
+
+  defp configured_marketplace(url) do
+    config = apply(ConfigManager, :get_plugin_config, [])
+    sources = apply(ConfigManager, :plugin_marketplaces, [config])
+
+    case Enum.find(sources, &(&1["registryUrl"] == url)) do
+      nil -> {:error, :marketplace_changed}
+      source -> {:ok, source}
+    end
+  end
+
+  defp prepare_activation(_source, _id, _release, false), do: {:ok, nil}
+
+  defp prepare_activation(source, id, release, true) do
+    with {:ok, host} <- PluginResources.open(source),
+         {:ok, installed} <- PluginResources.installed(host) do
+      case Enum.find(installed, &(&1["plugin_id"] == id)) do
+        nil when is_binary(release) -> PluginResources.install_marketplace(host, id, release)
+        nil -> {:error, :marketplace_changed}
+        record -> {:ok, record}
+      end
+    end
   end
 
   def list(host, options \\ %{}) do

@@ -3,159 +3,267 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
 
   alias Sigma.Agent.PluginInstallations
   alias Sigma.Session.ConfigManager
+  alias Sigma.Web.SettingsDataGrid
 
   @impl true
   def mount(socket) do
-    {:ok, assign(socket, config: nil, entries: nil, busy: nil, error: nil)}
+    {:ok,
+     assign(socket,
+       sources: nil,
+       catalog_revision: nil,
+       catalogs: [],
+       loading: false,
+       busy: nil,
+       error: nil,
+       form: to_form(%{}, as: :marketplace)
+     )}
   end
 
   @impl true
   def update(assigns, socket) do
-    config = Map.take(ConfigManager.get_plugin_config() || %{}, ["registryUrl", "credentialId"])
-    socket = if config != socket.assigns.config, do: reset(socket, config), else: socket
+    config = ConfigManager.get_plugin_config()
+    sources = ConfigManager.plugin_marketplaces(config)
 
-    credentials =
-      Enum.map(ConfigManager.get_config()["credentials"], fn {id, c} -> {id, c["name"] || id} end)
+    reload? =
+      assigns.panel == :plugins and
+        (sources != socket.assigns.sources or
+           assigns.catalog_revision != socket.assigns.catalog_revision)
 
-    {:ok, assign(socket, id: assigns.id, credentials: Enum.sort_by(credentials, &elem(&1, 1)))}
-  end
+    socket = assign(socket, assigns)
+    socket = assign(socket, config: config, sources: sources)
 
-  defp reset(socket, config) do
-    assign(socket,
-      config: config,
-      form: to_form(config, as: :marketplace),
-      entries: nil,
-      busy: nil,
-      error: nil
-    )
+    socket =
+      if assigns.panel == :marketplaces do
+        credentials =
+          ConfigManager.get_config()["credentials"]
+          |> Map.new(fn {id, credential} -> {id, credential["name"] || id} end)
+
+        assign(socket, :credentials, credentials)
+      else
+        if reload?, do: load_catalogs(socket), else: socket
+      end
+
+    {:ok, socket}
   end
 
   @impl true
-  def render(assigns) do
+  def render(%{panel: :marketplaces} = assigns) do
+    assigns =
+      assign(assigns,
+        rows:
+          Enum.map(assigns.sources, fn source ->
+            url = source["registryUrl"]
+            id = source["credentialId"]
+            label = if id in [nil, ""], do: "None", else: assigns.credentials[id] || id
+            %{id: url, url: url, credential: label}
+          end),
+        options: [{"", "None"} | Enum.sort_by(assigns.credentials, &elem(&1, 1))],
+        columns: [
+          SettingsDataGrid.column(:url, "Marketplace URL", minWidth: 280, renderer: "code"),
+          SettingsDataGrid.column(:credential, "Credential", minWidth: 130)
+        ]
+      )
+
     ~H"""
-    <section id={@id} aria-labelledby="marketplace-title" class="min-w-0 space-y-3">
-      <h3 id="marketplace-title" class="text-lg font-semibold">Marketplace</h3>
+    <section id={@id} class="min-w-0 space-y-4">
       <.form for={@form} id="plugin-marketplace-form" phx-target={@myself} phx-submit="save_marketplace" class="flex flex-wrap items-end gap-3">
         <.dm_input field={@form[:registryUrl]} type="url" label="Marketplace URL" placeholder="https://backplane.example/marketplaces/backplane/sigma" required class="min-w-0 grow" />
-        <.dm_select field={@form[:credentialId]} label="Credential" options={[{"", "None"} | @credentials]} />
-        <.dm_btn type="submit" variant="primary" disabled={@busy != nil}>Save and browse</.dm_btn>
+        <.dm_select field={@form[:credentialId]} label="Credential" options={@options} />
+        <.dm_btn type="submit" variant="primary">Add marketplace</.dm_btn>
       </.form>
-      <.dm_btn :if={@config["registryUrl"]} id="browse-marketplace" phx-click="browse_marketplace" phx-target={@myself} variant="outline" disabled={@busy != nil}>{if @entries, do: "Refresh catalog", else: "Browse plugins"}</.dm_btn>
-      <p :if={@busy} role="status">{if @busy == :catalog, do: "Loading plugins…", else: "Installing plugin…"}</p>
       <p :if={@error} id="marketplace-error" role="alert" class="text-error">{@error}</p>
-      <p :if={@entries == []}>No plugins are published in this marketplace.</p>
-      <ul :if={@entries && @entries != []} id="marketplace-plugins" class="divide-y divide-outline-variant">
-        <li :for={plugin <- @entries} class="flex flex-wrap items-center justify-between gap-3 py-2">
-          <div class="min-w-0">
-            <span class="font-medium break-words">{plugin["name"]}</span>
-            <span :if={plugin["upstream_version"]} class="ml-2 text-sm">{plugin["upstream_version"]}</span>
-            <p :if={get_in(plugin, ["manifest", "description"])} class="text-sm text-on-surface-variant">{get_in(plugin, ["manifest", "description"])}</p>
-          </div>
-          <%= if plugin["installed_release"] == plugin["release_id"] do %>
-            <span class="text-sm font-medium">Installed</span>
-          <% else %>
-            <.dm_btn type="button" size="sm" variant="outline" phx-click="install_marketplace_plugin" phx-value-plugin={plugin["plugin_id"]} phx-value-release={plugin["release_id"]} phx-target={@myself} disabled={@busy != nil}>
-              {if plugin["installed_release"], do: "Install this version", else: "Install"}
-            </.dm_btn>
-          <% end %>
-        </li>
-      </ul>
+      <.live_component module={SettingsDataGrid} id="plugin-marketplaces-grid" rows={@rows} columns={@columns} />
+    </section>
+    """
+  end
+
+  def render(assigns) do
+    assigns =
+      assign(assigns,
+        rows: plugin_rows(assigns),
+        columns: [
+          SettingsDataGrid.column(:name, "Plugin", minWidth: 180),
+          SettingsDataGrid.column(:marketplace, "Marketplace", minWidth: 220, renderer: "code"),
+          SettingsDataGrid.column(:version, "Version", width: 140),
+          SettingsDataGrid.column(:description, "Description",
+            minWidth: 200,
+            renderer: "skillDescription"
+          ),
+          SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled"],
+            width: 104,
+            renderer: "pluginEnabled"
+          ),
+          SettingsDataGrid.column(:actions, "Actions",
+            width: 86,
+            searchable: false,
+            renderer: "pluginActions"
+          )
+        ]
+      )
+
+    ~H"""
+    <section id={@id} class="min-w-0 space-y-3">
+      <svg class="hidden" aria-hidden="true"><.dm_mdi id="plugin-download-icon" name="download" width="24" height="24" /></svg>
+      <div class="flex justify-end">
+        <.dm_btn id="refresh-plugin-catalogs" type="button" variant="ghost" shape="circle" class="p-0" phx-click="refresh_catalogs" phx-target={@myself} disabled={@loading or @busy != nil} aria-label="Refresh plugin catalogs" title="Refresh plugin catalogs">
+          <.dm_mdi name="refresh" width="20" height="20" />
+        </.dm_btn>
+      </div>
+      <p :if={@loading} role="status">Loading plugins…</p>
+      <p :if={@busy} role="status">Saving plugin status…</p>
+      <p :if={@error} id="plugin-activation-error" role="alert" class="text-error">{@error}</p>
+      <p :for={{url, _entries, error} <- @catalogs} :if={error} role="alert" class="break-all text-error">
+        {url} · {catalog_error(error)}
+      </p>
+      <.live_component module={SettingsDataGrid} id="marketplace-plugins" rows={@rows} columns={@columns} />
     </section>
     """
   end
 
   @impl true
   def handle_event("save_marketplace", %{"marketplace" => fields}, socket) do
-    case ConfigManager.set_plugin_marketplace(fields["registryUrl"], fields["credentialId"] || "") do
+    case ConfigManager.add_plugin_marketplace(fields["registryUrl"], fields["credentialId"] || "") do
       :ok ->
-        {:noreply,
-         socket
-         |> reset(Map.take(ConfigManager.get_plugin_config(), ["registryUrl", "credentialId"]))
-         |> browse()}
+        {:noreply, assign(socket, form: to_form(%{}, as: :marketplace), error: nil)}
 
-      {:error, _} ->
-        {:noreply,
-         assign(socket,
-           form:
-             to_form(Map.filter(fields, fn {_key, value} -> is_binary(value) end),
-               as: :marketplace
-             ),
-           error: "Enter an HTTP or HTTPS marketplace URL and choose an available credential."
-         )}
+      {:error, reason} ->
+        error =
+          case reason do
+            :marketplace_already_added -> "This marketplace is already in the list."
+            _ -> "Enter an HTTP or HTTPS marketplace URL and choose an available credential."
+          end
+
+        {:noreply, assign(socket, form: to_form(fields, as: :marketplace), error: error)}
     end
   end
 
-  def handle_event("browse_marketplace", _, socket), do: {:noreply, browse(socket)}
+  def handle_event("refresh_catalogs", _, %{assigns: %{busy: nil}} = socket),
+    do: {:noreply, load_catalogs(socket)}
 
-  def handle_event("install_marketplace_plugin", %{"plugin" => id, "release" => release}, socket) do
-    entry =
-      Enum.find(
-        socket.assigns.entries || [],
-        &(&1["plugin_id"] == id and &1["release_id"] == release)
+  def handle_event(
+        "toggle_plugin",
+        %{"id" => id},
+        %{assigns: %{busy: nil, loading: false}} = socket
+      ) do
+    run_plugin_action(socket, id, fn row ->
+      PluginInstallations.set_enabled(
+        row.marketplace,
+        row.plugin_id,
+        row.release,
+        row.enabled != "Enabled"
       )
-
-    if entry && is_nil(socket.assigns.busy) do
-      {:noreply,
-       run(
-         socket,
-         {:install, id, release},
-         &PluginInstallations.install_from_marketplace(&1, id, release)
-       )}
-    else
-      {:noreply, socket}
-    end
-  end
-
-  defp browse(socket), do: run(socket, :catalog, &PluginInstallations.marketplace/1)
-
-  defp run(socket, action, fun) do
-    config = socket.assigns.config
-
-    socket
-    |> assign(busy: action, error: nil)
-    |> start_async({action, config}, fn ->
-      with {:ok, %{registry_url: url} = host} <- PluginInstallations.configured(),
-           true <- url == String.trim_trailing(config["registryUrl"], "/") do
-        fun.(host)
-      else
-        _ -> {:error, :marketplace_changed}
-      end
     end)
   end
 
+  def handle_event(
+        "install_plugin_release",
+        %{"id" => id},
+        %{assigns: %{busy: nil, loading: false}} = socket
+      ) do
+    run_plugin_action(
+      socket,
+      id,
+      fn row ->
+        PluginInstallations.install_release(row.marketplace, row.plugin_id, row.release)
+      end,
+      fn row -> row.upgrade end
+    )
+  end
+
+  def handle_event(_, _, socket), do: {:noreply, socket}
+
+  defp run_plugin_action(socket, id, action, allowed? \\ fn _ -> true end) do
+    case Enum.find(plugin_rows(socket.assigns), &(&1.id == id and allowed?.(&1))) do
+      nil ->
+        {:noreply, socket}
+
+      row ->
+        {:noreply,
+         socket
+         |> assign(busy: id, error: nil)
+         |> start_async(:activation, fn -> action.(row) end)}
+    end
+  end
+
   @impl true
-  def handle_async({_action, config}, _result, %{assigns: %{config: current}} = socket)
-      when config != current,
-      do: {:noreply, socket}
+  def handle_async(:catalogs, {:ok, catalogs}, socket),
+    do: {:noreply, assign(socket, catalogs: catalogs, loading: false)}
 
-  def handle_async({:catalog, _}, {:ok, {:ok, entries}}, socket),
-    do: {:noreply, assign(socket, entries: entries, busy: nil)}
+  def handle_async(:catalogs, {:exit, _}, socket),
+    do: {:noreply, assign(socket, loading: false, error: "Plugin catalogs could not be loaded.")}
 
-  def handle_async({{:install, id, release}, _}, {:ok, {:ok, _receipt}}, socket) do
-    entries =
-      Enum.map(socket.assigns.entries, fn
-        %{"plugin_id" => ^id} = item -> Map.put(item, "installed_release", release)
-        item -> item
+  def handle_async(:activation, {:ok, {:ok, record}}, socket) do
+    catalogs =
+      Enum.map(socket.assigns.catalogs, fn {url, entries, error} ->
+        entries =
+          Enum.map(entries, fn entry ->
+            if record &&
+                 {url, entry["plugin_id"]} == {record["registry_url"], record["plugin_id"]},
+               do: Map.put(entry, "installed_release", record["release_id"]),
+               else: entry
+          end)
+
+        {url, entries, error}
       end)
 
-    {:noreply, assign(socket, entries: entries, busy: nil)}
+    {:noreply,
+     assign(socket, busy: nil, catalogs: catalogs, config: ConfigManager.get_plugin_config())}
   end
 
-  def handle_async({:catalog, _}, result, socket) do
-    message =
-      case result do
-        {:ok, {:error, {:http_status, n}}} ->
-          "Marketplace returned HTTP #{n}. Check its URL and credential."
-
-        _ ->
-          "Could not load the marketplace. Check its URL and try again."
-      end
-
-    {:noreply, assign(socket, entries: nil, busy: nil, error: message)}
-  end
-
-  def handle_async({{:install, _, _}, _}, result, socket),
+  def handle_async(:activation, result, socket),
     do: {:noreply, assign(socket, busy: nil, error: installation_error(result))}
+
+  defp load_catalogs(socket) do
+    sources = socket.assigns.sources
+
+    socket
+    |> assign(loading: true, error: nil)
+    |> start_async(:catalogs, fn ->
+      sources
+      |> Task.async_stream(&PluginInstallations.marketplace/1,
+        timeout: 60_000,
+        on_timeout: :kill_task
+      )
+      |> Enum.zip_with(sources, fn
+        {:ok, {entries, error}}, source -> {source["registryUrl"], entries, error}
+        {:exit, _}, source -> {source["registryUrl"], [], :marketplace_unavailable}
+      end)
+    end)
+  end
+
+  defp plugin_rows(assigns) do
+    for {url, entries, _error} <- assigns.catalogs, entry <- entries do
+      plugin_id = entry["plugin_id"]
+      installed = entry["installed_release"]
+
+      enabled? =
+        ConfigManager.plugin_enabled?(assigns.config, url, plugin_id, not is_nil(installed))
+
+      %{
+        id: Base.url_encode64(url <> "\0" <> plugin_id, padding: false),
+        plugin_id: plugin_id,
+        name: entry["name"],
+        marketplace: url,
+        version: entry["upstream_version"] || entry["release_id"] || installed,
+        release: entry["release_id"],
+        upgrade:
+          is_binary(installed) and is_binary(entry["release_id"]) and
+            installed != entry["release_id"],
+        description: description(entry),
+        enabled: if(enabled?, do: "Enabled", else: "Disabled"),
+        busy: assigns.busy != nil or assigns.loading,
+        target: assigns.myself.cid
+      }
+    end
+  end
+
+  defp description(%{"manifest" => %{"description" => text}}) when is_binary(text), do: text
+  defp description(_), do: nil
+
+  defp catalog_error({:http_status, status}),
+    do: "Marketplace returned HTTP #{status}. Check its URL and credential."
+
+  defp catalog_error(_), do: "Could not load this marketplace."
 
   defp installation_error({:ok, {:error, %{cause: :digest_mismatch}}}),
     do: "The downloaded package did not match its published SHA-256 digest."
@@ -170,6 +278,5 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
   defp installation_error({:ok, {:error, %{class: :execution_failure, message: message}}}),
     do: message
 
-  defp installation_error(_),
-    do: "Installation could not be confirmed. Refresh the catalog to check its saved state."
+  defp installation_error(_), do: "Plugin status could not be saved. Refresh to check its state."
 end
