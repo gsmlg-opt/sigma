@@ -12,10 +12,13 @@ defmodule Sigma.Session.Providers do
           credential_id = provider["credential_id"] || ""
 
           cond do
-            not valid_origin?(origin) or not valid_endpoint?(service, opts[:endpoint]) ->
+            not valid_origin?(origin) ->
               {:error, :invalid_service_origin}
 
-            (service != :skills or credential_id != "") and
+            not valid_endpoint?(service, opts[:endpoint]) ->
+              {:error, :invalid_endpoint}
+
+            credential_required?(service, credential_id, opts[:endpoint]) and
                 not ConfigManager.credential_available?(credential_id) ->
               {:error, :credential_unavailable}
 
@@ -42,6 +45,10 @@ defmodule Sigma.Session.Providers do
       end
     end)
   end
+
+  defp credential_required?(:skills, "", _endpoint), do: false
+  defp credential_required?(:titles, "", endpoint) when endpoint in [nil, ""], do: false
+  defp credential_required?(_service, _credential_id, _endpoint), do: true
 
   defp service_url(origin, :mcp, _endpoint), do: origin <> "/mcp"
   defp service_url(origin, :skills, _endpoint), do: origin

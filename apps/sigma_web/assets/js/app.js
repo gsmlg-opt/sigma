@@ -8,6 +8,7 @@ import { formatElapsedTime, formatRelativeTime } from "./session_time.js"
 import { SessionPanels } from "./hooks/session_panels.js"
 import { SessionTerminalRestore, SessionTerminals } from "./hooks/session_terminals.js"
 import { SigmaReactChat } from "./hooks/session_chat.js"
+import { SettingsDataGrid } from "./hooks/settings_data_grid.js"
 
 import "./duskmoon_elements.js"
 
@@ -25,11 +26,6 @@ const MarkdownInputHook = {
   }
 }
 
-// Mirrors the Duskmoon ThemeSwitcher hook for a radio-button group.
-// Reads the active theme from localStorage (or "default") and reflects it on the
-// form's radio inputs; on change, applies the theme via `data-theme` on <html>
-// and persists the selection. Use: wrap a group of <input type="radio" name="theme"> in
-// <form phx-hook="AppearanceThemeHook" id="appearance-theme-form">.
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)")
 function resolveAutoTheme() {
   return darkQuery.matches ? "moonlight" : "sunshine"
@@ -56,32 +52,26 @@ applyAppearanceTheme(serverTheme || localStorage.getItem("theme") || "default")
 
 const AppearanceThemeHook = {
   mounted() {
-    this._change = (e) => {
-      const theme = e.target.value
-      localStorage.setItem("theme", theme)
-      applyAppearanceTheme(theme)
-      this.pushEvent("theme_changed", { theme })
+    this._applyPreference()
+    this._change = (event) => {
+      const item = event.target.closest("[phx-value-theme]")
+      if (item) this._setPreference(item.getAttribute("phx-value-theme"))
     }
-    this.el.addEventListener("change", this._change)
-    this._applyStoredTheme()
-    this._mediaListener = () => {
-      // Only re-resolve auto mode when the OS color scheme changes
-      const current = localStorage.getItem("theme") || "default"
-      if (current === "default") this._applyStoredTheme()
-    }
+    this._mediaListener = () => applyAppearanceTheme(localStorage.getItem("theme"))
+    this.el.addEventListener("click", this._change)
     darkQuery.addEventListener("change", this._mediaListener)
   },
-  updated() { this._applyStoredTheme() },
+  updated() { this._applyPreference() },
   destroyed() {
-    this.el.removeEventListener("change", this._change)
+    this.el.removeEventListener("click", this._change)
     darkQuery.removeEventListener("change", this._mediaListener)
   },
-  _applyStoredTheme() {
-    const stored = localStorage.getItem("theme") || "default"
-    applyAppearanceTheme(stored)
-    this.el.querySelectorAll('input[type="radio"][name="theme"]').forEach((input) => {
-      input.checked = stored === input.value
-    })
+  _applyPreference() {
+    this._setPreference(this.el.dataset.preference)
+  },
+  _setPreference(theme) {
+    localStorage.setItem("theme", theme)
+    applyAppearanceTheme(theme)
   }
 }
 
@@ -341,7 +331,7 @@ let csrfToken = document.querySelector("meta[name='csrf-token']").getAttribute("
 
 let liveSocket = new LiveSocket("/live", Socket, {
   params: {_csrf_token: csrfToken},
-  hooks: { ...DuskmoonHooks, WebComponentHook, ModalHook, AutocompleteHook, SigmaReactChat, MarkdownInputHook, AppearanceThemeHook, LocalTime, RelativeTime, ElapsedTime, SessionPanels, SessionTerminalRestore, SessionTerminals, SessionTitleDblClick }
+  hooks: { ...DuskmoonHooks, DuskmoonDataGrid: SettingsDataGrid, WebComponentHook, ModalHook, AutocompleteHook, SigmaReactChat, MarkdownInputHook, AppearanceThemeHook, LocalTime, RelativeTime, ElapsedTime, SessionPanels, SessionTerminalRestore, SessionTerminals, SessionTitleDblClick }
 })
 
 // Show progress bar on live navigation and form submits

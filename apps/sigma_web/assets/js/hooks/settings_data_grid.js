@@ -1,0 +1,190 @@
+import { cloneElement, createElement as h, Fragment } from "react"
+import { createRoot } from "react-dom/client"
+import { Button } from "@duskmoon-dev/components/button"
+import { createDuskmoonDataGrid } from "duskmoon_phoenix/react-data-grid"
+
+function rowButton(id, label, event, values, style = "btn btn-xs btn-outline") {
+  return h("button", {
+    id,
+    type: "button",
+    className: style,
+    title: label,
+    "phx-click": event,
+    ...values,
+  }, label)
+}
+
+function rowActions(row, prefix, edit, remove) {
+  const action = (name, label, event, icon, color) => h(Button, {
+    id: `${prefix}-${name}-${row.id}`,
+    type: "button",
+    size: "sm",
+    shape: "circle",
+    appearance: "ghost",
+    className: "p-0",
+    color,
+    title: label,
+    "aria-label": label,
+    "phx-click": event,
+    "phx-value-id": row.id,
+  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
+    h("use", { href: `#settings-grid-icon-${icon}` })))
+
+  return h("div", { className: "flex flex-wrap gap-2" },
+    action("edit", "Edit", edit, "pencil-outline"),
+    action("delete", "Delete", remove, "delete-outline", "error"),
+  )
+}
+
+function skillSelection(selected, row) {
+  if (!row.selectable) return null
+
+  return h("input", {
+    type: "checkbox",
+    className: "checkbox checkbox-sm",
+    checked: selected,
+    readOnly: true,
+    "aria-label": `Select ${row.name}`,
+    "phx-click": "toggle_skill_selection",
+    "phx-value-source-id": row.source_id,
+    "phx-value-skill-id": row.skill_id,
+    "phx-value-selected": String(!selected),
+  })
+}
+
+function selectMatchingSkills({ id, checked, disabled, indeterminate }) {
+  return h("input", {
+    id,
+    type: "checkbox",
+    className: "checkbox checkbox-sm checkbox-primary",
+    checked,
+    disabled,
+    readOnly: true,
+    ref: (input) => { if (input) input.indeterminate = indeterminate },
+    "aria-label": "Select all matches",
+    "phx-click": "toggle_visible_skill_selection",
+    "phx-value-selected": String(!checked),
+  })
+}
+
+function mountGrid(element) {
+  const root = createRoot(element)
+
+  return {
+    render(grid) {
+      const { columns } = grid.props
+      if (!columns?.some((column) => column.selectionHeader)) {
+        root.render(grid)
+        return
+      }
+
+      root.render(cloneElement(grid, {
+        columns: columns.map((column) => column.selectionHeader
+          ? { ...column, renderHeader: () => selectMatchingSkills(column.selectionHeader) }
+          : column),
+      }))
+    },
+    unmount: () => root.unmount(),
+  }
+}
+
+function skillEnabled(value, row) {
+  if (!row.selectable) return value
+
+  return h("input", {
+    type: "checkbox",
+    role: "switch",
+    className: "switch switch-sm switch-primary skill-grid-switch",
+    checked: value === "Enabled",
+    readOnly: true,
+    "aria-label": `Enable ${row.name}`,
+    "phx-click": "toggle_skill",
+    "phx-value-key": row.id,
+    "phx-value-name": row.name,
+    "phx-value-enabled": String(value !== "Enabled"),
+  })
+}
+
+function pluginEnabled(value, row) {
+  return h("input", {
+    type: "checkbox",
+    role: "switch",
+    className: "switch switch-sm switch-primary skill-grid-switch",
+    checked: value === "Enabled",
+    disabled: row.busy,
+    readOnly: true,
+    title: value,
+    "aria-label": `Enable ${row.name} from ${row.marketplace}`,
+    "phx-click": "toggle_plugin",
+    "phx-target": String(row.target),
+    "phx-value-id": row.id,
+  })
+}
+
+function pluginActions(_, row) {
+  if (!row.upgrade) return null
+
+  const label = "Install latest release"
+  return h(Button, {
+    type: "button",
+    size: "sm",
+    shape: "circle",
+    appearance: "ghost",
+    className: "p-0",
+    disabled: row.busy,
+    title: label,
+    "aria-label": label,
+    "phx-click": "install_plugin_release",
+    "phx-target": String(row.target),
+    "phx-value-id": row.id,
+  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
+    h("use", { href: "#plugin-download-icon" })))
+}
+
+function skillDescription(value, row) {
+  if (!value) return null
+
+  const id = `skill-description-${row.id}`
+  const anchor = `--${id}`
+
+  return h(Fragment, null,
+    h("button", {
+      type: "button",
+      className: "block w-full truncate text-left cursor-help",
+      interestfor: id,
+      "aria-details": id,
+      style: { anchorName: anchor },
+      onClick: (event) => {
+        const popover = event.currentTarget.nextElementSibling
+        if (!popover.matches(":popover-open")) popover.showPopover()
+      },
+    }, value),
+    h("div", {
+      id,
+      popover: "auto",
+      className: "popover popover-bottom skill-grid-description",
+      style: { positionAnchor: anchor },
+    }, h("div", { className: "popover-body" }, value)),
+  )
+}
+
+export const SettingsDataGrid = createDuskmoonDataGrid({
+  mountRoot: mountGrid,
+  renderers: {
+    code: (value) => h("code", { className: "break-all text-xs" }, value),
+    credentialActions: (_, row) => rowActions(row, "credential", "edit_credential", "confirm_delete_credential"),
+    mcpActions: (_, row) => rowActions(row, "mcp-server", "edit_mcp_server", "confirm_delete_mcp_server"),
+    skillSelection,
+    skillEnabled,
+    pluginEnabled,
+    pluginActions,
+    skillDescription,
+    skillName: (value, row) => rowButton(
+      `skill-name-${row.id}`,
+      value,
+      "preview_skill",
+      { "phx-value-key": row.id },
+      "cursor-pointer text-left font-medium text-primary hover:underline focus-visible:outline",
+    ),
+  },
+})

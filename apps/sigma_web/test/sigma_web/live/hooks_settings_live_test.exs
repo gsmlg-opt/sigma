@@ -2,6 +2,7 @@ defmodule Sigma.Web.HooksSettingsLiveTest do
   use Sigma.Web.ConnCase, async: false
 
   import Phoenix.LiveViewTest
+  import Sigma.Web.DataGridCase
 
   alias Sigma.Session.ConfigManager
 
@@ -75,6 +76,10 @@ defmodule Sigma.Web.HooksSettingsLiveTest do
         |> Formata.JSON.decode!()
 
       assert input["hook_event_name"] == event
+
+      grid_id = "settings-hooks-help-#{event}-fields"
+      grid_query(view, grid_id, %{"keyword" => "hook_event_name"})
+      assert [%{"name" => "hook_event_name"}] = grid_rows(view, grid_id)
       view |> element("#{event_selector} > summary") |> render_click()
     end
 

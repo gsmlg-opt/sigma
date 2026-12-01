@@ -2,6 +2,7 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
   use Sigma.Web.ConnCase, async: false
 
   import Phoenix.LiveViewTest
+  import Sigma.Web.DataGridCase
 
   alias Sigma.Session.RepoManager
 
@@ -153,10 +154,13 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
       assert html =~ "repo-only"
       assert html =~ "Repository scoped skill"
 
-      assert html
-             |> Floki.parse_document!()
-             |> Floki.find("td[data-label='Invocation']")
-             |> Enum.map(&(Floki.text(&1) |> String.trim())) == ["Manual"]
+      assert [%{"name" => "repo-only", "invocation" => "Manual"}] =
+               grid_rows(html, "project-skills-table")
+
+      grid_query(view, "project-skills-table", %{"keyword" => "repository scoped"})
+      assert [%{"name" => "repo-only"}] = grid_rows(view, "project-skills-table")
+      grid_query(view, "project-skills-table", %{"keyword" => "absent"})
+      assert grid_rows(view, "project-skills-table") == []
 
       [skill] = Sigma.Session.Skills.list_repository(workdir).skills
       refute skill.disable_model_invocation?
@@ -214,18 +218,15 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
 
         assert RepoManager.disabled_skills(workdir) == []
 
-        view
-        |> element("input[aria-label='Enable global-only']")
-        |> render_click(%{"name" => "global-only", "enabled" => "false"})
+        render_click(view, "toggle_skill", %{"name" => "global-only", "enabled" => "false"})
 
         assert RepoManager.disabled_skills(workdir) == ["global-only"]
 
         html = render(view)
         assert html =~ "global-only disabled for this project"
+        assert [%{"enabled" => "Disabled"}] = grid_rows(html, "project-skills-table")
 
-        view
-        |> element("input[aria-label='Enable global-only']")
-        |> render_click(%{"name" => "global-only", "enabled" => "true"})
+        render_click(view, "toggle_skill", %{"name" => "global-only", "enabled" => "true"})
 
         assert RepoManager.disabled_skills(workdir) == []
       after
@@ -260,14 +261,13 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
 
       assert RepoManager.disabled_skills(workdir) == []
 
-      view
-      |> element("input[aria-label='Enable repo-only']")
-      |> render_click(%{"name" => "repo-only", "enabled" => "false"})
+      render_click(view, "toggle_skill", %{"name" => "repo-only", "enabled" => "false"})
 
       assert RepoManager.disabled_skills(workdir) == ["repo-only"]
 
       html = render(view)
       assert html =~ "repo-only disabled for this project"
+      assert [%{"enabled" => "Disabled"}] = grid_rows(html, "project-skills-table")
     end)
   end
 

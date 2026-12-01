@@ -4,8 +4,7 @@ defmodule Sigma.Web.SessionTitlesSettingsTest do
   alias Sigma.Session.ConfigManager
   @moduletag :tmp_dir
 
-  test "provider settings persist an explicit title connection and named endpoint without probing",
-       %{conn: conn, tmp_dir: directory} do
+  setup %{tmp_dir: directory} do
     previous = Application.get_env(:sigma_session, :agent_dir)
     Application.put_env(:sigma_session, :agent_dir, directory)
 
@@ -15,6 +14,11 @@ defmodule Sigma.Web.SessionTitlesSettingsTest do
         else: Application.delete_env(:sigma_session, :agent_dir)
     end)
 
+    :ok
+  end
+
+  test "session title settings persist an explicit title connection and named endpoint without probing",
+       %{conn: conn, tmp_dir: directory} do
     File.write!(
       Path.join(directory, "auth.json"),
       Formata.JSON.encode!(%{"title-key" => %{"type" => "api_key", "key" => "test-current"}})
@@ -34,8 +38,11 @@ defmodule Sigma.Web.SessionTitlesSettingsTest do
       })
     )
 
-    {:ok, view, _html} = live(conn, "/settings/providers")
-    html = render_async(view)
+    {:ok, providers, _html} = live(conn, "/settings/providers")
+    refute render_async(providers, 1000) =~ "Automatic session titles"
+
+    {:ok, view, _html} = live(conn, "/settings/session-titles")
+    html = render_async(view, 1000)
     assert html =~ "Automatic session titles"
     assert has_element?(view, "#session-titles-settings")
 
@@ -69,5 +76,57 @@ defmodule Sigma.Web.SessionTitlesSettingsTest do
     })
 
     assert ConfigManager.get_config()["session_titles"]["enabled"] == false
+  end
+
+  test "saves a credential-free Backplane connection with the default endpoint",
+       %{conn: conn, tmp_dir: directory} do
+    File.write!(
+      Path.join(directory, "models.json"),
+      Formata.JSON.encode!(%{
+        "providers" => %{
+          "local-backplane" => %{
+            "kind" => "backplane",
+            "serviceOrigin" => "http://127.0.0.1:9",
+            "credential_id" => "",
+            "name" => "Local Backplane"
+          }
+        }
+      })
+    )
+
+    {:ok, view, _html} = live(conn, "/settings/session-titles")
+    render_async(view, 1000)
+
+    html =
+      view
+      |> form("#session-titles-settings",
+        titles: %{
+          enabled: "true",
+          provider_id: "local-backplane",
+          endpoint: " "
+        }
+      )
+      |> render_submit()
+
+    assert html =~ "Title settings saved."
+
+    assert ConfigManager.get_config()["session_titles"] == %{
+             "enabled" => true,
+             "provider_id" => "local-backplane",
+             "endpoint" => ""
+           }
+
+    {:ok, reopened, _html} = live(conn, "/settings/session-titles")
+    render_async(reopened, 1000)
+
+    assert has_element?(
+             reopened,
+             ~s(select[name="titles[enabled]"] option[value="true"][selected])
+           )
+
+    assert has_element?(
+             reopened,
+             ~s(select[name="titles[provider_id]"] option[value="local-backplane"][selected])
+           )
   end
 end

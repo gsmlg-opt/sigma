@@ -2,7 +2,7 @@ defmodule Sigma.Web.SettingsLiveTest do
   use Sigma.Web.ConnCase, async: false
   import Phoenix.LiveViewTest
 
-  @app_css Path.expand("../../../assets/css/app.css", __DIR__)
+  import Sigma.Web.DataGridCase
 
   test "context page edits AGENTS.md and shows readonly system prompt", %{conn: conn} do
     {:ok, view, html} = live(conn, "/settings/system_prompt")
@@ -58,7 +58,7 @@ defmodule Sigma.Web.SettingsLiveTest do
     refute class_values(inactive_link) =~ "text-primary-content"
   end
 
-  test "general settings group the five configuration pages under one sidebar entry", %{
+  test "general settings group the configuration pages under one sidebar entry", %{
     conn: conn
   } do
     {:ok, view, _html} = live(conn, "/settings/appearance")
@@ -70,6 +70,7 @@ defmodule Sigma.Web.SettingsLiveTest do
       {"/settings/models", "Models"},
       {"/settings/credentials", "Credentials"},
       {"/settings/system_prompt", "Context"},
+      {"/settings/session-titles", "Session Titles"},
       {"/settings/appearance", "Appearance"}
     ]
 
@@ -85,12 +86,30 @@ defmodule Sigma.Web.SettingsLiveTest do
                label
              )
 
-      assert has_element?(view, "#settings-general-panel h2", label)
+      heading = if label == "Session Titles", do: "Automatic session titles", else: label
+      assert has_element?(view, "#settings-general-panel h2", heading)
     end
 
     view |> element(~s(#settings-navigation a[href="/settings/hooks"])) |> render_click()
     assert_patch(view, "/settings/hooks")
     refute has_element?(view, "#settings-general-navigation")
+  end
+
+  @tag :tmp_dir
+  test "appearance segments switch and persist the selected theme", %{
+    conn: conn,
+    tmp_dir: tmp_dir
+  } do
+    with_agent_dir(tmp_dir, fn ->
+      {:ok, view, _html} = live(conn, "/settings/appearance")
+      assert has_element?(view, "#appearance-theme-form.segment-control")
+      view |> element("button[phx-value-theme='moonlight']") |> render_click()
+      assert has_element?(view, "button[phx-value-theme='moonlight'][aria-pressed='true']")
+      assert Sigma.Session.ConfigManager.get_theme() == "moonlight"
+
+      {:ok, reopened, _html} = live(conn, "/settings/appearance")
+      assert has_element?(reopened, "button[phx-value-theme='moonlight'][aria-pressed='true']")
+    end)
   end
 
   @tag :tmp_dir
@@ -239,10 +258,40 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert html =~ "GitHub Token"
       assert html =~ "********oken"
       refute html =~ "secret-token"
-      [credential_id] = Sigma.Session.ConfigManager.get_config()["credentials"] |> Map.keys()
-      assert_settings_table(html, "credentials-table")
-      assert_icon_tooltip_action(html, "credential-edit-#{credential_id}", "Edit")
-      assert_icon_tooltip_action(html, "credential-delete-#{credential_id}", "Delete")
+
+      assert [%{"name" => "GitHub Token", "preview" => "********oken"}] =
+               grid_rows(html, "credentials-table")
+
+      request = grid_query(view, "credentials-table", %{"keyword" => "GITHUB"})
+
+      assert_push_event(view, "data_grid.update", %{
+        id: "credentials-table",
+        requestId: ^request,
+        props: %{rowCount: 1}
+      })
+
+      grid_query(view, "credentials-table", %{"keyword" => "********oken"})
+      assert grid_rows(view, "credentials-table") == []
+
+      grid_query(view, "credentials-table", %{
+        "keyword" => "",
+        "filters" => [%{"columnId" => "name", "operator" => "eq", "value" => "github token"}]
+      })
+
+      assert [%{"name" => "GitHub Token"}] = grid_rows(view, "credentials-table")
+
+      request =
+        grid_query(view, "credentials-table", %{
+          "filters" => [%{"columnId" => "preview", "operator" => "contains", "value" => "oken"}]
+        })
+
+      assert_push_event(view, "data_grid.update", %{
+        requestId: ^request,
+        props: %{error: "Invalid search or page."}
+      })
+
+      assert [%{"name" => "GitHub Token"}] = grid_rows(view, "credentials-table")
+      grid_query(view, "credentials-table", %{"filters" => []})
 
       render_click(view, "add_credential")
 
@@ -269,9 +318,7 @@ defmodule Sigma.Web.SettingsLiveTest do
       config = Sigma.Session.ConfigManager.get_config()
       credential_id = credential_id_by_name(config["credentials"], "OpenAI Token")
 
-      view
-      |> element("button[phx-click='edit_credential'][phx-value-id='#{credential_id}']")
-      |> render_click()
+      render_click(view, "edit_credential", %{"id" => credential_id})
 
       edit_credential_html = render(view)
 
@@ -294,9 +341,7 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert html =~ "********cret"
       refute html =~ "OpenAI Token"
 
-      view
-      |> element("button[phx-click='confirm_delete_credential'][phx-value-id='#{credential_id}']")
-      |> render_click()
+      render_click(view, "confirm_delete_credential", %{"id" => credential_id})
 
       delete_credential_html = render(view)
 
@@ -368,26 +413,30 @@ defmodule Sigma.Web.SettingsLiveTest do
 
     with_agent_dir(tmp_dir, fn ->
       {:ok, view, _html} = live(conn, "/settings/skills")
-      selector = "input[aria-label='Select shared']"
+      [first, second] = render_async(view, 1000) |> grid_rows("skills-table")
 
-      [first_id, second_id] =
-        view
-        |> render_async()
-        |> Floki.parse_document!()
-        |> Floki.attribute(selector, "id")
+      assert first["name"] == second["name"] && first["id"] != second["id"]
 
-      refute first_id == second_id
-      html = view |> element("##{second_id}") |> render_click()
-      [first, second] = html |> Floki.parse_document!() |> Floki.find(selector)
-      refute checked?(first)
-      assert checked?(second)
+      render_click(view, "toggle_skill_selection", %{
+        "source-id" => second["source_id"],
+        "skill-id" => second["skill_id"],
+        "selected" => "true"
+      })
 
-      view
-      |> form("#skills-filter-form", %{"skills" => %{"query" => "Second skill"}})
-      |> render_change()
+      assert [%{"selected" => false}, %{"selected" => true}] = grid_rows(view, "skills-table")
 
-      refute has_element?(view, "##{first_id}")
-      assert has_element?(view, "##{second_id}[checked]")
+      selected_id = second["id"]
+      grid_query(view, "skills-table", %{"pageSize" => 1, "pageIndex" => 1})
+      assert [%{"id" => ^selected_id, "selected" => true}] = grid_rows(view, "skills-table")
+
+      assert %{"checked" => false, "indeterminate" => true, "disabled" => false} =
+               Enum.find_value(
+                 grid_snapshot(view, "skills-table")["columns"],
+                 & &1["selectionHeader"]
+               )
+
+      grid_query(view, "skills-table", %{"keyword" => second["description"], "pageIndex" => 0})
+      assert [%{"id" => ^selected_id, "selected" => true}] = grid_rows(view, "skills-table")
     end)
   end
 
@@ -440,8 +489,6 @@ defmodule Sigma.Web.SettingsLiveTest do
 
       assert html =~ "Skills"
       assert html =~ ~s(id="skills-table")
-      assert html =~ ~s(id="skills-search")
-      assert html =~ ~s(id="skills-select-all")
       assert html =~ ~s(id="skills-clear-selection")
       assert html =~ ~s(id="skills-enable-selected")
       assert html =~ ~s(id="skills-disable-selected")
@@ -449,10 +496,7 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert html =~ "Global skill description"
       assert html =~ "other-skill"
 
-      assert html
-             |> Floki.parse_document!()
-             |> Floki.find("td[data-label='Invocation']")
-             |> Enum.map(&(Floki.text(&1) |> String.trim())) == ["Manual", "Manual"]
+      assert Enum.map(grid_rows(html, "skills-table"), & &1["invocation"]) == ["Manual", "Manual"]
 
       assert Enum.all?(
                Sigma.Session.Skills.list_global().skills,
@@ -464,45 +508,45 @@ defmodule Sigma.Web.SettingsLiveTest do
       refute html =~ "skills.example.test"
       refute html =~ global_skills_dir
       assert html =~ "global"
-      assert_settings_table(html, "skills-table")
       assert_skill_enabled(html, "global-skill", true)
       assert_skill_selected(html, "global-skill", false)
       assert_select_all_checked(html, false)
-      assert_skill_description_popover(html, "global-skill")
-      assert has_element?(view, "button[phx-click='preview_skill']", "global-skill")
+
+      assert %{"description" => "Global skill description"} =
+               find_skill(html, "global-skill")
 
       write_skill(global_skills_dir, "new-on-disk", "Only visible after refreshing")
 
-      view
-      |> element("input[aria-label='Enable global-skill']")
-      |> render_click()
+      render_click(view, "toggle_skill", %{
+        "key" => find_skill(html, "global-skill")["id"],
+        "enabled" => "false"
+      })
 
       html = render_async(view, 500)
 
       assert Sigma.Session.ConfigManager.disabled_global_skills() == ["global-skill"]
       assert_skill_enabled(html, "global-skill", false)
-      refute has_element?(view, "button[title='new-on-disk']")
+      refute find_skill(view, "new-on-disk")
 
       {:ok, reopened, _} = live(conn, "/settings/skills")
       render_async(reopened, 2000)
-      assert has_element?(reopened, "button[title='global-skill']")
-      refute has_element?(reopened, "button[title='new-on-disk']")
+      assert find_skill(reopened, "global-skill")
+      refute find_skill(reopened, "new-on-disk")
       reopened |> element("#refresh-skills") |> render_click()
       assert render_async(reopened, 2000) =~ "new-on-disk"
 
-      view
-      |> form("#skills-filter-form", %{"skills" => %{"query" => "other"}})
-      |> render_change()
+      grid_query(view, "skills-table", %{
+        "keyword" => "skill",
+        "filters" => [%{"columnId" => "name", "operator" => "eq", "value" => "other-skill"}]
+      })
 
       html = render(view)
 
       assert html =~ "other-skill"
-      refute has_element?(view, "input[aria-label='Enable global-skill']")
+      refute find_skill(view, "global-skill")
       assert_select_all_checked(html, false)
 
-      view
-      |> element("#skills-select-all")
-      |> render_click()
+      render_click(view, "toggle_visible_skill_selection", %{"selected" => "true"})
 
       html = render(view)
 
@@ -521,14 +565,12 @@ defmodule Sigma.Web.SettingsLiveTest do
              ]
 
       assert html =~ "other-skill"
-      refute has_element?(view, "input[aria-label='Enable global-skill']")
+      refute find_skill(view, "global-skill")
       assert_skill_enabled(html, "other-skill", false)
       assert_skill_selected(html, "other-skill", false)
       assert_select_all_checked(html, false)
 
-      view
-      |> element("#skills-select-all")
-      |> render_click()
+      render_click(view, "toggle_visible_skill_selection", %{"selected" => "true"})
 
       html = render(view)
 
@@ -616,13 +658,14 @@ defmodule Sigma.Web.SettingsLiveTest do
 
       html = render_async(view, 500)
       assert html =~ ~s(id="mcp-servers-table")
-      assert_settings_table(html, "mcp-servers-table")
-      assert_icon_tooltip_action(html, "mcp-edit-server-github", "Edit")
-      assert_icon_tooltip_action(html, "mcp-delete-server-github", "Delete")
+      grid_query(view, "mcp-servers-table", %{"keyword" => "server-github"})
 
-      view
-      |> element("button[phx-click='edit_mcp_server'][phx-value-id='github']")
-      |> render_click()
+      assert [%{"id" => "github", "linked_values" => "4 args · 1 env"}] =
+               grid_rows(view, "mcp-servers-table")
+
+      grid_query(view, "mcp-servers-table", %{"keyword" => ""})
+
+      render_click(view, "edit_mcp_server", %{"id" => "github"})
 
       render_change(view, "change_mcp_form", %{
         "mcp" => %{
@@ -701,9 +744,7 @@ defmodule Sigma.Web.SettingsLiveTest do
 
       assert render_async(view, 500) =~ "http: https://api.githubcopilot.com/mcp"
 
-      view
-      |> element("button[phx-click='confirm_delete_mcp_server'][phx-value-id='github']")
-      |> render_click()
+      render_click(view, "confirm_delete_mcp_server", %{"id" => "github"})
 
       delete_modal_html = render(view)
 
@@ -778,91 +819,28 @@ defmodule Sigma.Web.SettingsLiveTest do
 
   defp attr?({_tag, attrs, _children}, name, value), do: {name, value} in attrs
 
-  defp assert_settings_table(html, id) do
-    tree = Floki.parse_document!(html)
-    [table] = Floki.find(tree, "##{id}")
-    assert class_values(table) =~ "settings-table"
-
-    css = File.read!(@app_css)
-    assert css =~ ".settings-table thead"
-    assert css =~ "display: table-header-group !important;"
-  end
-
-  defp assert_icon_tooltip_action(html, id, label) do
-    tree = Floki.parse_document!(html)
-    [button] = Floki.find(tree, "##{id}")
-
-    assert attr?(button, "aria-label", label)
-    assert Floki.text(button) |> String.trim() == ""
-
-    tooltip_id = "#{id}-tooltip"
-    assert html =~ ~s(id="#{tooltip_id}")
-    assert html =~ ~s(aria-describedby="#{tooltip_id}")
-    assert html =~ ~s(anchor-name: --#{tooltip_id})
-    assert html =~ ~s(position-anchor: --#{tooltip_id})
-
-    [tooltip_el] = Floki.find(tree, "##{tooltip_id}")
-    assert Floki.text(tooltip_el) |> String.trim() == label
-    assert Floki.attribute(tooltip_el, "role") == ["tooltip"]
-    assert Floki.attribute(tooltip_el, "popover") == ["hint"]
-  end
+  defp find_skill(view_or_html, name),
+    do: Enum.find(grid_rows(view_or_html, "skills-table"), &(&1["name"] == name))
 
   defp assert_skill_enabled(html, name, expected) do
-    tree = Floki.parse_document!(html)
-    [input] = Floki.find(tree, "input[aria-label='Enable #{name}']")
-    assert checked?(input) == expected
+    assert find_skill(html, name)["enabled"] == if(expected, do: "Enabled", else: "Disabled")
   end
 
   defp assert_skill_selected(html, name, expected) do
-    tree = Floki.parse_document!(html)
-    [input] = Floki.find(tree, "input[aria-label='Select #{name}']")
-    assert checked?(input) == expected
+    assert find_skill(html, name)["selected"] == expected
   end
 
   defp assert_select_all_checked(html, expected) do
-    tree = Floki.parse_document!(html)
-    [input] = Floki.find(tree, "#skills-select-all")
-    assert checked?(input) == expected
-  end
+    columns = grid_snapshot(html, "skills-table")["columns"]
 
-  defp assert_skill_description_popover(html, name) do
-    tree = Floki.parse_document!(html)
-    popover_id = "skill-description-#{skill_row_suffix(tree, name)}"
-    [popover] = Floki.find(tree, "##{popover_id}")
-
-    assert Floki.find(tree, "p.settings-skills-description-trigger[interestfor='#{popover_id}']") !=
-             []
-
-    assert Floki.text(popover) =~ "Global skill description"
-    assert Floki.attribute(popover, "popover") == ["auto"]
-    assert html =~ "settings-skills-description-cell"
-
-    css = File.read!(@app_css)
-    assert css =~ ".settings-skills-description-cell"
-    assert css =~ "width: 25%;"
-    assert css =~ "max-width: 25%;"
-    assert css =~ "overflow: hidden;"
-    assert css =~ "text-overflow: ellipsis;"
-  end
-
-  defp skill_row_suffix(tree, name) do
-    ["skill-select-" <> suffix] =
-      Floki.attribute(tree, "input[aria-label='Select #{name}']", "id")
-
-    suffix
+    assert %{"id" => "skills-select-all", "checked" => ^expected} =
+             Enum.find_value(columns, & &1["selectionHeader"])
   end
 
   defp class_values({_tag, attrs, _children}) do
     attrs
     |> List.keyfind("class", 0, {"class", ""})
     |> elem(1)
-  end
-
-  defp checked?({_tag, attrs, _children}) do
-    Enum.any?(attrs, fn
-      {"checked", _value} -> true
-      _ -> false
-    end)
   end
 
   defp credential_id_by_name(credentials, name) do

@@ -40,6 +40,7 @@ defmodule Sigma.Web.Router do
     live("/settings/models", SettingsLive, :models)
     live("/settings/plugins", SettingsLive, :plugins)
     live("/settings/providers", SettingsLive, :providers)
+    live("/settings/session-titles", SettingsLive, :session_titles)
     live("/settings/skills", SettingsLive, :skills)
     live("/settings/system_prompt", SettingsLive, :system_prompt)
     live("/settings", SettingsLive, :index)

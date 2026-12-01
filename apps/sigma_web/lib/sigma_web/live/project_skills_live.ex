@@ -3,7 +3,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
 
   alias Sigma.Session.{RepoManager, Skills}
   alias Sigma.Session.Skills.Facade
-  alias Sigma.Web.SkillSelection
+  alias Sigma.Web.{SettingsDataGrid, SkillSelection}
   import Sigma.Web.ProjectSidebar
 
   @impl true
@@ -16,7 +16,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
          |> assign(:workdir, workdir)
          |> assign(:encoded_repository, encoded_repository)
          |> assign(:tab, :project)
-         |> assign(:skills_query, "")
+         |> assign(:skills_query, %{})
          |> assign(:selected_skill_ids, MapSet.new())}
 
       {:error, :unknown_repository} ->
@@ -32,7 +32,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
     {:noreply,
      socket
      |> assign(:tab, tab)
-     |> assign(:skills_query, "")
+     |> assign(:skills_query, %{})
      |> assign(:selected_skill_ids, MapSet.new())
      |> assign(:project_skill_count, results |> Map.get(:project) |> count_enabled_skills())
      |> assign(:project_skill_total, results |> Map.get(:project) |> count_skills())
@@ -163,60 +163,46 @@ defmodule Sigma.Web.ProjectSkillsLive do
     ~H"""
     <div
       :if={!Enum.empty?(@skills_result.skills)}
-      class="flex flex-col gap-3 rounded-2xl border border-outline-variant bg-surface-container-low p-4 md:flex-row md:items-end md:justify-between"
+      class="flex flex-wrap items-center gap-2"
     >
-      <form id="project-skills-filter-form" phx-change="filter_skills" class="w-full md:max-w-md">
-        <.dm_input
-          id="project-skills-search"
-          type="search"
-          name="skills[query]"
-          label="Search"
-          value={@query}
-          placeholder="Name, description, or source"
-          phx-debounce="200"
-        />
-      </form>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="text-xs font-medium text-on-surface-variant">
-          {@shown_skills} shown / {@selected_skill_count} selected / {@enabled_skills} enabled
-        </span>
-        <.dm_btn
-          id="project-skills-clear-selection"
-          type="button"
-          phx-click="clear_skill_selection"
-          variant="outline"
-          size="sm"
-          disabled={@selected_skill_count == 0}
-        >
-          <:prefix><.dm_mdi name="checkbox-blank-off-outline" /></:prefix>
-          Clear
-        </.dm_btn>
-        <.dm_btn
-          id="project-skills-enable-selected"
-          type="button"
-          phx-click="set_selected_skills_enabled"
-          phx-value-enabled="true"
-          variant="outline"
-          size="sm"
-          disabled={@selected_skill_count == 0}
-        >
-          <:prefix><.dm_mdi name="check-circle-outline" /></:prefix>
-          Enable selected
-        </.dm_btn>
-        <.dm_btn
-          id="project-skills-disable-selected"
-          type="button"
-          phx-click="set_selected_skills_enabled"
-          phx-value-enabled="false"
-          variant="outline"
-          size="sm"
-          disabled={@selected_skill_count == 0}
-        >
-          <:prefix><.dm_mdi name="close-circle-outline" /></:prefix>
-          Disable selected
-        </.dm_btn>
-      </div>
+      <span class="text-xs font-medium text-on-surface-variant">
+        {@shown_skills} matches / {@selected_skill_count} selected / {@enabled_skills} enabled
+      </span>
+      <.dm_btn
+        id="project-skills-clear-selection"
+        type="button"
+        phx-click="clear_skill_selection"
+        variant="outline"
+        size="sm"
+        disabled={@selected_skill_count == 0}
+      >
+        <:prefix><.dm_mdi name="checkbox-blank-off-outline" /></:prefix>
+        Clear
+      </.dm_btn>
+      <.dm_btn
+        id="project-skills-enable-selected"
+        type="button"
+        phx-click="set_selected_skills_enabled"
+        phx-value-enabled="true"
+        variant="outline"
+        size="sm"
+        disabled={@selected_skill_count == 0}
+      >
+        <:prefix><.dm_mdi name="check-circle-outline" /></:prefix>
+        Enable selected
+      </.dm_btn>
+      <.dm_btn
+        id="project-skills-disable-selected"
+        type="button"
+        phx-click="set_selected_skills_enabled"
+        phx-value-enabled="false"
+        variant="outline"
+        size="sm"
+        disabled={@selected_skill_count == 0}
+      >
+        <:prefix><.dm_mdi name="close-circle-outline" /></:prefix>
+        Disable selected
+      </.dm_btn>
     </div>
 
     <div
@@ -228,179 +214,52 @@ defmodule Sigma.Web.ProjectSkillsLive do
         {if @tab == :global, do: "No global skills found", else: "No project skills found"}
       </p>
     </div>
-
-    <div
-      :if={!Enum.empty?(@skills_result.skills) and Enum.empty?(@filtered_skills)}
-      class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
-    >
-      <.dm_mdi name="magnify-close" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
-      <p class="font-semibold text-on-surface">No matching skills</p>
-    </div>
     """
   end
 
   defp skills_table(assigns) do
     ~H"""
-    <div
-      :if={!Enum.empty?(@filtered_skills)}
-      class="overflow-x-auto rounded-2xl border border-outline-variant bg-surface-container-low"
-    >
-      <table
-        role="table"
-        id="project-skills-table"
-        class="table table-zebra table-hover table-compact settings-table table-fixed min-w-[72rem]"
-      >
-        <thead role="row-group" class="sticky top-0">
-          <tr role="row">
-            <th role="columnheader" scope="col" class="w-16">
-              <.dm_checkbox
-                id="project-skills-select-all"
-                name="skills_select_all"
-                checked={@all_visible_skills_selected?}
-                indeterminate={@some_visible_skills_selected?}
-                size="sm"
-                aria-label="Select all shown skills"
-                phx-click="toggle_visible_skill_selection"
-                phx-value-selected={to_string(!@all_visible_skills_selected?)}
-              />
-            </th>
-            <th role="columnheader" scope="col" class="min-w-56">Name</th>
-            <th role="columnheader" scope="col" class="min-w-28">Enabled</th>
-            <th role="columnheader" scope="col" class="min-w-36">Invocation</th>
-            <th role="columnheader" scope="col" class="settings-skills-description-cell">
-              Description
-            </th>
-            <th role="columnheader" scope="col" class="min-w-96">Source</th>
-          </tr>
-        </thead>
-        <tbody role="row-group">
-          <tr :for={skill <- @filtered_skills} :key={Skills.identity(skill)} role="row">
-            <td data-label="Select" role="cell" class="w-16">
-              <.dm_checkbox
-                id={"project-skill-select-#{SkillSelection.dom_key(skill)}"}
-                name={"skill_selected[#{SkillSelection.dom_key(skill)}]"}
-                checked={MapSet.member?(@selected_skill_ids, Skills.identity(skill))}
-                size="sm"
-                aria-label={"Select #{skill.name}"}
-                phx-click="toggle_skill_selection"
-                phx-value-source-id={skill.source_id}
-                phx-value-skill-id={skill.skill_id}
-                phx-value-selected={to_string(!MapSet.member?(@selected_skill_ids, Skills.identity(skill)))}
-              />
-            </td>
-            <td data-label="Name" role="cell" class="min-w-56">
-              <div class="flex items-center gap-3 min-w-0">
-                <div class="p-2 bg-primary/10 rounded-lg text-primary shrink-0">
-                  <.dm_mdi name="auto-fix" class="w-5 h-5" />
-                </div>
-                <.dm_popover
-                  id={"project-skill-name-#{SkillSelection.dom_key(skill)}"}
-                  trigger_mode="hover"
-                  placement="top-start"
-                  arrow={false}
-                  class="max-w-xs"
-                >
-                  <:trigger :let={trigger_attrs}>
-                    <span
-                      {trigger_attrs}
-                      title={skill.name}
-                      class="settings-skills-name-trigger font-bold cursor-help"
-                    >
-                      {skill.name}
-                    </span>
-                  </:trigger>
-                  <p class="font-mono text-xs font-semibold text-on-surface break-all">
-                    {skill.name}
-                  </p>
-                </.dm_popover>
-              </div>
-            </td>
-            <td data-label="Enabled" role="cell" class="min-w-28">
-              <.dm_switch
-                id={"project-skill-enabled-#{SkillSelection.dom_key(skill)}"}
-                name={"skill_enabled[#{SkillSelection.dom_key(skill)}]"}
-                checked={skill.enabled?}
-                size="sm"
-                aria-label={"Enable #{skill.name}"}
-                phx-click="toggle_skill"
-                phx-value-name={skill.name}
-                phx-value-enabled={to_string(!skill.enabled?)}
-              />
-            </td>
-            <td data-label="Invocation" role="cell" class="min-w-36">
-              <span class="inline-flex rounded-full bg-surface-container-high px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
-                Manual
-              </span>
-            </td>
-            <td data-label="Description" role="cell" class="settings-skills-description-cell">
-              <.dm_popover
-                id={"project-skill-description-#{SkillSelection.dom_key(skill)}"}
-                trigger_mode="hover"
-                placement="top-start"
-                arrow={false}
-                class="max-w-md"
-              >
-                <:trigger :let={trigger_attrs}>
-                  <p
-                    {trigger_attrs}
-                    title={skill.description}
-                    class="settings-skills-description-trigger text-sm text-on-surface-variant cursor-help"
-                  >
-                    {skill.description}
-                  </p>
-                </:trigger>
-                <p class="max-w-md whitespace-normal text-sm leading-relaxed text-on-surface">
-                  {skill.description}
-                </p>
-              </.dm_popover>
-            </td>
-            <td data-label="Source" role="cell" class="min-w-96">
-              <code class="block text-[11px] font-mono text-on-surface-variant break-all">
-                {skill.source_id}
-              </code>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <.live_component
+      :if={@rows != []}
+      module={SettingsDataGrid}
+      id="project-skills-table"
+      reset_key={@tab}
+      columns={@columns}
+      rows={@rows}
+      search={@query}
+      track_search={true}
+    />
     """
   end
 
   # Shared table-state computation for both tabs.
   defp prepare_skill_table(assigns) do
-    query = assigns[:skills_query] || ""
+    query = assigns[:skills_query] || %{}
     selected_skill_ids = assigns[:selected_skill_ids] || MapSet.new()
     skills = assigns.skills_result.skills
-    filtered_skills = filter_skills(skills, query)
 
-    selected_visible_skill_count =
-      Enum.count(filtered_skills, &MapSet.member?(selected_skill_ids, Skills.identity(&1)))
+    rows = skill_grid_rows(skills, selected_skill_ids)
+    columns = skill_grid_columns()
 
-    all_visible_skills_selected? =
-      filtered_skills != [] and selected_visible_skill_count == length(filtered_skills)
-
-    some_visible_skills_selected? =
-      selected_visible_skill_count > 0 and !all_visible_skills_selected?
-
-    assigns
-    |> assign(:query, query)
-    |> assign(:filtered_skills, filtered_skills)
-    |> assign(:shown_skills, length(filtered_skills))
-    |> assign(:selected_skill_count, MapSet.size(selected_skill_ids))
-    |> assign(:all_visible_skills_selected?, all_visible_skills_selected?)
-    |> assign(:some_visible_skills_selected?, some_visible_skills_selected?)
-    |> assign(:enabled_skills, Enum.count(skills, & &1.enabled?))
+    assign(assigns,
+      query: query,
+      rows: rows,
+      columns: columns,
+      shown_skills: length(SettingsDataGrid.matching_rows(rows, columns, query)),
+      selected_skill_count: MapSet.size(selected_skill_ids),
+      enabled_skills: Enum.count(skills, & &1.enabled?)
+    )
   end
 
   @impl true
-  def handle_event("filter_skills", %{"skills" => %{"query" => query}}, socket) do
-    {:noreply, assign(socket, :skills_query, trim_form_value(query))}
-  end
+  def handle_info(
+        {:settings_grid_search, "project-skills-table", tab, keyword},
+        %{assigns: %{tab: tab}} = socket
+      ),
+      do: {:noreply, assign(socket, :skills_query, keyword)}
 
-  @impl true
-  def handle_event("filter_skills", _, socket) do
-    {:noreply, assign(socket, :skills_query, "")}
-  end
+  def handle_info({:settings_grid_search, "project-skills-table", _, _}, socket),
+    do: {:noreply, socket}
 
   @impl true
   def handle_event(
@@ -422,8 +281,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
   def handle_event("toggle_visible_skill_selection", %{"selected" => selected}, socket) do
     visible =
       socket.assigns.skills_result.skills
-      |> filter_skills(socket.assigns.skills_query)
-      |> Enum.map(&Skills.identity/1)
+      |> selectable_matches(socket.assigns.skills_query)
 
     selection = SkillSelection.set(socket.assigns.selected_skill_ids, visible, selected == "true")
     {:noreply, assign(socket, :selected_skill_ids, selection)}
@@ -512,21 +370,46 @@ defmodule Sigma.Web.ProjectSkillsLive do
     |> redirect(to: ~p"/")
   end
 
-  defp trim_form_value(value) when is_binary(value), do: String.trim(value)
-  defp trim_form_value(_), do: ""
+  defp skill_grid_rows(skills, selected_skill_ids) do
+    Enum.map(skills, fn skill ->
+      %{
+        id: SkillSelection.dom_key(skill),
+        name: skill.name,
+        source_id: skill.source_id,
+        skill_id: skill.skill_id,
+        description: skill.description,
+        enabled: if(skill.enabled?, do: "Enabled", else: "Disabled"),
+        invocation: "Manual",
+        selectable: true,
+        selected: MapSet.member?(selected_skill_ids, Skills.identity(skill)),
+        search_text: skill_search_text(skill)
+      }
+    end)
+  end
 
-  defp filter_skills(skills, query) do
-    query = (query || "") |> to_string() |> String.trim() |> String.downcase()
+  defp skill_grid_columns do
+    [
+      SettingsDataGrid.selection_column("project-skills-select-all"),
+      SettingsDataGrid.column(:name, "Name", width: 210, wrap: true),
+      SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled"],
+        width: 120,
+        renderer: "skillEnabled"
+      ),
+      SettingsDataGrid.enum_column(:invocation, "Invocation", ["Manual"], width: 115),
+      SettingsDataGrid.column(:description, "Description",
+        minWidth: 320,
+        renderer: "skillDescription"
+      ),
+      SettingsDataGrid.column(:source_id, "Source", width: 200, renderer: "code", wrap: true)
+    ]
+  end
 
-    if query == "" do
-      skills
-    else
-      Enum.filter(skills, fn skill ->
-        skill
-        |> skill_search_text()
-        |> String.contains?(query)
-      end)
-    end
+  defp selectable_matches(skills, search) do
+    skills
+    |> skill_grid_rows(MapSet.new())
+    |> SettingsDataGrid.matching_rows(skill_grid_columns(), search)
+    |> Enum.filter(& &1.selectable)
+    |> Enum.map(&{&1.source_id, &1.skill_id})
   end
 
   defp skill_search_text(skill) do
@@ -535,10 +418,10 @@ defmodule Sigma.Web.ProjectSkillsLive do
       skill.description,
       skill.source_id,
       if(skill.enabled?, do: "enabled", else: "disabled"),
-      if(skill.disable_model_invocation?, do: "manual", else: "model")
+      "Manual",
+      if(!skill.disable_model_invocation?, do: "model")
     ]
     |> Enum.join(" ")
-    |> String.downcase()
   end
 
   defp skill_status_message(name, true), do: "#{name} enabled for this project"

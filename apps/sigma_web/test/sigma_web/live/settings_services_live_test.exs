@@ -1,6 +1,7 @@
 defmodule Sigma.Web.SettingsServicesLiveTest do
   use Sigma.Web.ConnCase, async: false
   import Phoenix.LiveViewTest
+  import Sigma.Web.DataGridCase
   alias Sigma.Session.ConfigManager
 
   @moduletag :tmp_dir
@@ -264,8 +265,8 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     {:ok, view, _} = live(conn, "/settings/skills")
     render_async(view, 2000)
     refute_receive {:catalog_request, _, _}
-    assert has_element?(view, "#skills-table tr", "local-skill")
-    view |> element("button[title='local-skill']") |> render_click()
+    assert find_skill(view, "local-skill")
+    render_click(view, "preview_skill", %{"key" => find_skill(view, "local-skill")["id"]})
     render_async(view, 2000)
     assert has_element?(view, "#skill-frontmatter", "disable-model-invocation: true")
     assert has_element?(view, "#skill-markdown h1", "Local instructions")
@@ -296,26 +297,26 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     assert_receive {:catalog_request, "/skill-protocol/v1/resolve",
                     %{"skill_id" => "review", "revision" => "r1"}}
 
-    refute has_element?(view, "#skills-table tr", "local-skill")
-    assert has_element?(view, "#skills-table tr", "Remote Review")
-    assert has_element?(view, "#skills-table tr", "Second Remote")
-    assert has_element?(view, ~s(#skills-table td[data-label="disable-model-invocation"]), "true")
+    refute find_skill(view, "local-skill")
+    assert find_skill(view, "Remote Review")
+    assert find_skill(view, "Second Remote")
+    assert find_skill(view, "Remote Review")["disable_model_invocation"] == "true"
     refute render(view) =~ "https://services.example"
 
-    view |> element("#skills-select-all") |> render_click()
-    assert has_element?(view, "input[aria-label='Select Remote Review'][checked]")
-    assert has_element?(view, "input[aria-label='Select Second Remote'][checked]")
-    refute has_element?(view, "input[aria-label='Select Pending Remote']")
+    render_click(view, "toggle_visible_skill_selection", %{"selected" => "true"})
+    assert find_skill(view, "Remote Review")["selected"]
+    assert find_skill(view, "Second Remote")["selected"]
+    refute find_skill(view, "Pending Remote")["selectable"]
     view |> element("#skills-disable-selected") |> render_click()
-    refute has_element?(view, "input[aria-label='Enable Remote Review'][checked]")
-    refute has_element?(view, "input[aria-label='Enable Second Remote'][checked]")
+    assert find_skill(view, "Remote Review")["enabled"] == "Disabled"
+    assert find_skill(view, "Second Remote")["enabled"] == "Disabled"
     assert [%{disabled_skill_keys: keys}] = ConfigManager.skill_sources()
     assert keys == MapSet.new(["review", "second"])
 
     assert {:error, %{code: :skill_disabled}} =
              Sigma.Session.Skills.RemoteAdapter.prepare("backplane:review", "")
 
-    view |> element("button[title='Remote Review']") |> render_click()
+    render_click(view, "preview_skill", %{"key" => find_skill(view, "Remote Review")["id"]})
     render_async(view, 2000)
     assert has_element?(view, "#skill-frontmatter", "disable-model-invocation: true")
     assert has_element?(view, "#skill-markdown h1", "Remote instructions")
@@ -326,18 +327,18 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     refute_receive {:catalog_request, "/skill-protocol/v1/artifact", _}
     view |> element("button[phx-click='close_skill_preview']") |> render_click()
 
-    view |> element("#skills-select-all") |> render_click()
+    render_click(view, "toggle_visible_skill_selection", %{"selected" => "true"})
     view |> element("#skills-enable-selected") |> render_click()
-    assert has_element?(view, "input[aria-label='Enable Remote Review'][checked]")
-    assert has_element?(view, "input[aria-label='Enable Second Remote'][checked]")
+    assert find_skill(view, "Remote Review")["enabled"] == "Enabled"
+    assert find_skill(view, "Second Remote")["enabled"] == "Enabled"
 
     view |> element("#configure-skills") |> render_click()
     view |> form("#skill-source-form", %{"source" => %{"mode" => "local"}}) |> render_submit()
     render_async(view, 2000)
     assert ConfigManager.load_global_skills?()
     assert [%{source_id: "backplane", enabled?: false}] = ConfigManager.skill_sources()
-    assert has_element?(view, "#skills-table tr", "local-skill")
-    refute has_element?(view, "#skills-table tr", "Remote Review")
+    assert find_skill(view, "local-skill")
+    refute find_skill(view, "Remote Review")
   end
 
   test "unavailable provider references do not fall back to saved standalone values", %{
@@ -521,11 +522,14 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
 
     assert [%{enabled?: false}, %{enabled?: true}] = ConfigManager.skill_sources()
     assert_receive {:second_started, task}, 1000
-    refute has_element?(view, "#skills-table tr", "First catalog")
+    refute find_skill(view, "First catalog")
     send(task, :finish)
     assert render_async(view, 2000) =~ "Second catalog"
     assert [%{enabled?: false}, %{enabled?: true}] = ConfigManager.skill_sources()
   end
+
+  defp find_skill(view, name),
+    do: Enum.find(grid_rows(view, "skills-table"), &(&1["name"] == name))
 
   defp restore(key, nil), do: Application.delete_env(:sigma_session, key)
   defp restore(key, value), do: Application.put_env(:sigma_session, key, value)

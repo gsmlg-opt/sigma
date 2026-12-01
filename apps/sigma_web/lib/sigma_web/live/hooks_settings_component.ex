@@ -2,7 +2,7 @@ defmodule Sigma.Web.HooksSettingsComponent do
   use Sigma.Web, :live_component
 
   alias Sigma.Session.ConfigManager
-  alias Sigma.Web.{HooksConfig, HooksHelp}
+  alias Sigma.Web.{HooksConfig, HooksHelp, SettingsDataGrid}
 
   @impl true
   def update(assigns, socket) do
@@ -375,6 +375,15 @@ defmodule Sigma.Web.HooksSettingsComponent do
   attr(:target, :any, required: true)
 
   defp hook_help(assigns) do
+    columns = [
+      SettingsDataGrid.column(:name, "Field", width: 200, renderer: "code"),
+      SettingsDataGrid.column(:type, "Type", width: 220, wrap: true),
+      SettingsDataGrid.column(:description, "Meaning", minWidth: 420, wrap: true)
+    ]
+
+    rows = Enum.map(assigns.help.input_fields, &Map.put(&1, :id, &1.name))
+    assigns = assign(assigns, columns: columns, rows: rows)
+
     ~H"""
     <details id={@id} data-hook-help={@event} open={@open} class="rounded-lg bg-surface-container text-on-surface p-3">
       <summary
@@ -396,13 +405,12 @@ defmodule Sigma.Web.HooksSettingsComponent do
             The command receives one JSON object on stdin, followed by EOF. These fields are supplied by the event.
             Fields marked optional may be absent; null means no value is available.
           </p>
-          <div class="overflow-x-auto">
-            <.dm_table id={@id <> "-fields"} data={@help.input_fields} compact class="w-full min-w-0">
-              <:col :let={field} label="Field"><code>{field.name}</code></:col>
-              <:col :let={field} label="Type" class="whitespace-normal"><span class="text-on-surface-variant">{field.type}</span></:col>
-              <:col :let={field} label="Meaning" class="whitespace-normal">{field.description}</:col>
-            </.dm_table>
-          </div>
+          <.live_component
+            module={SettingsDataGrid}
+            id={@id <> "-fields"}
+            columns={@columns}
+            rows={@rows}
+          />
           <p class="font-medium">Example input</p>
           <pre data-hook-input-example class="overflow-x-auto rounded-lg bg-surface-container-high text-on-surface p-3 text-xs"><code>{Formata.JSON.encode!(@help.input_example, pretty: true)}</code></pre>
         </section>

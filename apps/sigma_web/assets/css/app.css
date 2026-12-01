@@ -95,38 +95,6 @@ input[type="radio"].radio-lg {
 @theme {
 }
 
-.settings-table thead {
-  display: table-header-group !important;
-}
-
-.settings-skills-description-cell {
-  width: 25%;
-  max-width: 25%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.settings-skills-description-cell p {
-  max-width: 100%;
-}
-
-.settings-skills-description-trigger {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.settings-skills-name-trigger {
-  display: block;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .popover[popover] {
   overflow: visible;
 }
@@ -134,6 +102,16 @@ input[type="radio"].radio-lg {
 .popover[popover] .popover-body {
   max-height: 24rem;
   overflow-y: auto;
+}
+
+.skill-grid-switch {
+  --dm-table-control-size: var(--switch-width);
+}
+
+.skill-grid-description {
+  max-inline-size: min(24rem, calc(100vw - 2rem));
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .sigma-session-shell {

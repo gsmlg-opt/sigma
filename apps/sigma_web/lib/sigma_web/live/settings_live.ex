@@ -4,7 +4,7 @@ defmodule Sigma.Web.SettingsLive do
   alias Sigma.Agent.ContextBuilder
   alias Sigma.Session.{ConfigEvents, ConfigManager, Providers, Skills}
   alias Sigma.Session.Skills.RemoteAdapter
-  alias Sigma.Web.{SkillInventory, SkillSelection}
+  alias Sigma.Web.{SettingsDataGrid, SkillInventory, SkillSelection}
   alias Sigma.Web.SkillPreview
   alias Phoenix.LiveView.{AsyncResult, JS}
 
@@ -26,7 +26,7 @@ defmodule Sigma.Web.SettingsLive do
      |> assign(:deleting_provider, nil)
      |> assign(:credential_form, nil)
      |> assign(:deleting_credential, nil)
-     |> assign(:skills_query, "")
+     |> assign(:skills_query, %{})
      |> assign(:selected_skill_ids, MapSet.new())
      |> assign(:skills_source, nil)
      |> assign(:skills_config_revision, 0)
@@ -66,6 +66,14 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   @impl true
+  def handle_info({:settings_grid_search, "skills-table", nil, keyword}, socket) do
+    if socket.assigns.live_action == :skills do
+      {:noreply, assign(socket, :skills_query, keyword)}
+    else
+      {:noreply, socket}
+    end
+  end
+
   def handle_info({:models_changed, agent_dir}, socket) do
     if agent_dir == ConfigManager.agent_dir() do
       socket =
@@ -143,11 +151,14 @@ defmodule Sigma.Web.SettingsLive do
                 <.settings_async_result :let={data} assign={@settings_data}>
                   <.render_providers
                     providers={data.providers}
-                    title_config={data.title_config}
                     credentials={data.credentials}
                     form={@provider_form}
                     deleting_provider={@deleting_provider}
                   />
+                </.settings_async_result>
+              <% :session_titles -> %>
+                <.settings_async_result :let={data} assign={@settings_data}>
+                  <.render_session_titles title_config={data.title_config} providers={data.providers} />
                 </.settings_async_result>
               <% :models -> %>
                 <.live_component module={Sigma.Web.ModelsSettingsComponent} id="settings-models" />
@@ -225,6 +236,7 @@ defmodule Sigma.Web.SettingsLive do
       {:providers, "Providers", "robot-outline", ~p"/settings/providers"},
       {:models, "Models", "view-grid-outline", ~p"/settings/models"},
       {:credentials, "Credentials", "key-outline", ~p"/settings/credentials"},
+      {:session_titles, "Session Titles", "format-title", ~p"/settings/session-titles"},
       {:system_prompt, "Context", "text-box-outline", ~p"/settings/system_prompt"}
     ]
   end
@@ -322,33 +334,14 @@ defmodule Sigma.Web.SettingsLive do
         <p class="text-sm text-on-surface-variant leading-relaxed mb-4">
           Choose how Sigma looks across the app. The auto option follows your operating system's color scheme.
         </p>
-        <form
-          id="appearance-theme-form"
-          phx-hook="AppearanceThemeHook"
-          phx-update="ignore"
-          class="flex flex-col gap-3"
-          role="radiogroup"
-          aria-label="Theme"
-        >
-          <.dm_radio
-            name="theme"
-            value="default"
-            label="Auto"
-            checked={@current_theme in [nil, "", "default"]}
-          />
-          <.dm_radio
-            name="theme"
-            value="sunshine"
-            label="Sunshine"
-            checked={@current_theme == "sunshine"}
-          />
-          <.dm_radio
-            name="theme"
-            value="moonlight"
-            label="Moonlight"
-            checked={@current_theme == "moonlight"}
-          />
-        </form>
+        <.dm_segment_control id="appearance-theme-form" phx-hook="AppearanceThemeHook" data-preference={@current_theme} label="Theme" size="sm" color="primary">
+          <:item :for={{theme, label} <- [{"default", "Auto"}, {"sunshine", "Sunshine"}, {"moonlight", "Moonlight"}]}
+            active={@current_theme == theme}
+            rest={%{"phx-click" => "theme_changed", "phx-value-theme" => theme}}
+          >
+            {label}
+          </:item>
+        </.dm_segment_control>
       </.dm_card>
 
       <div class="bg-primary/5 rounded-2xl p-6 border border-primary/10 text-sm space-y-3">
@@ -367,6 +360,18 @@ defmodule Sigma.Web.SettingsLive do
         </ul>
       </div>
     </div>
+    """
+  end
+
+  defp render_session_titles(assigns) do
+    ~H"""
+      <form id="session-titles-settings" phx-submit="save_session_titles" class="space-y-3 rounded-xl border border-outline-variant p-4">
+        <h2 class="text-2xl font-bold font-display">Automatic session titles</h2>
+        <.dm_select name="titles[enabled]" value={to_string(@title_config["enabled"] == true)} label="Automatic titles" options={[{"true", "Enabled"}, {"false", "Disabled"}]} />
+        <.dm_select name="titles[provider_id]" value={@title_config["provider_id"] || ""} label="Backplane connection" options={[{"", "Select a Backplane connection"} | Enum.filter(@providers, &(&1.provider["kind"] == "backplane")) |> Enum.map(&{&1.id, &1.provider["name"] || &1.id})]} />
+        <.dm_input name="titles[endpoint]" value={@title_config["endpoint"] || ""} label="Named endpoint (optional)" />
+        <.dm_btn type="submit" variant="primary" size="sm">Save title settings</.dm_btn>
+      </form>
     """
   end
 
@@ -392,13 +397,6 @@ defmodule Sigma.Web.SettingsLive do
 
     ~H"""
     <div class="space-y-6">
-      <form id="session-titles-settings" phx-submit="save_session_titles" class="space-y-3 rounded-xl border border-outline-variant p-4">
-        <h2 class="text-lg font-semibold">Automatic session titles</h2>
-        <.dm_select name="titles[enabled]" value={to_string(@title_config["enabled"] == true)} label="Automatic titles" options={[{"true", "Enabled"}, {"false", "Disabled"}]} />
-        <.dm_select name="titles[provider_id]" value={@title_config["provider_id"] || ""} label="Backplane connection" options={[{"", "Select a Backplane connection"} | Enum.filter(@providers, &(&1.provider["kind"] == "backplane")) |> Enum.map(&{&1.id, &1.provider["name"] || &1.id})]} />
-        <.dm_input name="titles[endpoint]" value={@title_config["endpoint"] || ""} label="Named endpoint (optional)" />
-        <.dm_btn type="submit" variant="primary" size="sm">Save title settings</.dm_btn>
-      </form>
       <div class="flex justify-between items-center text-on-surface">
         <h2 class="text-2xl font-bold font-display">AI Providers</h2>
         <.dm_btn
@@ -571,10 +569,20 @@ defmodule Sigma.Web.SettingsLive do
   defp provider_reference_label(:model), do: "Model"
   defp provider_reference_label(:mcp), do: "MCP server"
   defp provider_reference_label(:skills), do: "Skill source"
-  defp provider_reference_path(:titles), do: ~p"/settings/providers"
+  defp provider_reference_path(:titles), do: ~p"/settings/session-titles"
   defp provider_reference_path(:model), do: ~p"/settings/models"
   defp provider_reference_path(:mcp), do: ~p"/settings/mcp"
   defp provider_reference_path(:skills), do: ~p"/settings/skills"
+
+  defp grid_action_icons(assigns) do
+    ~H"""
+    <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
+      <defs>
+        <.dm_mdi :for={icon <- ~w(pencil-outline delete-outline)} id={"settings-grid-icon-#{icon}"} name={icon} width="24" height="24" />
+      </defs>
+    </svg>
+    """
+  end
 
   defp render_credentials(assigns) do
     credentials =
@@ -584,7 +592,26 @@ defmodule Sigma.Web.SettingsLive do
         _ -> []
       end
 
-    assigns = assign(assigns, :credentials, credentials)
+    rows =
+      Enum.map(credentials, fn row ->
+        %{
+          id: row.id,
+          name: row.credential["name"] || row.id,
+          preview: credential_key_preview(row.credential["key"])
+        }
+      end)
+
+    columns = [
+      SettingsDataGrid.column(:name, "Name", minWidth: 240),
+      SettingsDataGrid.column(:id, "Credential ID", width: 200, renderer: "code"),
+      SettingsDataGrid.column(:preview, "Secret Key", searchable: false, renderer: "code"),
+      SettingsDataGrid.column(:actions, "Actions",
+        searchable: false,
+        renderer: "credentialActions"
+      )
+    ]
+
+    assigns = assign(assigns, rows: rows, columns: columns)
 
     ~H"""
     <div class="space-y-6">
@@ -602,88 +629,21 @@ defmodule Sigma.Web.SettingsLive do
       </div>
 
       <div
-        :if={Enum.empty?(@credentials)}
+        :if={@rows == []}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
         <.dm_mdi name="key-off-outline" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
         <p class="font-semibold text-on-surface">No credentials configured</p>
       </div>
 
-      <div :if={!Enum.empty?(@credentials)} class="overflow-x-auto rounded-2xl border border-outline-variant bg-surface-container-low">
-        <.dm_table id="credentials-table" data={@credentials} compact hover zebra class="settings-table min-w-[48rem]">
-          <:col :let={row} label="Name" class="min-w-64">
-            <div class="font-semibold text-on-surface">{row.credential["name"] || row.id}</div>
-            <div class="text-xs text-on-surface-variant font-mono">{row.id}</div>
-          </:col>
-          <:col :let={row} label="Secret Key" class="min-w-80">
-            <span class="font-mono text-xs text-on-surface-variant">
-              {credential_key_preview(row.credential["key"])}
-            </span>
-          </:col>
-          <:col :let={row} label="Actions" class="min-w-32">
-            <div class="flex items-center gap-2">
-              <span
-                interestfor={"credential-edit-#{row.id}-tooltip"}
-                aria-describedby={"credential-edit-#{row.id}-tooltip"}
-                title="Edit"
-                style={"anchor-name: --credential-edit-#{row.id}-tooltip"}
-                class="inline-flex"
-              >
-                <.dm_btn
-                  id={"credential-edit-#{row.id}"}
-                  type="button"
-                  phx-click="edit_credential"
-                  phx-value-id={row.id}
-                  variant="outline"
-                  size="xs"
-                  shape="circle"
-                  aria-label="Edit"
-                >
-                  <.dm_mdi name="pencil-outline" />
-                </.dm_btn>
-              </span>
-              <div
-                id={"credential-edit-#{row.id}-tooltip"}
-                popover="hint"
-                role="tooltip"
-                class="tooltip tooltip-bottom"
-                style={"position-anchor: --credential-edit-#{row.id}-tooltip"}
-              >
-                Edit
-              </div>
-              <span
-                interestfor={"credential-delete-#{row.id}-tooltip"}
-                aria-describedby={"credential-delete-#{row.id}-tooltip"}
-                title="Delete"
-                style={"anchor-name: --credential-delete-#{row.id}-tooltip"}
-                class="inline-flex"
-              >
-                <.dm_btn
-                  id={"credential-delete-#{row.id}"}
-                  type="button"
-                  phx-click="confirm_delete_credential"
-                  phx-value-id={row.id}
-                  variant="error"
-                  size="xs"
-                  shape="circle"
-                  aria-label="Delete"
-                >
-                  <.dm_mdi name="delete-outline" />
-                </.dm_btn>
-              </span>
-              <div
-                id={"credential-delete-#{row.id}-tooltip"}
-                popover="hint"
-                role="tooltip"
-                class="tooltip tooltip-bottom"
-                style={"position-anchor: --credential-delete-#{row.id}-tooltip"}
-              >
-                Delete
-              </div>
-            </div>
-          </:col>
-        </.dm_table>
-      </div>
+      <.grid_action_icons :if={@rows != []} />
+      <.live_component
+        :if={@rows != []}
+        module={SettingsDataGrid}
+        id="credentials-table"
+        columns={@columns}
+        rows={@rows}
+      />
 
       <.dm_modal :if={@form} id="credential-settings-modal" phx-hook="ModalHook" size="md" hide_close={true}>
         <:title>
@@ -912,55 +872,31 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp render_skills(assigns) do
-    query = assigns[:query] || ""
+    query = assigns[:query] || %{}
     selected_skill_ids = assigns[:selected_skill_ids] || MapSet.new()
     skills = assigns.skills
-    filtered_skills = filter_skills(skills, query)
-    selectable = Enum.filter(filtered_skills, &selectable_skill?/1)
 
-    selected_visible_skill_count =
-      Enum.count(selectable, &MapSet.member?(selected_skill_ids, Skills.identity(&1)))
-
-    all_visible_skills_selected? =
-      selectable != [] and selected_visible_skill_count == length(selectable)
-
-    some_visible_skills_selected? =
-      selected_visible_skill_count > 0 and !all_visible_skills_selected?
+    rows = skill_grid_rows(skills, selected_skill_ids)
+    columns = skill_grid_columns()
 
     assigns =
-      assigns
-      |> assign(:query, query)
-      |> assign(:selected_skill_ids, selected_skill_ids)
-      |> assign(:filtered_skills, filtered_skills)
-      |> assign(:has_selectable_skills?, selectable != [])
-      |> assign(:total_skills, length(skills))
-      |> assign(:shown_skills, length(filtered_skills))
-      |> assign(:selected_skill_count, MapSet.size(selected_skill_ids))
-      |> assign(:all_visible_skills_selected?, all_visible_skills_selected?)
-      |> assign(:some_visible_skills_selected?, some_visible_skills_selected?)
-      |> assign(:enabled_skills, Enum.count(skills, & &1.enabled?))
+      assign(assigns,
+        query: query,
+        rows: rows,
+        columns: columns,
+        shown_skills: length(SettingsDataGrid.matching_rows(rows, columns, query)),
+        selected_skill_count: MapSet.size(selected_skill_ids),
+        enabled_skills: Enum.count(skills, & &1.enabled?)
+      )
 
     ~H"""
     <div class="space-y-6">
       <div
-        :if={@total_skills > 0}
-        class="flex flex-col gap-3 rounded-2xl border border-outline-variant bg-surface-container-low p-4 md:flex-row md:items-end md:justify-between"
+        :if={@rows != []}
+        class="flex flex-wrap items-center gap-2"
       >
-        <form id="skills-filter-form" phx-change="filter_skills" class="w-full md:max-w-md">
-          <.dm_input
-            id="skills-search"
-            type="search"
-            name="skills[query]"
-            label="Search"
-            value={@query}
-            placeholder="Name or description"
-            phx-debounce="200"
-          />
-        </form>
-
-        <div class="flex flex-wrap items-center gap-2">
           <span class="text-xs font-medium text-on-surface-variant">
-            {@shown_skills} shown / {@selected_skill_count} selected / {@enabled_skills} enabled
+            {@shown_skills} matches / {@selected_skill_count} selected / {@enabled_skills} enabled
           </span>
           <.dm_btn
             id="skills-clear-selection"
@@ -997,147 +933,25 @@ defmodule Sigma.Web.SettingsLive do
             <:prefix><.dm_mdi name="close-circle-outline" /></:prefix>
             Disable selected
           </.dm_btn>
-        </div>
       </div>
 
       <div
-        :if={@total_skills == 0}
+        :if={@rows == []}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
         <.dm_mdi name="auto-fix-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
         <p class="font-semibold text-on-surface">No skills found</p>
       </div>
 
-      <div
-        :if={@total_skills > 0 and @filtered_skills == []}
-        class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
-      >
-        <.dm_mdi name="magnify-close" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
-        <p class="font-semibold text-on-surface">No matching skills</p>
-      </div>
-
-      <div
-        :if={!Enum.empty?(@filtered_skills)}
-        class="overflow-x-auto rounded-2xl border border-outline-variant bg-surface-container-low"
-      >
-        <table
-          role="table"
-          id="skills-table"
-          class="table table-zebra table-hover table-compact settings-table table-fixed min-w-[72rem]"
-        >
-          <thead role="row-group" class="sticky top-0">
-            <tr role="row">
-              <th role="columnheader" scope="col" class="w-16">
-                <.dm_checkbox
-                  id="skills-select-all"
-                  name="skills_select_all"
-                  checked={@all_visible_skills_selected?}
-                  indeterminate={@some_visible_skills_selected?}
-                  disabled={!@has_selectable_skills?}
-                  size="sm"
-                  aria-label="Select all shown skills"
-                  phx-click="toggle_visible_skill_selection"
-                  phx-value-selected={to_string(!@all_visible_skills_selected?)}
-                />
-              </th>
-              <th role="columnheader" scope="col" class="min-w-56">Name</th>
-              <th role="columnheader" scope="col" class="min-w-28">Enabled</th>
-              <th role="columnheader" scope="col" class="min-w-36">Invocation</th>
-              <th role="columnheader" scope="col" class="w-56"><code>disable-model-invocation</code></th>
-              <th
-                role="columnheader"
-                scope="col"
-                class="settings-skills-description-cell"
-              >
-                Description
-              </th>
-            </tr>
-          </thead>
-          <tbody role="row-group">
-            <tr :for={skill <- @filtered_skills} :key={Skills.identity(skill)} role="row">
-              <td data-label="Select" role="cell" class="w-16">
-                <.dm_checkbox
-                  :if={selectable_skill?(skill)}
-                  id={"skill-select-#{SkillSelection.dom_key(skill)}"}
-                  name={"skill_selected[#{SkillSelection.dom_key(skill)}]"}
-                  checked={MapSet.member?(@selected_skill_ids, Skills.identity(skill))}
-                  size="sm"
-                  aria-label={"Select #{skill.name}"}
-                  phx-click="toggle_skill_selection"
-                  phx-value-source-id={skill.source_id}
-                  phx-value-skill-id={skill.skill_id}
-                  phx-value-selected={to_string(!MapSet.member?(@selected_skill_ids, Skills.identity(skill)))}
-                />
-              </td>
-              <td data-label="Name" role="cell" class="min-w-56">
-                <div class="flex items-center gap-3 min-w-0">
-                  <div class="p-2 bg-primary/10 rounded-lg text-primary shrink-0">
-                    <.dm_mdi name="auto-fix" class="w-5 h-5" />
-                  </div>
-                  <button
-                    type="button"
-                    id={"skill-name-#{SkillSelection.dom_key(skill)}"}
-                    phx-click="preview_skill"
-                    phx-value-key={SkillSelection.dom_key(skill)}
-                    title={skill.name}
-                    class="settings-skills-name-trigger cursor-pointer text-left font-medium text-primary hover:underline focus-visible:outline"
-                  >
-                    {skill.name}
-                  </button>
-                </div>
-              </td>
-              <td data-label="Enabled" role="cell" class="min-w-28">
-                <.dm_switch
-                  :if={selectable_skill?(skill)}
-                  id={"skill-enabled-#{SkillSelection.dom_key(skill)}"}
-                  name={"skill_enabled[#{SkillSelection.dom_key(skill)}]"}
-                  checked={skill.enabled?}
-                  size="sm"
-                  aria-label={"Enable #{skill.name}"}
-                  phx-click="toggle_skill"
-                  phx-value-key={SkillSelection.dom_key(skill)}
-                  phx-value-enabled={to_string(!skill.enabled?)}
-                />
-                <span :if={!selectable_skill?(skill)}>Unavailable</span>
-              </td>
-              <td data-label="Invocation" role="cell" class="min-w-36">
-                <span class="inline-flex rounded-full bg-surface-container-high px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
-                  {skill_invocation(skill)}
-                </span>
-              </td>
-              <td data-label="disable-model-invocation" role="cell">
-                <code>{skill_disable_model_invocation(skill)}</code>
-              </td>
-              <td
-                data-label="Description"
-                role="cell"
-                class="settings-skills-description-cell"
-              >
-                <.dm_popover
-                  id={"skill-description-#{SkillSelection.dom_key(skill)}"}
-                  trigger_mode="hover"
-                  placement="top-start"
-                  arrow={false}
-                  class="max-w-md"
-                >
-                  <:trigger :let={trigger_attrs}>
-                    <p
-                      {trigger_attrs}
-                      title={skill.description}
-                      class="settings-skills-description-trigger text-sm text-on-surface-variant cursor-help"
-                    >
-                      {skill.description}
-                    </p>
-                  </:trigger>
-                  <p class="max-w-md whitespace-normal text-sm leading-relaxed text-on-surface">
-                    {skill.description}
-                  </p>
-                </.dm_popover>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <.live_component
+        :if={@rows != []}
+        module={SettingsDataGrid}
+        id="skills-table"
+        columns={@columns}
+        rows={@rows}
+        search={@query}
+        track_search={true}
+      />
 
       <div :if={@diagnostics != []} class="rounded-2xl border border-warning/30 bg-warning/10 p-4 text-warning">
         <div class="flex items-center gap-2 font-bold mb-2">
@@ -1176,11 +990,35 @@ defmodule Sigma.Web.SettingsLive do
         _ -> %{}
       end
 
+    rows =
+      Enum.map(servers, fn row ->
+        %{
+          id: row.id,
+          transport: row.server["type"],
+          endpoint: mcp_server_summary(row.server),
+          linked_values: mcp_linked_values(row.server)
+        }
+      end)
+
+    columns = [
+      SettingsDataGrid.column(:id, "Server", width: 200),
+      SettingsDataGrid.enum_column(:transport, "Transport", ["stdio", "http"], width: 115),
+      SettingsDataGrid.column(:endpoint, "Endpoint / Command",
+        minWidth: 350,
+        renderer: "code",
+        wrap: true
+      ),
+      SettingsDataGrid.column(:linked_values, "Linked Values", width: 150),
+      SettingsDataGrid.column(:actions, "Actions", searchable: false, renderer: "mcpActions")
+    ]
+
     assigns =
-      assigns
-      |> assign(:servers, servers)
-      |> assign(:providers, providers)
-      |> assign(:credentials, credentials)
+      assign(assigns,
+        rows: rows,
+        columns: columns,
+        providers: providers,
+        credentials: credentials
+      )
 
     ~H"""
     <div class="space-y-6">
@@ -1196,110 +1034,21 @@ defmodule Sigma.Web.SettingsLive do
       </div>
 
       <div
-        :if={Enum.empty?(@servers)}
+        :if={@rows == []}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
         <.dm_mdi name="server-network-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
         <p class="font-semibold text-on-surface">No MCP servers configured</p>
       </div>
 
-      <div :if={!Enum.empty?(@servers)} class="overflow-x-auto rounded-2xl border border-outline-variant bg-surface-container-low">
-        <.dm_table id="mcp-servers-table" data={@servers} compact hover zebra class="settings-table min-w-[64rem]">
-          <:col :let={row} label="Server" class="min-w-56">
-            <div class="flex items-center gap-3 min-w-0">
-              <div class="p-2 bg-primary/10 rounded-lg text-primary shrink-0">
-                <.dm_mdi name="server-network-outline" class="w-5 h-5" />
-              </div>
-              <span class="font-bold truncate">{row.id}</span>
-            </div>
-          </:col>
-          <:col :let={row} label="Transport" class="min-w-28">
-            <span class="inline-flex rounded-full bg-surface-container-high px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
-              {row.server["type"]}
-            </span>
-          </:col>
-          <:col :let={row} label="Endpoint / Command" class="min-w-96">
-            <code class="block font-mono text-xs text-on-surface-variant break-all">
-              {mcp_server_summary(row.server)}
-            </code>
-          </:col>
-          <:col :let={row} label="Linked Values" class="min-w-44">
-            <div class="flex flex-wrap gap-2 text-[11px] text-on-surface-variant">
-              <span :if={row.server["type"] == "stdio"} class="px-2 py-1 rounded-full bg-surface-container-high">
-                {length(row.server["args"] || [])} args
-              </span>
-              <span :if={row.server["type"] == "stdio"} class="px-2 py-1 rounded-full bg-surface-container-high">
-                {map_size(row.server["env"] || %{})} env
-              </span>
-              <span :if={row.server["type"] == "http"} class="px-2 py-1 rounded-full bg-surface-container-high">
-                {map_size(row.server["headers"] || %{})} headers
-              </span>
-            </div>
-          </:col>
-          <:col :let={row} label="Actions" class="min-w-28">
-            <div class="flex items-center gap-2">
-              <span
-                interestfor={"mcp-edit-server-#{row.id}-tooltip"}
-                aria-describedby={"mcp-edit-server-#{row.id}-tooltip"}
-                title="Edit"
-                style={"anchor-name: --mcp-edit-server-#{row.id}-tooltip"}
-                class="inline-flex"
-              >
-                <.dm_btn
-                  id={"mcp-edit-server-#{row.id}"}
-                  type="button"
-                  phx-click="edit_mcp_server"
-                  phx-value-id={row.id}
-                  variant="outline"
-                  size="xs"
-                  shape="circle"
-                  aria-label="Edit"
-                >
-                  <.dm_mdi name="pencil-outline" />
-                </.dm_btn>
-              </span>
-              <div
-                id={"mcp-edit-server-#{row.id}-tooltip"}
-                popover="hint"
-                role="tooltip"
-                class="tooltip tooltip-bottom"
-                style={"position-anchor: --mcp-edit-server-#{row.id}-tooltip"}
-              >
-                Edit
-              </div>
-              <span
-                interestfor={"mcp-delete-server-#{row.id}-tooltip"}
-                aria-describedby={"mcp-delete-server-#{row.id}-tooltip"}
-                title="Delete"
-                style={"anchor-name: --mcp-delete-server-#{row.id}-tooltip"}
-                class="inline-flex"
-              >
-                <.dm_btn
-                  id={"mcp-delete-server-#{row.id}"}
-                  type="button"
-                  phx-click="confirm_delete_mcp_server"
-                  phx-value-id={row.id}
-                  variant="error"
-                  size="xs"
-                  shape="circle"
-                  aria-label="Delete"
-                >
-                  <.dm_mdi name="delete-outline" />
-                </.dm_btn>
-              </span>
-              <div
-                id={"mcp-delete-server-#{row.id}-tooltip"}
-                popover="hint"
-                role="tooltip"
-                class="tooltip tooltip-bottom"
-                style={"position-anchor: --mcp-delete-server-#{row.id}-tooltip"}
-              >
-                Delete
-              </div>
-            </div>
-          </:col>
-        </.dm_table>
-      </div>
+      <.grid_action_icons :if={@rows != []} />
+      <.live_component
+        :if={@rows != []}
+        module={SettingsDataGrid}
+        id="mcp-servers-table"
+        columns={@columns}
+        rows={@rows}
+      />
 
       <.dm_modal :if={@form} id="mcp-server-modal" phx-hook="ModalHook" size="xl" hide_close={true}>
         <:title>
@@ -1626,7 +1375,10 @@ defmodule Sigma.Web.SettingsLive do
 
   @impl true
   def handle_event("save_session_titles", %{"titles" => titles}, socket) do
-    titles = Map.put(titles, "enabled", titles["enabled"] == "true")
+    titles =
+      titles
+      |> Map.put("enabled", titles["enabled"] == "true")
+      |> Map.update("endpoint", "", &trim_form_value/1)
 
     case titles["enabled"] do
       true ->
@@ -1636,9 +1388,8 @@ defmodule Sigma.Web.SettingsLive do
           {:ok, _service} ->
             save_title_settings(titles, socket)
 
-          {:error, _reason} ->
-            {:noreply,
-             put_flash(socket, :error, "Select an available Backplane connection and endpoint.")}
+          {:error, reason} ->
+            {:noreply, put_flash(socket, :error, title_settings_error(reason))}
         end
 
       false ->
@@ -1832,15 +1583,6 @@ defmodule Sigma.Web.SettingsLive do
   def handle_event("refresh_skills", _, %{assigns: %{live_action: :skills}} = socket),
     do: {:noreply, refresh_skills_source(socket, true)}
 
-  def handle_event("filter_skills", %{"skills" => %{"query" => query}}, socket) do
-    {:noreply, assign(socket, :skills_query, trim_form_value(query))}
-  end
-
-  @impl true
-  def handle_event("filter_skills", _, socket) do
-    {:noreply, assign(socket, :skills_query, "")}
-  end
-
   @impl true
   def handle_event(
         "toggle_skill_selection",
@@ -1869,9 +1611,7 @@ defmodule Sigma.Web.SettingsLive do
   def handle_event("toggle_visible_skill_selection", %{"selected" => selected}, socket) do
     visible =
       current_skills(socket.assigns)
-      |> Enum.filter(&selectable_skill?/1)
-      |> filter_skills(socket.assigns.skills_query)
-      |> Enum.map(&Skills.identity/1)
+      |> selectable_matches(socket.assigns.skills_query)
 
     selection = SkillSelection.set(socket.assigns.selected_skill_ids, visible, selected == "true")
     {:noreply, assign(socket, :selected_skill_ids, selection)}
@@ -1982,7 +1722,7 @@ defmodule Sigma.Web.SettingsLive do
       {:noreply,
        socket
        |> assign(:mcp_form, nil)
-       |> assign_settings_data_async(:mcp)
+       |> refresh_settings_data(:mcp)
        |> put_flash(:info, "MCP server updated")}
     else
       {:error, :invalid_id} ->
@@ -2009,11 +1749,11 @@ defmodule Sigma.Web.SettingsLive do
      socket
      |> assign(:mcp_form, nil)
      |> assign(:deleting_mcp_server, nil)
-     |> assign_settings_data_async(:mcp)}
+     |> refresh_settings_data(:mcp)}
   end
 
   defp load_settings_action(socket, action)
-       when action in [:providers, :credentials, :mcp] do
+       when action in [:providers, :session_titles, :credentials, :mcp] do
     socket
     |> clear_settings_transient_state(action)
     |> assign_settings_data_async(action)
@@ -2199,21 +1939,25 @@ defmodule Sigma.Web.SettingsLive do
 
   defp clear_skills_state(socket, _action) do
     socket
-    |> assign(:skills_query, "")
+    |> assign(:skills_query, %{})
     |> assign(:selected_skill_ids, MapSet.new())
   end
 
   defp assign_settings_data_async(socket, action) do
     socket
     |> assign(:settings_data, AsyncResult.loading())
-    |> assign_async(:settings_data, fn ->
+    |> refresh_settings_data(action)
+  end
+
+  defp refresh_settings_data(socket, action) do
+    assign_async(socket, :settings_data, fn ->
       {:ok, %{settings_data: load_settings_data(action)}}
     end)
   end
 
   defp reload_current_settings_data(%{assigns: %{live_action: action}} = socket)
-       when action in [:providers, :credentials, :mcp],
-       do: assign_settings_data_async(socket, action)
+       when action in [:providers, :session_titles, :credentials, :mcp],
+       do: refresh_settings_data(socket, action)
 
   defp reload_current_settings_data(socket), do: socket
 
@@ -2222,8 +1966,16 @@ defmodule Sigma.Web.SettingsLive do
 
     %{
       providers: provider_rows(config["providers"]),
-      title_config: config["session_titles"] || %{},
       credentials: config["credentials"] || %{}
+    }
+  end
+
+  defp load_settings_data(:session_titles) do
+    config = ConfigManager.get_config()
+
+    %{
+      providers: provider_rows(config["providers"]),
+      title_config: config["session_titles"] || %{}
     }
   end
 
@@ -2282,18 +2034,63 @@ defmodule Sigma.Web.SettingsLive do
 
   defp mcp_server_rows(_servers), do: []
 
-  defp filter_skills(skills, query) do
-    query = (query || "") |> to_string() |> String.trim() |> String.downcase()
+  defp skill_grid_rows(skills, selected_skill_ids) do
+    Enum.map(skills, fn skill ->
+      selectable? = selectable_skill?(skill)
 
-    if query == "" do
-      skills
-    else
-      Enum.filter(skills, fn skill ->
-        skill
-        |> skill_search_text()
-        |> String.contains?(query)
-      end)
-    end
+      %{
+        id: SkillSelection.dom_key(skill),
+        name: skill.name,
+        source_id: skill.source_id,
+        skill_id: skill.skill_id,
+        description: skill.description,
+        enabled: skill_enabled_label(skill),
+        invocation: skill_invocation(skill),
+        disable_model_invocation: skill_disable_model_invocation(skill),
+        selectable: selectable?,
+        selected: MapSet.member?(selected_skill_ids, Skills.identity(skill)),
+        search_text: skill_search_text(skill)
+      }
+    end)
+  end
+
+  defp skill_grid_columns do
+    [
+      SettingsDataGrid.selection_column("skills-select-all"),
+      SettingsDataGrid.column(:name, "Name", width: 210, renderer: "skillName", wrap: true),
+      SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled", "Unavailable"],
+        width: 120,
+        renderer: "skillEnabled"
+      ),
+      SettingsDataGrid.enum_column(:invocation, "Invocation", ["Manual", "Model", "—"],
+        width: 115
+      ),
+      SettingsDataGrid.enum_column(
+        :disable_model_invocation,
+        "disable-model-invocation",
+        ["true", "false", "—"],
+        width: 200,
+        renderer: "code"
+      ),
+      SettingsDataGrid.column(:description, "Description",
+        minWidth: 340,
+        renderer: "skillDescription"
+      )
+    ]
+  end
+
+  defp selectable_matches(skills, search) do
+    skills
+    |> skill_grid_rows(MapSet.new())
+    |> SettingsDataGrid.matching_rows(skill_grid_columns(), search)
+    |> Enum.filter(& &1.selectable)
+    |> Enum.map(&{&1.source_id, &1.skill_id})
+  end
+
+  defp skill_enabled_label(%{enabled?: true}), do: "Enabled"
+
+  defp skill_enabled_label(skill) do
+    if selectable_skill?(skill), do: "Disabled", else: "Unavailable"
   end
 
   defp skill_search_text(skill) do
@@ -2302,13 +2099,13 @@ defmodule Sigma.Web.SettingsLive do
       skill.description,
       skill.source_id,
       if(local_skill?(skill), do: "local", else: "remote"),
-      if(skill.enabled?, do: "enabled", else: "disabled"),
+      skill_enabled_label(skill),
       skill_invocation(skill),
+      skill_disable_model_invocation(skill),
       if(skill.disable_model_invocation? == true, do: "disable-model-invocation"),
       if(local_skill?(skill) and not skill.disable_model_invocation?, do: "model")
     ]
     |> Enum.join(" ")
-    |> String.downcase()
   end
 
   defp local_skill?(%Skills.Skill{}), do: true
@@ -2999,6 +2796,14 @@ defmodule Sigma.Web.SettingsLive do
   defp normalize_mcp_type(type) when type in ["http", "streamable-http", "sse"], do: "http"
   defp normalize_mcp_type(_type), do: "stdio"
 
+  defp mcp_linked_values(%{"type" => "stdio"} = server),
+    do: "#{length(server["args"] || [])} args · #{map_size(server["env"] || %{})} env"
+
+  defp mcp_linked_values(%{"type" => "http"} = server),
+    do: "#{map_size(server["headers"] || %{})} headers"
+
+  defp mcp_linked_values(_server), do: "—"
+
   defp mcp_server_summary(%{"type" => "http", "url" => url}), do: "http: #{url}"
 
   defp mcp_server_summary(%{"type" => "stdio", "command" => command, "args" => args}) do
@@ -3015,6 +2820,17 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp mcp_server_summary(_server), do: "Unavailable configuration"
+
+  defp title_settings_error(:invalid_service_origin),
+    do: "Set a valid Backplane service origin for this connection in Providers."
+
+  defp title_settings_error(:invalid_endpoint),
+    do: "Enter a valid named endpoint or leave it blank to use the default endpoint."
+
+  defp title_settings_error(:credential_unavailable),
+    do: "Select an available credential for this Backplane connection in Providers."
+
+  defp title_settings_error(_reason), do: "Select an available Backplane connection."
 
   defp save_title_settings(titles, socket) do
     config = ConfigManager.get_config() |> Map.put("session_titles", titles)
