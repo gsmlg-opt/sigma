@@ -338,6 +338,12 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     tmp_dir: dir
   } do
     agent = session!(dir)
+
+    assert {:ok, _} =
+             Writer.append(
+               Runtime.lookup(dir, "context", :writer),
+               {:model_change, "context", "context"}
+             )
     prompt!(agent, "BEFORE_RESET_RETRY")
     {provider, _} = provider!()
     before_id = user_id(agent, "BEFORE_RESET_RETRY")

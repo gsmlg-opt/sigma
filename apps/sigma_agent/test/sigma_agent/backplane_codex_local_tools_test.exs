@@ -66,7 +66,9 @@ defmodule Sigma.Agent.BackplaneCodexLocalToolsTest do
     assert tool.result.bytes == byte_size(@png)
     [projected] = Provider.normalize_messages([tool])
     refute projected.is_error
-    assert projected.content == [%{type: :image, data: encoded, mime_type: "image/png"}]
+    assert projected.content == [
+             %{type: :image, data: encoded, mime_type: "image/png", detail: "original"}
+           ]
     assert projected.metadata.structured_result["image_url"] == image_url
     refute Map.has_key?(projected.metadata.structured_result, "data")
 

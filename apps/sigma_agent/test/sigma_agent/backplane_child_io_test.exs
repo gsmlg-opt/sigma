@@ -184,8 +184,13 @@ defmodule Sigma.Agent.BackplaneChildIOTest do
       catalog_revision: 1
     }
 
+    provider_context =
+      put_in(options[:provider_context], [:host, :context_window], fn ->
+        %{run_id: ctx.identity.run_id, incarnation: 1, window: 1}
+      end)
+
     task =
-      Task.async(fn -> Provider.stream(request, options[:provider_context]) |> Enum.to_list() end)
+      Task.async(fn -> Provider.stream(request, provider_context) |> Enum.to_list() end)
 
     assert [%{type: :response_started}, %{type: :usage_updated}, %{type: :response_completed}] =
              Task.await(task, 5_000)

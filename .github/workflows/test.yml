@@ -65,6 +65,9 @@ jobs:
       - name: Build MCP stdio guardian for plugin lifecycle checks
         run: mix backplane.mcp.stdio.build
 
+      - name: Build native command helper for Linux PTY tests
+        run: mix backplane.pty.build
+
       - name: Build native Code Mode runner
         run: |
           rm -rf _build/test/backplane_code_mode_runner

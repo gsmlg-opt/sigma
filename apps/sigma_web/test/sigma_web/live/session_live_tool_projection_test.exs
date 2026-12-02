@@ -140,7 +140,7 @@ defmodule Sigma.Web.SessionLiveToolProjectionTest do
 
     deliver_result(view, result("rb", "B", "same"))
     [message] = snapshot(view, sid).messages
-    assert [%{id: "A", status: "running"}, %{id: "B", status: "success"}] = message.tools
+    assert [%{id: "A", status: "pending", statusLabel: "result unconfirmed"}, %{id: "B", status: "success"}] = message.tools
 
     deliver_result(view, result("ra", "A", "same"))
     [message] = snapshot(view, sid).messages

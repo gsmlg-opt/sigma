@@ -196,7 +196,7 @@ defmodule Sigma.Agent.BackplaneCodexPostHooksTest do
     [projected] = Provider.normalize_messages([tool])
 
     assert projected.content == [
-             %{type: :image, data: Base.encode64(@png), mime_type: "image/png"}
+             %{type: :image, data: Base.encode64(@png), mime_type: "image/png", detail: "high"}
            ]
 
     assert {:ok, entry} = EntryEncoder.encode({:message_end, projected}, nil, true)

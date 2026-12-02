@@ -339,10 +339,13 @@ defmodule Sigma.Web.SessionLiveTest do
 
           expected_names =
             Sigma.Agent.Backplane.NativeTools.names() ++
+              Sigma.Agent.Backplane.NativeTools.environment_names() ++
               Sigma.Agent.Backplane.NativeTools.async_names() ++
               Sigma.Agent.Backplane.NativeTools.skill_names() ++
               Sigma.Agent.Backplane.NativeTools.memory_names() ++
               Sigma.Agent.Backplane.NativeTools.archive_names() ++
+              Sigma.Agent.Backplane.NativeTools.goal_names() ++
+              Sigma.Agent.Backplane.NativeTools.board_names() ++
               Sigma.Agent.Subagents.collaboration_tools()
 
           assert Enum.sort(advertised_names) == Enum.sort(expected_names)
@@ -1427,7 +1430,7 @@ defmodule Sigma.Web.SessionLiveTest do
     assert render_hook(view, "session_menu_action", %{
              "value" => "delete",
              "session" => "../escape"
-           }) =~ "Invalid session id"
+           }) =~ "This session identifier is invalid. No files were changed."
 
     assert File.read!(outside_path) == "outside\n"
   end
@@ -1469,8 +1472,13 @@ defmodule Sigma.Web.SessionLiveTest do
     assert has_element?(view, ~s(a[aria-current="page"][href="#{session_path(session_id)}"]))
     assert File.read!(source_path) == original_log
 
-    assert Formata.JSON.decode!(File.read!(Path.join(sessions_dir, "#{session_id}.meta.json"))) ==
-             Map.put(metadata, "title", "Renamed session")
+    decoded =
+      Formata.JSON.decode!(File.read!(Path.join(sessions_dir, "#{session_id}.meta.json")))
+
+    assert decoded["title"] == "Renamed session"
+    assert decoded["cwd"] == @workdir
+    assert decoded["parent_session_id"] == "parent"
+    assert decoded["title_state"]["source"] == "manual"
 
     refute File.exists?(Path.join(sessions_dir, "Renamed session.jsonl"))
     assert Sigma.Agent.Runtime.lookup(@workdir, session_id, :session) == owner

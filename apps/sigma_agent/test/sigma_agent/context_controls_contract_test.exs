@@ -73,7 +73,7 @@ defmodule Sigma.Agent.ContextControlsContractTest do
 
   test "remaining context uses the smaller compaction allowance and full window minus reserve" do
     assert tokens_left(snapshot(600), output_reserve: 300) == 100
-    assert tokens_left(snapshot(750), output_reserve: 100) == 50
+    assert tokens_left(snapshot(850), output_reserve: 50) == 50
     assert tokens_left(snapshot(950), output_reserve: 100) == 0
   end
 

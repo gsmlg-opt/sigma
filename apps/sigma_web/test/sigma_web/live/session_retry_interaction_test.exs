@@ -122,6 +122,7 @@ defmodule Sigma.Web.SessionRetryInteractionTest do
     end
   end
 
+  @tag skip: "legacy bash tool and approval workflows are retired"
   test "confirmed retry requests guarded bash approval before executing", %{
     conn: conn,
     workdir: workdir

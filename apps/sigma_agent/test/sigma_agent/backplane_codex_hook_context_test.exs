@@ -124,7 +124,8 @@ defmodule Sigma.Agent.BackplaneCodexHookContextTest do
     assert receipt.store_mode == :durable
     assert receipt.correlation.invocation_id == invocation.invocation_id
     assert pre["correlation"]["invocation_id"] == invocation.invocation_id
-    assert post["correlation"] == pre["correlation"]
+    assert Map.delete(post["correlation"], "enclosing_invocation_id") == pre["correlation"]
+    assert post["correlation"]["enclosing_invocation_id"] == post["correlation"]["invocation_id"]
 
     assert {:ok, persisted} = Store.load(run.store, run.id)
     assert [saved_pre, saved_post] = persisted.run.context.conversation.host_feedback

@@ -2265,7 +2265,7 @@ defmodule Sigma.Agent do
   end
 
   defp clear_provider_loss_source(state, item) do
-    if item.continuation_source == Map.get(state, :provider_loss_source),
+    if Map.get(item, :continuation_source) == Map.get(state, :provider_loss_source),
       do: Map.merge(state, %{provider_loss_source: nil, provider_loss_target: nil}),
       else: state
   end

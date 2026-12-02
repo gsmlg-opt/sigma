@@ -202,6 +202,10 @@ defmodule Sigma.AgentTest do
       {:reply, {:ok, %{active_leaf_id: active_leaf}}, active_leaf}
     end
 
+    def handle_call(:async_interaction_state, _from, active_leaf) do
+      {:reply, {:ok, %{}}, active_leaf}
+    end
+
     def handle_call({:put_leaf, active_leaf}, _from, _previous) do
       {:reply, :ok, active_leaf}
     end

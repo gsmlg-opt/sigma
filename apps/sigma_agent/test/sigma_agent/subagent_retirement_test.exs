@@ -7,9 +7,32 @@ defmodule Sigma.Agent.SubagentRetirementTest do
   defmodule OperationAgent do
     use GenServer
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
-    def init(opts), do: {:ok, opts}
+    def init(opts), do: {:ok, %{repo: opts[:repo], retired: nil}}
     def handle_call(:begin_session_operation, _from, state), do: {:reply, :ok, state}
-    def handle_call(:end_session_operation, _from, state), do: {:reply, :ok, state}
+    def handle_call({:begin_session_operation, _}, _from, state), do: {:reply, :ok, state}
+
+    def handle_call(:retire_host, _from, %{retired: {:ok, %{status: :confirmed}} = ok} = state),
+      do: {:reply, ok, state}
+
+    def handle_call(:retire_host, _from, state) do
+      case Runtime.close_subagents(state.repo, "source") do
+        :ok ->
+          {:reply, :ok, %{state | retired: {:ok, %{status: :confirmed}}}}
+
+        {:ok, %{status: :confirmed}} = ok ->
+          {:reply, ok, %{state | retired: ok}}
+
+        {:ok, _unconfirmed} ->
+          {:reply, {:error, Error.new(:unknown_outcome, "closure unconfirmed")}, state}
+
+        {:error, _} = error ->
+          {:reply, error, state}
+      end
+    end
+
+    def handle_call(:retire_goal, _from, state), do: {:reply, :ok, state}
+    def handle_call(:retire_runtime_store, _from, state), do: {:reply, :ok, state}
+    def handle_call(:end_session_operation, _from, state), do: {:reply, :ok, %{state | retired: nil}}
   end
 
   defmodule WriterProbe do
@@ -54,7 +77,7 @@ defmodule Sigma.Agent.SubagentRetirementTest do
     File.write!(source_path, "root\n")
     File.write!(Path.join(children, "child/session.jsonl"), "child\n")
     File.write!(Path.join(children, "child/runtime/run.runtime"), "runtime")
-    agent = start_supervised!(OperationAgent)
+    agent = start_supervised!({OperationAgent, repo: repo})
     writer = start_supervised!({WriterProbe, test_pid: self(), source_path: source_path})
     repository = start_supervised!({RepositoryProcess, repo_path: repo})
 
