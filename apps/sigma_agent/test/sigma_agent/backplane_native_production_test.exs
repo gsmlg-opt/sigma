@@ -12,10 +12,10 @@ defmodule Sigma.Agent.BackplaneNativeProductionTest do
     exec_command write_stdin apply_patch update_plan view_image clock::curr_time clock::sleep
     exec wait request_user_input request_user_input_async send_message_to_user_async
     get_context_remaining new_context wait_for_environment skills::list skills::read
-    memories::add_ad_hoc_note memories::list memories::read memories::search
-    history::list_windows history::list_items history::read_item history::search_contents
-    notes::list_files_by_prefix notes::read_file notes::search_contents notes::append_to_file
-    notes::write_file get_goal create_goal update_goal collaboration::create_channel
+    skills::search skills::create memories::add_ad_hoc_note memories::list memories::read
+    memories::search history::list_windows history::list_items history::read_item
+    history::search_contents notes::list_files_by_prefix notes::read_file notes::search_contents
+    notes::append_to_file notes::write_file get_goal create_goal update_goal collaboration::create_channel
     collaboration::get_channels collaboration::list_threads collaboration::search_posts
     collaboration::read_thread collaboration::read_post collaboration::subscribe
     collaboration::unsubscribe collaboration::post
