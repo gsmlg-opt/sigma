@@ -590,32 +590,34 @@ defmodule Sigma.Agent.RepositoryProcess do
              checkpoint.checkpoint_entry_id,
              checkpoint.source_leaf_id
            ]) do
-      result =
-        with {:accepted, info} <-
-               Sigma.Agent.retry(
-                 agent,
-                 checkpoint.context_messages,
-                 Keyword.get(opts, :replacement_content, checkpoint.content),
-                 checkpoint.retry_of_turn_id,
-                 prompt_opts
-               ),
-             :ok <- await_retry_admission(admission_ref) do
-          {:ok, info}
-        else
-          {:rejected, reason} -> {:error, reason}
-          {:error, _reason} = error -> error
-        end
-
-      if match?({:error, _reason}, result) do
-        _ =
-          apply(Sigma.Session.Writer, :checkout, [
-            writer,
-            checkpoint.source_leaf_id,
-            checkpoint.checkpoint_entry_id
-          ])
+      with {:accepted, info} <-
+             Sigma.Agent.retry(
+               agent,
+               checkpoint.context_messages,
+               Keyword.get(opts, :replacement_content, checkpoint.content),
+               checkpoint.retry_of_turn_id,
+               prompt_opts
+             ),
+           :ok <- await_retry_admission(admission_ref) do
+        {:ok, info}
+      else
+        {status, reason} when status in [:rejected, :error] ->
+          restore_rejected_retry(writer, checkpoint, reason)
       end
+    end
+  end
 
-      result
+  defp restore_rejected_retry(writer, checkpoint, reason) do
+    case apply(Sigma.Session.Writer, :checkout, [
+           writer,
+           checkpoint.source_leaf_id,
+           checkpoint.checkpoint_entry_id
+         ]) do
+      :ok ->
+        {:error, reason}
+
+      {:error, restore_reason} ->
+        {:error, {:retry_branch_state_uncertain, reason, restore_reason}}
     end
   end
 

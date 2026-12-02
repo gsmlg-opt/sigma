@@ -1,6 +1,8 @@
 defmodule Sigma.Agent.RuntimeTest do
   use ExUnit.Case, async: false
 
+  alias Sigma.Session.{Log, SessionFiles, Titles, Writer}
+
   @moduletag :capture_log
 
   defmodule EmptyProvider do
@@ -1345,6 +1347,124 @@ defmodule Sigma.Agent.RuntimeTest do
            end) == 1
 
     assert File.read!(workspace_file) == "retry must not restore files"
+  end
+
+  test "a failed title fence leaves the retry source selected without starting a turn", context do
+    repo = tmp_repo!(context, "repo-retry-title-fence")
+    sessions_dir = Path.join(repo, "sessions")
+    File.mkdir_p!(sessions_dir)
+    path = Path.join(sessions_dir, "source.jsonl")
+    title_path = Path.join(sessions_dir, "source.meta.json")
+
+    assert :ok =
+             SessionFiles.create(sessions_dir, "source", %{}, repo,
+               model: {"mock-provider", "mock-model"}
+             )
+
+    user = %{
+      Sigma.Agent.Message.user("retry-user", "Retry me")
+      | metadata: %{turn_id: "old-turn"}
+    }
+
+    assert :ok = Log.persist_event(path, {:message_end, user})
+    assert {:ok, initial} = Log.snapshot(path)
+
+    assert {:ok, handle} =
+             Sigma.Agent.Runtime.get_session(
+               repo,
+               "source",
+               session_opts(
+                 cwd: repo,
+                 transcript_path: path,
+                 messages: initial.messages,
+                 provider: CapturingProvider,
+                 options: [test_pid: self()]
+               )
+             )
+
+    window = %{run_id: "old-run", incarnation: 1, window: 2}
+    assert {:ok, window_id} = Writer.append(handle.writer, {:context_window_started, window})
+
+    assert {:ok, %{active_leaf_id: ^window_id, context_window: ^window} = before} =
+             Log.snapshot(path)
+
+    owner = Titles.uuid()
+    assert {:ok, _} = Registry.register(Sigma.Session.TitleRegistry, {:owner, owner}, nil)
+    source_entry = Map.fetch!(before.message_entry_ids, user.id)
+
+    assert {:ok, _claim} =
+             Titles.claim(
+               sessions_dir,
+               "source",
+               handle.writer,
+               source_entry,
+               Titles.uuid(),
+               owner
+             )
+
+    pending_metadata = File.read!(title_path)
+
+    projection_keys = [:active_leaf_id, :message_entry_ids, :context_window_entry_ids]
+    selected = Map.take(:sys.get_state(handle.writer, 1_000), projection_keys)
+    assert map_size(selected.context_window_entry_ids) == 1
+
+    test_pid = self()
+    barrier = make_ref()
+    hook_key = {SessionFiles, :operation_hook}
+
+    # The RepositoryProcess calls checkout and its mutation gate forwards this hook.
+    :sys.replace_state(
+      handle.repository,
+      fn state ->
+        Process.put(hook_key, fn :before_meta_update, %{source: temp_path, target: ^title_path} ->
+          send(test_pid, {:title_fence_waiting, barrier, self()})
+
+          receive do
+            {^barrier, :fail_replace} -> File.rm!(temp_path)
+          after
+            5_000 -> {:error, :test_barrier_timeout}
+          end
+        end)
+
+        state
+      end,
+      1_000
+    )
+
+    opts = mutation_opts(path, "retry-title-fence")
+
+    retry =
+      Task.async(fn ->
+        Sigma.Agent.Runtime.retry_turn(repo, "source", sessions_dir, user.id, opts)
+      end)
+
+    try do
+      assert_receive {:title_fence_waiting, ^barrier, gate}, 5_000
+      send(gate, {barrier, :fail_replace})
+      assert {:ok, {:error, :enoent}} = Task.yield(retry, 5_000)
+    after
+      Task.shutdown(retry, :brutal_kill)
+    end
+
+    assert Map.take(:sys.get_state(handle.writer, 1_000), projection_keys) == selected
+    assert File.read!(title_path) == pending_metadata
+
+    assert %{phase: :idle, turn_id: nil, current_request_id: nil} =
+             Sigma.Agent.status(handle.agent)
+
+    assert Sigma.Agent.messages(handle.agent) == initial.messages
+    refute_receive {:provider_model, _}, 0
+    refute_receive :title_cancel, 0
+
+    assert {:ok, entry_id} =
+             Writer.append(
+               handle.writer,
+               {:message_end, Sigma.Agent.Message.user("after-error", "Continue")}
+             )
+
+    assert {:ok, %{entries: entries, leaf_id: ^entry_id}} = Writer.selected_journal(handle.writer)
+    appended = Enum.find(entries, &(&1["id"] == entry_id))
+    assert appended["parentId"] == before.active_leaf_id
   end
 
   test "retry checkpoint remains addressable after the session is renamed", context do

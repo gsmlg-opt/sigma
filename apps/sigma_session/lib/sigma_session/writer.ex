@@ -9,7 +9,17 @@ defmodule Sigma.Session.Writer do
 
   use GenServer
 
-  alias Sigma.Session.{EntryEncoder, HookFeedback, Log, SubagentAdmissions, Subagents}
+  alias Sigma.Session.{
+    EntryEncoder,
+    HookFeedback,
+    Log,
+    SessionFiles,
+    SubagentAdmissions,
+    Subagents,
+    Titles
+  }
+
+  alias Sigma.Session.SessionFiles.MutationServer
   alias Sigma.Session.Storage.JsonlFile
   alias Sigma.Protocol.AsyncInteractions
 
@@ -82,11 +92,9 @@ defmodule Sigma.Session.Writer do
 
   @doc "Checks out a persisted branch boundary without rewriting journal history."
   def checkout(writer, checkpoint_entry_id, expected_leaf_id) do
-    Sigma.Session.SessionFiles.MutationServer.run(fn ->
-      case GenServer.call(writer, {:checkout, checkpoint_entry_id, expected_leaf_id}, :infinity) do
-        :ok -> Sigma.Session.Titles.branch_changed_inside(writer)
-        error -> error
-      end
+    MutationServer.run(fn ->
+      hook = Process.get({SessionFiles, :operation_hook})
+      GenServer.call(writer, {:checkout, checkpoint_entry_id, expected_leaf_id, hook}, :infinity)
     end)
   end
 
@@ -161,10 +169,7 @@ defmodule Sigma.Session.Writer do
   end
 
   def handle_call(:storage_identity, _from, state),
-    do:
-      {:reply,
-       %{path: state.storage_id, session_id: state.session_id, storage_mod: state.storage_mod},
-       state}
+    do: {:reply, writer_identity(state), state}
 
   def handle_call(:selected_journal, _from, state) do
     {:reply, read_selected_journal(state), state}
@@ -247,35 +252,27 @@ defmodule Sigma.Session.Writer do
     end
   end
 
-  def handle_call({:checkout, checkpoint_entry_id, expected_leaf_id}, _from, state) do
-    cond do
-      state.active_leaf_id != expected_leaf_id ->
-        {:reply,
-         {:error, {:leaf_conflict, %{expected: expected_leaf_id, actual: state.active_leaf_id}}},
-         state}
+  def handle_call({:checkout, _, expected_leaf, _}, _from, %{active_leaf_id: actual_leaf} = state)
+      when expected_leaf != actual_leaf do
+    {:reply, {:error, {:leaf_conflict, %{expected: expected_leaf, actual: actual_leaf}}}, state}
+  end
 
-      true ->
-        with {:ok, snapshot} <-
-               Log.snapshot(
-                 state.storage_id,
-                 [leaf_id: checkpoint_entry_id, hook_session_id: state.session_id],
-                 state.storage_mod
-               ),
-             [] <- blocking_diagnostics(snapshot.diagnostics) do
-          {:reply, :ok,
-           %{
-             state
-             | active_leaf_id: snapshot.active_leaf_id,
-               message_entry_ids: snapshot.message_entry_ids,
-               context_window_entry_ids: snapshot.context_window_entry_ids
-           }}
-        else
-          {:error, reason} ->
-            {:reply, {:error, {:invalid_retry_checkpoint, reason}}, state}
-
-          diagnostics ->
-            {:reply, {:error, {:invalid_journal, diagnostics}}, state}
-        end
+  def handle_call({:checkout, checkpoint_entry_id, _expected_leaf, hook}, _from, state) do
+    # The mutation gate is held and appends stay queued until the title fence commits.
+    with {:ok, snapshot} <- checkout_snapshot(state, checkpoint_entry_id),
+         :ok <-
+           Titles.branch_changed_inside(writer_identity(state), snapshot.branch_entry_ids,
+             operation_hook: hook
+           ) do
+      {:reply, :ok,
+       %{
+         state
+         | active_leaf_id: snapshot.active_leaf_id,
+           message_entry_ids: snapshot.message_entry_ids,
+           context_window_entry_ids: snapshot.context_window_entry_ids
+       }}
+    else
+      {:error, _reason} = error -> {:reply, error, state}
     end
   end
 
@@ -499,6 +496,21 @@ defmodule Sigma.Session.Writer do
   end
 
   defp normalize_event(event, _state), do: event
+
+  defp writer_identity(state),
+    do: %{path: state.storage_id, session_id: state.session_id, storage_mod: state.storage_mod}
+
+  defp checkout_snapshot(state, checkpoint_entry_id) do
+    opts = [leaf_id: checkpoint_entry_id, hook_session_id: state.session_id]
+
+    with {:ok, snapshot} <- Log.snapshot(state.storage_id, opts, state.storage_mod),
+         [] <- blocking_diagnostics(snapshot.diagnostics) do
+      {:ok, snapshot}
+    else
+      {:error, reason} -> {:error, {:invalid_retry_checkpoint, reason}}
+      diagnostics -> {:error, {:invalid_journal, diagnostics}}
+    end
+  end
 
   defp read_selected_journal(state) do
     read =

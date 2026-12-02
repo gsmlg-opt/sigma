@@ -105,16 +105,85 @@ defmodule Sigma.Session.TitlesTest do
              Titles.read(c.directory, c.id)
   end
 
-  test "ordinary message appends and metadata changes preserve a pending title", c do
+  test "checkout retaining the source, ordinary appends and metadata updates preserve a pending title",
+       c do
     {:ok, claim} = claim(c)
-    {:ok, _} = Writer.append(c.writer, {:message_end, Message.user("user-2", "Another message")})
+
+    {:ok, later} =
+      Writer.append(c.writer, {:message_end, Message.user("user-2", "Another message")})
+
+    assert :ok = Writer.checkout(c.writer, c.entry_id, later)
+
+    assert {:ok, selected} =
+             Writer.append(c.writer, {:message_end, Message.user("user-3", "Selected message")})
+
     :ok = SessionFiles.update_metadata(c.directory, c.id, %{"context_limit" => 800})
     assert :ok = Titles.complete(c.directory, c.id, c.writer, claim, "Still valid")
-    {:ok, snapshot} = Log.snapshot(Path.join(c.directory, c.id <> ".jsonl"))
-    assert length(snapshot.messages) == 2
+    {:ok, snapshot} = Log.snapshot(Path.join(c.directory, c.id <> ".jsonl"), leaf_id: selected)
+    assert Enum.map(snapshot.messages, & &1.id) == ["user-1", "user-3"]
 
     assert {:ok, %{"title" => "Still valid", "context_limit" => 800}} =
              Titles.read(c.directory, c.id)
+  end
+
+  test "failed title fence preserves the selected branch and the pending candidate", c do
+    window = %{run_id: "reset", incarnation: 1, window: 2}
+    assert {:ok, leaf} = Writer.append(c.writer, {:context_window_started, window})
+    owner = Titles.uuid()
+    assert {:ok, _} = Registry.register(Sigma.Session.TitleRegistry, {:owner, owner}, nil)
+
+    assert {:ok, claim} =
+             Titles.claim(c.directory, c.id, c.writer, c.entry_id, Titles.uuid(), owner)
+
+    assert {:ok, metadata} = Titles.read(c.directory, c.id)
+    before = :sys.get_state(c.writer)
+
+    assert before.active_leaf_id == leaf
+    assert before.message_entry_ids == %{"user-1" => c.entry_id}
+    assert before.context_window_entry_ids == %{{"reset", 1, 2} => leaf}
+
+    test = self()
+    barrier = make_ref()
+
+    checkout =
+      Task.async(fn ->
+        Process.put({SessionFiles, :operation_hook}, fn :before_meta_update, %{source: path} ->
+          send(test, {barrier, self()})
+
+          receive do
+            {^barrier, :fail_replace} ->
+              File.rm!(path)
+              :ok
+          after
+            2_000 -> {:error, :barrier_timeout}
+          end
+        end)
+
+        Writer.checkout(c.writer, c.checkpoint, leaf)
+      end)
+
+    assert_receive {^barrier, fence}, 2_000
+    send(fence, {barrier, :fail_replace})
+    assert {:error, :enoent} = Task.await(checkout, 2_000)
+
+    assert :sys.get_state(c.writer) == before
+    assert {:ok, ^metadata} = Titles.read(c.directory, c.id)
+    refute_received :title_cancel
+
+    assert {:ok, appended} =
+             Writer.append(c.writer, {:message_end, Message.user("user-2", "After failure")})
+
+    assert {:ok, %{entries: entries, leaf_id: ^appended}} = Writer.selected_journal(c.writer)
+    assert %{"parentId" => ^leaf} = Enum.find(entries, &(&1["id"] == appended))
+
+    assert :ok =
+             Task.async(fn -> Writer.checkout(c.writer, c.checkpoint, appended) end)
+             |> Task.await(2_000)
+
+    assert_received :title_cancel
+
+    assert {:error, :stale_title} =
+             Titles.complete(c.directory, c.id, c.writer, claim, "Wrong branch")
   end
 
   test "checkout excluding the source cancels its candidate, including checkout rollback", c do
@@ -129,6 +198,20 @@ defmodule Sigma.Session.TitlesTest do
 
     assert {:error, :stale_title} =
              Titles.complete(c.directory, c.id, c.writer, claim, "Restored source")
+  end
+
+  test "checkout propagates a corrupt metadata error and supports an absent legacy sidecar", c do
+    {:ok, path} = SessionFiles.meta_path(c.directory, c.id)
+    File.write!(path, "invalid metadata")
+    before = :sys.get_state(c.writer)
+
+    assert {:error, :invalid_session_metadata} =
+             Writer.checkout(c.writer, c.checkpoint, c.entry_id)
+
+    assert :sys.get_state(c.writer) == before
+    File.rm!(path)
+    assert :ok = Writer.checkout(c.writer, c.checkpoint, c.entry_id)
+    assert {:error, :enoent} = File.read(path)
   end
 
   test "cross repository adoption cancels pending and a callback cannot recreate the old path",

@@ -343,6 +343,32 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     assert projection.context_messages == []
   end
 
+  test "a rejected retry restores its source or reports both failures", %{tmp_dir: dir} do
+    user = %{
+      Sigma.Agent.Message.user("original", "First turn")
+      | metadata: %{turn_id: "old-turn"}
+    }
+
+    :ok = Log.persist_event(path(dir), {:agent_start, dir})
+    :ok = Log.persist_event(path(dir), {:message_end, user})
+    session!(dir, storage_mod: GateStorage, messages: [user])
+    opts = Keyword.put(mutation_opts(dir, "retry-empty-prompt"), :replacement_content, "")
+    writer = Runtime.lookup(dir, "context", :writer)
+    source_leaf = Keyword.fetch!(opts, :expected_source_leaf)
+    assert {:error, :empty_prompt} = Runtime.retry_turn(dir, "context", dir, user.id, opts)
+    assert {:ok, %{active_leaf_id: ^source_leaf}} = Writer.flush(writer)
+
+    # The initial checkout succeeds. The empty prompt is rejected before the second checkout.
+    opts = Keyword.put(opts, :operation_id, "retry-unrestorable-window")
+    :ets.insert(@gate, {:read_plan, [:ok, :error]})
+    retry = Task.async(fn -> Runtime.retry_turn(dir, "context", dir, user.id, opts) end)
+
+    assert {:error,
+            {:retry_branch_state_uncertain, :empty_prompt,
+             {:invalid_retry_checkpoint, :unavailable}}} =
+             Task.await(retry, 2_000)
+  end
+
   test "actual retry restores the chosen pre-reset or post-reset branch projection", %{
     tmp_dir: dir
   } do

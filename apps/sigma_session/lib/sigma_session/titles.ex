@@ -160,27 +160,48 @@ defmodule Sigma.Session.Titles do
   end
 
   @doc false
-  def branch_changed_inside(writer) do
-    case Writer.storage_identity(writer) do
-      %{path: path, session_id: id, storage_mod: Sigma.Session.Storage.JsonlFile}
-      when is_binary(path) ->
-        directory = Path.dirname(path)
+  def branch_changed_inside(
+        %{path: path, session_id: id, storage_mod: Sigma.Session.Storage.JsonlFile},
+        branch_entry_ids,
+        opts
+      )
+      when is_binary(path) do
+    directory = Path.dirname(path)
 
-        case read(directory, id) do
-          {:ok,
-           %{"title_state" => %{"generation" => %{"status" => "pending", "source_ref" => source}}}} ->
-            if selected_source(writer, source) == :ok,
-              do: :ok,
-              else: invalidate_inside(directory, id)
+    case read(directory, id) do
+      {:ok,
+       %{
+         "title_state" =>
+           %{"generation" => %{"status" => "pending", "source_ref" => source}} = state
+       }} ->
+        if source in branch_entry_ids do
+          :ok
+        else
+          owners = owner_registrations(state)
 
-          _ ->
+          with :ok <- invalidate_pending_inside(directory, id, state, opts) do
+            cancel(directory, id)
+            cancel_owners(owners)
             :ok
+          end
         end
 
-      _ ->
+      {:ok, _metadata} ->
         :ok
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, _reason} = error ->
+        error
     end
+  rescue
+    exception -> {:error, {:file_mutation_failed, exception.__struct__}}
+  catch
+    kind, reason -> {:error, {:file_mutation_failed, kind, reason}}
   end
+
+  def branch_changed_inside(_identity, _branch_entry_ids, _opts), do: :ok
 
   @doc false
   def invalidate_inside(directory, id) do
@@ -189,12 +210,16 @@ defmodule Sigma.Session.Titles do
     case read(directory, id) do
       {:ok, %{"title_state" => %{"generation" => %{"status" => "pending"}} = state}} ->
         cancel_owner(state)
-        state = state |> advance() |> cancel_generation()
-        SessionFiles.update_metadata_inside(directory, id, %{"title_state" => state})
+        invalidate_pending_inside(directory, id, state, [])
 
       _ ->
         :ok
     end
+  end
+
+  defp invalidate_pending_inside(directory, id, state, opts) do
+    state = state |> advance() |> cancel_generation()
+    SessionFiles.update_metadata_inside(directory, id, %{"title_state" => state}, opts)
   end
 
   @doc false
@@ -322,16 +347,20 @@ defmodule Sigma.Session.Titles do
       else: state
   end
 
-  defp cancel_owner(state) do
+  defp cancel_owner(state), do: state |> owner_registrations() |> cancel_owners()
+
+  defp owner_registrations(state) do
     case get_in(state, ["generation", "owner"]) do
       owner when is_binary(owner) ->
-        Enum.each(Registry.lookup(Sigma.Session.TitleRegistry, {:owner, owner}), fn {pid, _} ->
-          send(pid, :title_cancel)
-        end)
+        Registry.lookup(Sigma.Session.TitleRegistry, {:owner, owner})
 
       _ ->
-        :ok
+        []
     end
+  end
+
+  defp cancel_owners(owners) do
+    Enum.each(owners, fn {pid, _} -> send(pid, :title_cancel) end)
   end
 
   defp cancel(directory, id),
