@@ -162,7 +162,7 @@ defmodule Sigma.Agent.Backplane.Engine do
       {:error, error} ->
         error =
           if collaboration.binding do
-            case Sigma.Agent.Subagents.close_execution(state.subagents) do
+            case Sigma.Agent.Subagents.close(state.subagents) do
               {:error, cleanup_error} -> cleanup_error
               _ -> error
             end

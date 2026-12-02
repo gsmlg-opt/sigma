@@ -147,13 +147,15 @@ defmodule Sigma.Agent.BackplaneCommandHandleFunctionalTest do
        c do
     provider =
       call!(c.provider, "exec_command", %{
-        "cmd" => "stty -echo; read line; printf '%s' \"$line\"",
+        "cmd" => "stty -echo; printf 'ready\\n'; read line; printf '%s' \"$line\"",
         "tty" => true,
-        "yield_time_ms" => 20
+        "yield_time_ms" => 500
       })
 
-    assert %{"status" => "running", "session_id" => handle} =
+    assert %{"status" => "running", "session_id" => handle, "output" => initial_output} =
              provider |> result!("exec_command") |> value!()
+
+    provider = wait_pty_ready(provider, handle, initial_output)
 
     provider =
       call!(provider, "write_stdin", %{
@@ -182,6 +184,22 @@ defmodule Sigma.Agent.BackplaneCommandHandleFunctionalTest do
     finish!(provider)
     assert_receive {:agent_end, _}, 10_000
     assert Sigma.Agent.status(c.agent).phase == :completed
+  end
+
+  defp wait_pty_ready(provider, handle, output) do
+    if String.contains?(output, "ready") do
+      provider
+    else
+      provider =
+        call!(provider, "write_stdin", %{
+          "session_id" => handle,
+          "chars" => "",
+          "yield_time_ms" => 500
+        })
+
+      %{"output" => next_output} = provider |> result!("write_stdin") |> value!()
+      wait_pty_ready(provider, handle, output <> next_output)
+    end
   end
 
   test "a completed command handle returns a model error and the same turn can run another command",

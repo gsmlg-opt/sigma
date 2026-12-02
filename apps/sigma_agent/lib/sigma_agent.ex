@@ -1968,7 +1968,7 @@ defmodule Sigma.Agent do
             |> Map.put(:context_reconciliation_required, true)
             |> finish_turn(outcome, reason)
 
-          {:noreply, after_live_turn(new_state, outcome)}
+          {:noreply, after_live_turn(new_state, outcome, exit_reason: reason)}
         end
 
       _ ->
@@ -3065,13 +3065,16 @@ defmodule Sigma.Agent do
 
   # Only an actual live turn may initiate recovery. Preparation failures and
   # passive history reads never enter this path.
-  defp after_live_turn(%{delete_operation: deletion} = state, _outcome)
+  defp after_live_turn(state, outcome, opts \\ [])
+
+  defp after_live_turn(%{delete_operation: deletion} = state, _outcome, _opts)
        when not is_nil(deletion),
        do: finish_delete_reservation(state)
 
   defp after_live_turn(
          %{native_tools: true, host_retirement: %{}, turn_state: %{turn_id: source}} = state,
-         :failed
+         :failed,
+         opts
        )
        when is_binary(source) do
     _ =
@@ -3081,37 +3084,41 @@ defmodule Sigma.Agent do
         run_id: source
       })
 
-    {queued, queue} = PromptQueue.pop(state.prompt_queue, :follow_up)
+    if RootContinuation.automatic_eligible?(state, source, opts) do
+      {queued, queue} = PromptQueue.pop(state.prompt_queue, :follow_up)
 
-    item =
-      if queued do
-        emit(state, {:prompt_consumed, :follow_up, prompt_info(queued, queued.turn_id)})
-        queued
-      else
-        {:ok, item} =
-          new_prompt_item(
-            "Continue the current task. An operation may have an uncertain outcome. " <>
-              "Report the issue, inspect the current state before repeating actions, " <>
-              "and continue using the available evidence.",
-            []
-          )
+      item =
+        if queued do
+          emit(state, {:prompt_consumed, :follow_up, prompt_info(queued, queued.turn_id)})
+          queued
+        else
+          {:ok, item} =
+            new_prompt_item(
+              "Continue the current task. An operation may have an uncertain outcome. " <>
+                "Report the issue, inspect the current state before repeating actions, " <>
+                "and continue using the available evidence.",
+              []
+            )
 
-        # The probe has no new durable run yet. Keep the source identity until
-        # the public continuation decision supplies the actual target.
-        %{item | turn_id: source, metadata: %{automatic_recovery: true}}
-      end
+          # The probe has no new durable run yet. Keep the source identity until
+          # the public continuation decision supplies the actual target.
+          %{item | turn_id: source, metadata: %{automatic_recovery: true}}
+        end
 
-    item =
-      if is_binary(item.continuation_source) do
-        item
-      else
-        %{item | continuation_source: source, continuation_pending?: true}
-      end
+      item =
+        if is_binary(item.continuation_source) do
+          item
+        else
+          %{item | continuation_source: source, continuation_pending?: true}
+        end
 
-    start_turn(%{state | prompt_queue: queue}, item)
+      start_turn(%{state | prompt_queue: queue}, item)
+    else
+      maybe_start_follow_up(state, :failed)
+    end
   end
 
-  defp after_live_turn(state, outcome), do: maybe_start_follow_up(state, outcome)
+  defp after_live_turn(state, outcome, _opts), do: maybe_start_follow_up(state, outcome)
 
   defp automatic_recovery?(item), do: Map.get(item.metadata, :automatic_recovery, false)
 

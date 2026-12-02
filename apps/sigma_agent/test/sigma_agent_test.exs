@@ -203,7 +203,9 @@ defmodule Sigma.AgentTest do
     end
 
     def handle_call(:async_interaction_state, _from, active_leaf) do
-      {:reply, {:ok, %{}}, active_leaf}
+      {:reply,
+       {:ok, %{entries: [], leaf_id: active_leaf, projection: %{items: [], leaf_id: active_leaf}}},
+       active_leaf}
     end
 
     def handle_call({:put_leaf, active_leaf}, _from, _previous) do
@@ -369,16 +371,20 @@ defmodule Sigma.AgentTest do
     def stream(params) do
       tool_result_count = Enum.count(params.context.messages, &(&1.role == :tool_result))
 
-      content = [
-        %{
-          type: :tool_call,
-          id: "tc_repeat_#{tool_result_count}",
-          name: "mcp__test__fail",
-          arguments: %{"query" => "same"}
-        }
-      ]
+      {content, stop_reason} =
+        if tool_result_count < 5 do
+          {[
+             %{
+               type: :tool_call,
+               id: "tc_repeat_#{tool_result_count}",
+               name: "mcp__test__fail",
+               arguments: %{"query" => "same"}
+             }
+           ], :tool_use}
+        else
+          {[%{type: :text, text: "Stopped retrying failing transport."}], :stop}
+        end
 
-      stop_reason = :tool_use
       msg = ai_msg(content, stop_reason)
       [{:start, msg}, {:done, stop_reason, msg}]
     end
@@ -1031,7 +1037,7 @@ defmodule Sigma.AgentTest do
            end)
   end
 
-  test "Backplane work quota bounds repeated transport failures" do
+  test "Backplane unlimited work retains repeated transport failure accounting without quota failure" do
     model = %{id: "mock-model", api: "mock-api", provider: "mock-provider"}
 
     {:ok, agent} =
@@ -1044,19 +1050,18 @@ defmodule Sigma.AgentTest do
     Sigma.Agent.subscribe(agent)
     assert {:accepted, %{turn_id: turn_id}} = Sigma.Agent.prompt(agent, "Hi")
 
-    assert_receive {:turn_error, %Sigma.Ai.ProviderError{message: error}}, 10_000
-    assert error =~ "budget quota exceeded"
-    assert_receive {:agent_end, messages}, 5_000
+    assert_receive {:agent_end, messages}, 10_000
     failures = Enum.filter(messages, &(&1.role == :tool_result))
-    assert length(failures) > 3
+    assert length(failures) == 5
     assert Enum.all?(failures, & &1.is_error)
     assert_receive {:tool_execution_end, _, "mcp__test__fail", _, true}
-    assert Sigma.Agent.status(agent).phase == :failed
+    assert Sigma.Agent.status(agent).phase == :completed
 
     store = :sys.get_state(agent).backplane_store
     assert {:ok, %{run: run}} = Sigma.Agent.Backplane.Store.load(store, turn_id)
-    assert run.state == :failed
-    assert run.execution_budget.used == run.execution_budget.quota
+    assert run.state == :completed
+    assert run.execution_budget.quota == :infinity
+    assert run.execution_budget.used > 3
   end
 
   test "tool transcript path uses the provided transcript path" do

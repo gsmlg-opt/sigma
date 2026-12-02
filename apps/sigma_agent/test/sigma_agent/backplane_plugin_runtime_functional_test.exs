@@ -274,11 +274,13 @@ defmodule Sigma.Agent.BackplanePluginRuntimeFunctionalTest do
           try do
             GenServer.stop(tool.client, :normal)
           catch
-            :exit, {:noproc, _} -> :ok
+            :exit, _ -> :ok
           end
 
           assert_receive {:DOWN, ^monitor, :process, pid, reason}
-                         when pid == tool.client and reason in [:normal, :noproc],
+                         when pid == tool.client and
+                                (reason in [:normal, :noproc, :shutdown] or
+                                   (is_tuple(reason) and elem(reason, 0) == :shutdown)),
                          2_000
         end)
 

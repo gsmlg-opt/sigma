@@ -186,23 +186,24 @@ defmodule Sigma.Agent.BackplaneGoalLifecycleFunctionalTest do
   test "a stopped native session moves its indexed Runtime snapshots with its Goal", c do
     stop_session!(c)
 
-    runtime =
-      Path.wildcard(Path.join(c.path <> ".runtime", "*"))
-      |> Map.new(&{Path.basename(&1), File.read!(&1)})
+    runtime = snapshot_runtime_files(c.path <> ".runtime")
 
     assert {:ok, %{session_id: "renamed"}} =
              Runtime.rename_session(c.repo, "source", "renamed", c.sessions)
 
     target = Path.join(c.sessions, "renamed.jsonl")
-
-    moved =
-      Path.wildcard(Path.join(target <> ".runtime", "*"))
-      |> Map.new(&{Path.basename(&1), File.read!(&1)})
+    moved = snapshot_runtime_files(target <> ".runtime")
 
     assert moved == runtime
     refute File.exists?(c.path <> ".runtime")
     agent = assert_goal!(c, "renamed", target, c.goal)
     assert_native_goal!(agent, c.goal)
+  end
+
+  defp snapshot_runtime_files(root) do
+    Path.wildcard(Path.join(root, "**/*"))
+    |> Enum.filter(&File.regular?/1)
+    |> Map.new(&{Path.relative_to(&1, root), File.read!(&1)})
   end
 
   test "failed file mutation reopens the exact source Goal and preserves its records", c do

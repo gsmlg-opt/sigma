@@ -212,6 +212,9 @@ defmodule Sigma.Agent.BackplaneMemoryIntegrationTest do
     assert_receive {:turn_error, %{message: message}}, 8_000
     assert message =~ ":unknown_outcome"
     assert_receive {:agent_end, _}, 8_000
+    assert_receive {:recovery_started, _}, 5_000
+    {recovery_provider, _} = provider!()
+    finish!(recovery_provider)
     refute File.exists?(Path.join(ctx.memory_root, "extensions/ad_hoc/notes/" <> second))
     prompt!(agent, "Read after writer restart")
     {provider, _} = provider!()

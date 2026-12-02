@@ -5196,6 +5196,19 @@ defmodule Sigma.Web.SessionLive do
     )
   end
 
+  defp update_terminal_catalog_dimensions(socket, terminal_id, dimensions) do
+    catalog = socket.assigns.terminal_catalog
+
+    entries =
+      Enum.map(Map.get(catalog, :entries, []), fn entry ->
+        if Map.get(entry, :terminal_id) == terminal_id,
+          do: Map.put(entry, :dimensions, dimensions),
+          else: entry
+      end)
+
+    assign(socket, :terminal_catalog, Map.put(catalog, :entries, entries))
+  end
+
   defp control_attachment(attachment, control) do
     %{attachment | controller?: control.controller, control_epoch: control.control_epoch}
   end
@@ -5249,9 +5262,11 @@ defmodule Sigma.Web.SessionLive do
 
         socket =
           if attachment.dimensions != {columns, rows} do
-            update_terminal_attachment(socket, attachment.terminal_id, fn current ->
+            socket
+            |> update_terminal_attachment(attachment.terminal_id, fn current ->
               %{current | dimensions: {columns, rows}}
             end)
+            |> update_terminal_catalog_dimensions(attachment.terminal_id, {columns, rows})
           else
             socket
           end

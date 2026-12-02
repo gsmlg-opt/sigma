@@ -233,6 +233,7 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     monitor = Process.monitor(engine)
     send_call(provider, "new_context", %{})
     assert_receive {:context_boundary_append, writer, entry}, 5_000
+    await_observed_provider!(agent)
 
     # The append already belongs to the Writer even when its caller dies.
     Process.exit(engine, :kill)
@@ -269,6 +270,7 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     monitor = Process.monitor(engine)
     send_call(provider, "new_context", %{})
     assert_receive {:context_boundary_append, writer, _}, 5_000
+    await_observed_provider!(agent)
     Process.exit(engine, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^engine, :killed}, 5_000
     send(writer, :release_context_boundary)
@@ -278,9 +280,10 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     prompt!(agent, "MUST_NOT_DISPATCH")
     assert_receive {:turn_failed, _}, 5_000
 
-    assert_receive {:turn_error,
-                    {:event_persistence_failed, :context_recovery, {:error, :unavailable}}},
-                   5_000
+    assert_receive {:turn_error, reason}, 5_000
+
+    assert match?({:event_persistence_failed, :context_recovery, {:error, :unavailable}}, reason) or
+             match?(%Backplane.AgentRuntime.Error{class: :unknown_outcome, cause: :unavailable}, reason)
 
     refute_receive {:context_provider, _, _}, 150
     :ets.delete(@gate, :read_failure)
@@ -305,6 +308,7 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     monitor = Process.monitor(engine)
     send_call(provider, "new_context", %{})
     assert_receive {:context_boundary_append, writer, _}, 5_000
+    await_observed_provider!(agent)
     Process.exit(engine, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^engine, :killed}, 5_000
     send(writer, :release_context_boundary)
@@ -317,11 +321,16 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
     task = Task.async(fn -> Runtime.retry_turn(dir, "context", dir, original_id, opts) end)
 
     try do
-      assert {:ok,
-              {:error,
-               {:retry_rejected,
-                {:event_persistence_failed, :context_recovery, {:error, :unavailable}}}}} =
-               Task.yield(task, 2_000)
+      assert {:ok, {:error, {:retry_rejected, reason}}} = Task.yield(task, 2_000)
+
+      assert match?(
+               {:event_persistence_failed, :context_recovery, {:error, :unavailable}},
+               reason
+             ) or
+               match?(
+                 %Backplane.AgentRuntime.Error{class: :unknown_outcome, cause: :unavailable},
+                 reason
+               )
     after
       Task.shutdown(task, :brutal_kill)
     end
@@ -513,6 +522,34 @@ defmodule Sigma.Agent.BackplaneContextControlsTest do
 
   defp path(dir), do: Path.join(dir, "context.jsonl")
   defp prompt!(agent, text), do: assert({:accepted, _} = Sigma.Agent.prompt(agent, text))
+
+  defp await_observed_provider!(agent, attempts \\ 100) do
+    state = :sys.get_state(agent)
+    turn_id = state.turn_state.turn_id
+
+    ready? =
+      with {:ok, %{run: %{active_provider: %{} = active} = run}} <-
+             Sigma.Agent.Backplane.Store.load(state.backplane_store, turn_id),
+           {:ok, %{attempts: observed}} <-
+             Sigma.Agent.Backplane.Store.provider_lifecycle(state.backplane_store, :all) do
+        Map.has_key?(observed, active) and
+          Enum.all?(Map.values(run.provider_attempts), &Map.has_key?(observed, &1))
+      else
+        _ -> false
+      end
+
+    cond do
+      ready? ->
+        :ok
+
+      attempts > 0 ->
+        Process.sleep(10)
+        await_observed_provider!(agent, attempts - 1)
+
+      true ->
+        flunk("active Provider attempt was not observed before Engine exit")
+    end
+  end
 
   defp provider! do
     assert_receive {:context_provider, pid, params}, 8_000

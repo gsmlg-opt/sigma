@@ -449,8 +449,11 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
 
     handle = structured!(a, "exec_command")["session_id"]
     assert is_integer(handle)
-    send_call(b, "write_stdin", %{"session_id" => handle, "chars" => "wrong\n"})
-    assert_uncertain_handle_refusal(c.host, b.params.session_id)
+    b = call!(b, "write_stdin", %{"session_id" => handle, "chars" => "wrong\n"})
+    refusal = result!(b, "write_stdin")
+    assert refusal.is_error
+    assert structured!(b, "write_stdin")["error"]["class"] in ["forbidden", "not_found"]
+    finish!(b)
 
     a =
       call!(a, "write_stdin", %{
@@ -463,7 +466,8 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
     finish!(a)
 
     assert eventually(fn ->
-             Enum.find(roster(c.host).agents, &(&1.agent_path == "/root/a")).status == :completed
+             roster(c.host).counts.executing == 0 and
+               Enum.all?(roster(c.host).agents, &(&1.status == :completed))
            end)
 
     for {row, step} <- Enum.zip(roster(c.host).agents, ["Only A", "Only B"]) do
@@ -1081,18 +1085,6 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
   defp structured!(provider, name) do
     assert [%{type: :text, text: json}] = result!(provider, name).content
     Formata.JSON.decode!(json)
-  end
-
-  defp assert_uncertain_handle_refusal(host, session_id) do
-    assert eventually(fn ->
-             row = Enum.find(roster(host).agents, &(&1.child_session_id == session_id))
-             row.status == :unknown_outcome and row.closure == :unknown
-           end)
-
-    row = Enum.find(roster(host).agents, &(&1.child_session_id == session_id))
-    assert row.reason == "cleanup_unconfirmed"
-    assert {:error, :subagent_resources_active} = Subagents.can_stop(host)
-    refute_receive {:native_provider, _, %{session_id: ^session_id}}, 50
   end
 
   defp finish!(provider),

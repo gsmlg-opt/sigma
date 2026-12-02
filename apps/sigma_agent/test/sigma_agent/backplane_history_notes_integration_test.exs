@@ -284,8 +284,11 @@ defmodule Sigma.Agent.BackplaneHistoryNotesIntegrationTest do
     source = Enum.find(sources.children, &(&1.identity.child_session_id == child_id))
     assert source
     assert Process.alive?(source.io)
-    assert :ok = GenServer.stop(source.io, :normal)
+    finish_root!(agent, root)
+    assert {:ok, %{status: :confirmed}} = Subagents.close(host)
     refute Process.alive?(source.io)
+
+    root = prompt!(agent, "Read the retired archivist without starting it")
 
     root =
       call!(
@@ -332,7 +335,7 @@ defmodule Sigma.Agent.BackplaneHistoryNotesIntegrationTest do
   end
 
   @tag timeout: 60_000
-  test "a reused child name selects the newest registered Session before and after cold reconstruction",
+  test "a restored archived child retains history across generation boundaries and cold reconstruction",
        c do
     agent = session!(c)
     host = Runtime.lookup(c.dir, @root, :subagents)
@@ -351,8 +354,6 @@ defmodule Sigma.Agent.BackplaneHistoryNotesIntegrationTest do
     finish!(old_child, "old generation complete")
     assert eventually(fn -> roster(host).counts.stopped == 1 end)
 
-    # The older Session deliberately has the greater incarnation. Registration
-    # order, rather than incarnation, must select the later same-name Session.
     send_call(root, "followup_task", %{
       "target" => "/root/reused",
       "message" => "Advance the old Session incarnation"
@@ -364,78 +365,67 @@ defmodule Sigma.Agent.BackplaneHistoryNotesIntegrationTest do
     finish!(old_child, "old followup complete")
     assert eventually(fn -> roster(host).counts.stopped == 1 end)
     assert [old_row] = roster(host).agents
+    assert old_row.child_session_id == old_id
     finish_root!(agent, root)
     assert {:ok, %{status: :confirmed}} = Subagents.close(host)
 
-    root = prompt!(agent, "Start a new archivist generation with the same name")
+    # ChildArchiveEvidence restores cleanly retired children into the next
+    # generation's manager, preserving archive lookup and blocking name reuse.
+    root = prompt!(agent, "Attempt to reuse the archived child name")
 
     send_call(root, "spawn_agent", %{
       "task_name" => "reused",
-      "message" => "new generation archive marker",
+      "message" => "duplicate generation archive marker",
       "fork_turns" => "none"
     })
 
-    new_child = provider!(:child)
-    new_id = new_child.params.session_id
-    refute new_id == old_id
     root = provider!(@root)
-    result!(root, "spawn_agent")
-    new_row = Enum.find(roster(host).agents, &(&1.child_session_id == new_id))
-    assert new_row
-    assert old_row.incarnation > new_row.incarnation
 
-    new_child = call!(new_child, "history::list_items", %{"role" => "user"})
-    current = structured!(new_child, "history::list_items")
-    assert current["agent_name"] == "/root/reused"
-    assert [new_item] = current["items"]
-    assert new_item["truncated_content"] =~ "new generation archive marker"
-    refute new_item["truncated_content"] =~ "old generation archive marker"
-    new_child = call!(new_child, "history::read_item", item_arguments(new_item))
-    new_read = structured!(new_child, "history::read_item")
-    assert new_read["content"] =~ "new generation archive marker"
-    refute new_read["content"] =~ "old generation archive marker"
+    rejection =
+      root.params.context.messages
+      |> Enum.reverse()
+      |> Enum.find(&(Map.get(&1, :tool_name) == "spawn_agent"))
+    assert rejection.is_error
+    assert inspect(rejection.content) =~ "task_name is already in use"
 
     root =
       call!(root, "history::search_contents", %{
         "agent_name" => "reused",
         "role" => "user",
-        "query" => "generation archive marker"
+        "query" => "old generation archive marker"
       })
 
-    assert structured!(root, "history::search_contents")["items"] == [new_item]
+    assert [old_item] = structured!(root, "history::search_contents")["items"]
 
     root =
-      call!(root, "history::read_item", Map.put(item_arguments(new_item), "agent_name", "reused"))
+      call!(root, "history::read_item", Map.put(item_arguments(old_item), "agent_name", "reused"))
 
-    assert structured!(root, "history::read_item") == new_read
-    finish!(new_child, "new generation complete")
+    old_read = structured!(root, "history::read_item")
+    assert old_read["content"] =~ "old generation archive marker"
     assert eventually(fn -> roster(host).counts.executing == 0 end)
     finish_root!(agent, root)
     stop_repository(c.dir)
 
     restored = session!(c)
     cold_host = Runtime.lookup(c.dir, @root, :subagents)
-    root = prompt!(restored, "Read the newest reused-name archive")
+    root = prompt!(restored, "Read the archived reused-name child after restart")
 
     root =
       call!(root, "history::search_contents", %{
         "agent_name" => "reused",
         "role" => "user",
-        "query" => "generation archive marker"
+        "query" => "old generation archive marker"
       })
 
-    assert structured!(root, "history::search_contents")["items"] == [new_item]
+    assert structured!(root, "history::search_contents")["items"] == [old_item]
 
     root =
-      call!(root, "history::read_item", Map.put(item_arguments(new_item), "agent_name", "reused"))
+      call!(root, "history::read_item", Map.put(item_arguments(old_item), "agent_name", "reused"))
 
-    assert structured!(root, "history::read_item") == new_read
-
-    assert Enum.sort(Enum.map(roster(cold_host).agents, & &1.child_session_id)) ==
-             Enum.sort([old_id, new_id])
-
+    assert structured!(root, "history::read_item") == old_read
+    assert [cold_row] = roster(cold_host).agents
+    assert cold_row.child_session_id == old_id
     refute_receive {:archive_provider, _, %{session_id: ^old_id}}, 50
-    refute_receive {:archive_provider, _, %{session_id: ^new_id}}, 50
     finish_root!(restored, root)
   end
 

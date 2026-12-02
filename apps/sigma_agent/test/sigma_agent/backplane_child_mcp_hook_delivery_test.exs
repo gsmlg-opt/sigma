@@ -195,7 +195,8 @@ defmodule Sigma.Agent.BackplaneChildMcpHookDeliveryTest do
            type: :tool_call,
            id: "outer-deno-call",
            name: "exec",
-           arguments: "return await tools.mcp__vault__fetch_item({key:'nested'});"
+           arguments: "return await tools.mcp__vault__fetch_item({key:'nested'});",
+           input_kind: :custom
          }
        ]}
     )

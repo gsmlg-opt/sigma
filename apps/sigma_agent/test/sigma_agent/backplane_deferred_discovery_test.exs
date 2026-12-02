@@ -316,11 +316,15 @@ defmodule Sigma.Agent.BackplaneDeferredDiscoveryTest do
     {provider, _} = call!(agent, provider, "tool_search", %{"query" => "encrypted credential"})
     send(provider, {:discovery_response, [tool_call(@tool, %{"key" => "blocked"})]})
     await_remote_call!(c.log, "blocked")
-    assert {:cancelling, _} = Sigma.Agent.cancel(agent)
+    assert {:cancelling, cancelled_turn_id} = Sigma.Agent.cancel(agent)
     assert_receive {:agent_end, _}, 8_000
     File.write!(c.log <> ".release", "release")
 
-    prompt!(agent)
+    assert {:accepted, _} =
+             Sigma.Agent.prompt(agent, "discover credentials",
+               continuation_source: cancelled_turn_id
+             )
+
     {provider, initial} = provider!()
     refute @tool in names(initial)
     {provider, _} = call!(agent, provider, "tool_search", %{"query" => "encrypted credential"})

@@ -14,6 +14,45 @@ defmodule Sigma.Agent.Backplane.RootContinuation do
     Store
   }
 
+  @doc """
+  Returns true when a failed root turn has durable evidence eligible for
+  automatic continuation (active isolated provider or interrupted tool intent).
+  """
+  def automatic_eligible?(state, source_run_id, opts \\ [])
+
+  def automatic_eligible?(%{backplane_store: nil}, _source_run_id, _opts), do: false
+  def automatic_eligible?(%{goal_integration: nil}, _source_run_id, _opts), do: false
+
+  def automatic_eligible?(state, source_run_id, opts) when is_binary(source_run_id) do
+    if Keyword.get(opts, :exit_reason) not in [nil, :normal] do
+      false
+    else
+      case Store.load(state.backplane_store, source_run_id) do
+        {:ok, %{run: run}} ->
+          if run.state == :running and is_map(run.active_provider) do
+            true
+          else
+            with {:ok, scope} <- GoalCoordinator.identity(state.goal_integration.coordinator),
+                 {:ok, identities} <- GoalRuns.list(scope.root, scope.thread_id),
+                 identity when not is_nil(identity) <-
+                   Enum.find(identities, &(&1.run_id == source_run_id)) do
+              RunRecovery.missing_tool_result?(run, identity) or
+                RunRecovery.interrupted_tool_intent?(run, identity)
+            else
+              _ -> false
+            end
+          end
+
+        {:error, _} ->
+          false
+      end
+    end
+  catch
+    :exit, _ -> false
+  end
+
+  def automatic_eligible?(_state, _source_run_id, _opts), do: false
+
   def prepare(state, source_run_id, on_started \\ fn _ -> :ok end) do
     with {:ok, scope} <- GoalCoordinator.identity(state.goal_integration.coordinator),
          {:ok, identities} <- GoalRuns.list(scope.root, scope.thread_id) do
