@@ -20,8 +20,12 @@ defmodule Sigma.Session.Titles do
     }
   end
 
-  def subscribe(directory) do
-    Registry.register(Sigma.Session.TitleRegistry, Path.expand(directory), nil)
+  def subscribe(directory, opts \\ []) do
+    Registry.register(
+      Sigma.Session.TitleRegistry,
+      Path.expand(directory),
+      Keyword.get(opts, :initialization, false)
+    )
   end
 
   def read(directory, id) do
@@ -62,7 +66,8 @@ defmodule Sigma.Session.Titles do
   @doc false
   def manual_inside(directory, id, title, updates, opts) when is_binary(title) do
     with {:ok, metadata} <- read_for_manual(directory, id) do
-      state = metadata["title_state"] || initial_state(metadata["title"], "legacy")
+      previous_state = metadata["title_state"]
+      state = previous_state || initial_state(metadata["title"], "legacy")
       state = state |> Map.put("source", "manual") |> advance() |> cancel_generation()
       updates = updates |> Map.new(fn {key, value} -> {to_string(key), value} end)
       updates = Map.merge(updates, %{"title" => title, "title_state" => state})
@@ -70,7 +75,7 @@ defmodule Sigma.Session.Titles do
       with :ok <- SessionFiles.update_metadata_inside(directory, id, updates, opts) do
         cancel(directory, id)
         cancel_owner(state)
-        publish(directory, id, Map.merge(metadata, updates))
+        publish(directory, id, Map.merge(metadata, updates), is_nil(previous_state))
         :ok
       end
     end
@@ -332,15 +337,23 @@ defmodule Sigma.Session.Titles do
   defp cancel(directory, id),
     do: GenServer.cast(Sigma.Session.Titles.Coordinator, {:cancel, Path.expand(directory), id})
 
-  defp publish(directory, id, metadata) do
+  defp publish(directory, id, metadata, initialized? \\ false) do
+    directory = Path.expand(directory)
+
     payload =
       Map.merge(public(metadata), %{
         "sessionId" => id,
-        "sessionsDirectory" => Path.expand(directory)
+        "sessionsDirectory" => directory
       })
 
-    Registry.dispatch(Sigma.Session.TitleRegistry, Path.expand(directory), fn subscribers ->
-      Enum.each(subscribers, fn {pid, _} -> send(pid, {:session_title_updated, payload}) end)
+    Registry.dispatch(Sigma.Session.TitleRegistry, directory, fn subscribers ->
+      Enum.each(subscribers, fn {pid, notify_initialization?} ->
+        if initialized? and notify_initialization? do
+          send(pid, {:session_title_initialized, directory, id, payload["titleIncarnation"]})
+        end
+
+        send(pid, {:session_title_updated, payload})
+      end)
     end)
   end
 end

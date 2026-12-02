@@ -3,6 +3,7 @@ defmodule Sigma.Agent.PublicRuntimeTest do
 
   alias Sigma.Agent.PublicRuntime
   alias Sigma.Protocol.{Codec, Envelope}
+  alias Sigma.Session.{SessionFiles, Titles}
 
   test "runtime snapshot projection exposes bounded public state" do
     snapshot = %{
@@ -225,7 +226,11 @@ defmodule Sigma.Agent.PublicRuntimeTest do
     refute Map.has_key?(changed, "sessionsDirectory")
 
     [{relay, _}] = Registry.lookup(Sigma.Agent.ProtocolSubscriptionRegistry, capable_id)
-    send(relay, {:session_title_updated, Map.put(changed, "titleRevision", 0)})
+
+    stale =
+      Map.merge(changed, %{"sessionsDirectory" => context.sessions_dir, "titleRevision" => 0})
+
+    send(relay, {:session_title_updated, stale})
 
     assert {:ok, legacy_status} =
              execute!(
@@ -266,6 +271,158 @@ defmodule Sigma.Agent.PublicRuntimeTest do
 
     assert resumed.payload["title"] == "Shared title"
     assert resumed.payload["titleRevision"] == 1
+  end
+
+  test "legacy title subscriptions accept the first durable rename and reject stale events",
+       context do
+    id = "legacy-title"
+    directory = context.sessions_dir
+    listener = enable_title_service!(context.repo)
+    runtime_context = create_session!(context, id, provider: ScriptedProvider)
+    assert {:ok, meta_path} = SessionFiles.meta_path(directory, id)
+    legacy_metadata = %{"cwd" => context.repo, "title" => "Legacy name"}
+    legacy_bytes = Formata.JSON.encode!(legacy_metadata)
+    File.write!(meta_path, legacy_bytes)
+
+    writer = Sigma.Agent.Runtime.lookup(context.repo, id, :writer)
+    old_message = Sigma.Agent.Message.user("legacy-user", "An existing conversation")
+    assert {:ok, _} = Sigma.Session.Writer.append(writer, {:message_end, old_message})
+
+    capable = %{
+      "requiredCapabilities" => [
+        "session_titles.v1",
+        "subscription.cursor.v1",
+        "subscription.resync.v1"
+      ]
+    }
+
+    assert {:ok, %{payload: attached}} =
+             execute!("subscription.attach", id, capable, runtime_context)
+
+    assert %{
+             "title" => "Legacy name",
+             "titleSource" => "legacy",
+             "titleIncarnation" => nil,
+             "titleRevision" => 0,
+             "subscriptionId" => capability_id
+           } = attached
+
+    legacy = %{"requiredCapabilities" => ["subscription.cursor.v1"]}
+
+    assert {:ok, %{payload: %{"subscriptionId" => legacy_id} = legacy_snapshot}} =
+             execute!("subscription.attach", id, legacy, runtime_context)
+
+    refute Map.has_key?(legacy_snapshot, "title")
+
+    [{relay, _}] = Registry.lookup(Sigma.Agent.ProtocolSubscriptionRegistry, capability_id)
+    status = Map.put(capable, "subscriptionId", capability_id)
+
+    forged = %{
+      "sessionId" => id,
+      "sessionsDirectory" => directory,
+      "title" => "Uncommitted title",
+      "titleSource" => "manual",
+      "titleIncarnation" => Titles.uuid(),
+      "titleRevision" => 99
+    }
+
+    invalid_initialization =
+      {:session_title_initialized, directory, id, forged["titleIncarnation"]}
+
+    send(relay, invalid_initialization)
+    send(relay, {:session_title_updated, forged})
+    assert %{title_watermark: {nil, 0}, cursor: 0} = :sys.get_state(relay, 2_000)
+    refute_received {:sigma_protocol, ^capability_id, %{type: "session.title.changed"}}
+
+    assert {:ok, %{payload: %{"title" => "Legacy name", "titleRevision" => 0, "cursor" => 0}}} =
+             execute!("session.status", id, status, runtime_context)
+
+    assert {:ok, ^legacy_metadata} = Titles.read(directory, id)
+    refute Titles.eligible?(legacy_metadata)
+    assert File.read!(meta_path) == legacy_bytes
+    assert :gen_tcp.accept(listener, 100) == {:error, :timeout}
+    assert {:ok, _} = Titles.subscribe(directory)
+
+    :ok = :sys.suspend(relay, 2_000)
+
+    try do
+      send(relay, invalid_initialization)
+      assert :ok = Titles.set_manual(directory, id, "First manual title")
+      assert :ok = Titles.set_manual(directory, id, "Second manual title")
+
+      assert {:ok, %{"title" => "Second manual title", "title_state" => %{"revision" => 2}}} =
+               Titles.read(directory, id)
+    after
+      :ok = :sys.resume(relay, 2_000)
+    end
+
+    assert_receive {:sigma_protocol, ^capability_id,
+                    %{
+                      type: "session.title.changed",
+                      payload: %{
+                        "title" => "First manual title",
+                        "titleSource" => "manual",
+                        "titleIncarnation" => incarnation,
+                        "titleRevision" => 1,
+                        "cursor" => 1
+                      }
+                    }},
+                   2_000
+
+    assert is_binary(incarnation)
+
+    assert_receive {:sigma_protocol, ^capability_id,
+                    %{
+                      type: "session.title.changed",
+                      payload: %{
+                        "title" => "Second manual title",
+                        "titleSource" => "manual",
+                        "titleIncarnation" => ^incarnation,
+                        "titleRevision" => 2,
+                        "cursor" => 2
+                      }
+                    }},
+                   2_000
+
+    assert_received {:session_title_updated, %{"titleRevision" => 1}}
+    assert_received {:session_title_updated, %{"titleRevision" => 2}}
+    refute_received {:session_title_initialized, ^directory, ^id, _}
+
+    send(relay, {:session_title_updated, forged})
+    send(relay, {:session_title_updated, %{forged | "titleIncarnation" => nil}})
+
+    for revision <- [1, 2, "invalid"] do
+      stale = %{forged | "titleIncarnation" => incarnation, "titleRevision" => revision}
+      send(relay, {:session_title_updated, stale})
+    end
+
+    assert %{title_watermark: {^incarnation, 2}, cursor: 2} = :sys.get_state(relay, 2_000)
+    refute_received {:sigma_protocol, ^capability_id, %{type: "session.title.changed"}}
+
+    assert {:ok,
+            %{payload: %{"title" => "Second manual title", "titleRevision" => 2, "cursor" => 2}}} =
+             execute!("session.status", id, status, runtime_context)
+
+    [{legacy_relay, _}] = Registry.lookup(Sigma.Agent.ProtocolSubscriptionRegistry, legacy_id)
+    assert {:ok, metadata} = Titles.read(directory, id)
+    published = Map.merge(forged, Titles.public(metadata))
+    send(legacy_relay, {:session_title_initialized, directory, id, incarnation})
+    send(legacy_relay, {:session_title_updated, published})
+
+    assert %{title_watermark: nil, cursor: 0} = :sys.get_state(legacy_relay, 2_000)
+    refute_received {:sigma_protocol, ^legacy_id, %{type: "session.title.changed"}}
+
+    assert {:ok, %{payload: %{"cursor" => 0} = legacy_snapshot}} =
+             execute!(
+               "session.status",
+               id,
+               Map.put(legacy, "subscriptionId", legacy_id),
+               runtime_context
+             )
+
+    refute Map.has_key?(legacy_snapshot, "title")
+    assert :gen_tcp.accept(listener, 100) == {:error, :timeout}
+    :ok = :gen_tcp.close(listener)
   end
 
   test "drives a complete turn through the direct protocol API for two ordered subscribers",
@@ -1194,6 +1351,41 @@ defmodule Sigma.Agent.PublicRuntimeTest do
   defp execute!(type, session_id, payload, runtime_context) do
     assert {:ok, command} = Envelope.command(type, session_id, payload)
     PublicRuntime.execute(command, runtime_context)
+  end
+
+  defp enable_title_service!(directory) do
+    previous = Application.fetch_env(:sigma_session, :agent_dir)
+    Application.put_env(:sigma_session, :agent_dir, directory)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, path} -> Application.put_env(:sigma_session, :agent_dir, path)
+        :error -> Application.delete_env(:sigma_session, :agent_dir)
+      end
+    end)
+
+    {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, active: false)
+    {:ok, port} = :inet.port(listener)
+    origin = "http://127.0.0.1:#{port}"
+
+    models = %{
+      "providers" => %{
+        "test-titles" => %{
+          "kind" => "backplane",
+          "serviceOrigin" => origin,
+          "credential_id" => ""
+        }
+      }
+    }
+
+    settings = %{"sessionTitles" => %{"enabled" => true, "provider_id" => "test-titles"}}
+
+    File.write!(Path.join(directory, "models.json"), Formata.JSON.encode!(models))
+    File.write!(Path.join(directory, "settings.json"), Formata.JSON.encode!(settings))
+
+    assert {:ok, %{url: url}} = Sigma.Session.Providers.resolve_service("test-titles", :titles)
+    assert url == origin <> "/api/llm/titles"
+    listener
   end
 
   defp create_session!(context, session_id, session_opts) do

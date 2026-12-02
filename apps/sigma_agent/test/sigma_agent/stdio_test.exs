@@ -78,30 +78,32 @@ defmodule Sigma.Agent.StdioTest do
       command!("prompt.submit", id, %{"content" => "Show the title event"})
     ]
 
-    input_text =
-      Enum.map_join(commands, "\n", fn command -> Codec.encode(command) |> elem(1) end) <> "\n"
-
-    {:ok, input} = StringIO.open(input_text)
-    {:ok, output} = StringIO.open("")
-
     runtime = %{
       repo_path: context.repo,
       sessions_dir: context.sessions_dir,
       session_opts: [
         model: %{id: "mock-model", api: "mock-api", provider: "mock-provider"},
         provider: TitleStdioProvider,
+        hook_specs: [],
         options: [title_directory: context.sessions_dir, title_session: id]
       ],
-      stdio_linger_ms: 500
+      stdio_linger_ms: 0
     }
 
-    assert :ok = Stdio.run(input, output, runtime)
-    {_, output_text} = StringIO.contents(output)
+    device = self()
+    stdio = Task.async(fn -> Stdio.run(device, device, runtime) end)
 
-    events =
-      output_text
-      |> String.split("\n", trim: true)
-      |> Enum.map(fn line -> Codec.decode(line) |> elem(1) end)
+    for command <- commands do
+      assert_receive {:io_request, reader, ref, {:get_line, _, _}}, 5_000
+      assert {:ok, encoded} = Codec.encode(command)
+      send(reader, {:io_reply, ref, encoded <> "\n"})
+    end
+
+    # Keep stdin open until the adapter has actually written the terminal event.
+    events = read_stdio_turn([])
+    assert_receive {:io_request, reader, ref, {:get_line, _, _}}, 5_000
+    send(reader, {:io_reply, ref, :eof})
+    assert :ok = Task.await(stdio, 5_000)
 
     assert Enum.any?(
              events,
@@ -293,5 +295,16 @@ defmodule Sigma.Agent.StdioTest do
   defp command!(type, session_id, payload \\ %{}) do
     {:ok, command} = Envelope.command(type, session_id, payload)
     command
+  end
+
+  defp read_stdio_turn(events) do
+    assert_receive {:io_request, writer, ref, {:put_chars, _encoding, line}}, 5_000
+    send(writer, {:io_reply, ref, :ok})
+    assert {:ok, event} = Codec.decode(line)
+    events = [event | events]
+
+    if event.type in ["turn.completed", "turn.failed", "turn.cancelled"],
+      do: Enum.reverse(events),
+      else: read_stdio_turn(events)
   end
 end

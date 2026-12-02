@@ -118,12 +118,14 @@ defmodule Sigma.Agent.ProtocolSubscription do
     subscription_id = Keyword.fetch!(opts, :subscription_id)
     sink = Keyword.fetch!(opts, :sink)
     agent = Keyword.fetch!(opts, :agent)
+    capabilities = Keyword.fetch!(opts, :capabilities)
+    title_directory = if opts[:title_directory], do: Path.expand(opts[:title_directory])
 
     {:ok, _owner} =
       Registry.register(Sigma.Agent.ProtocolSubscriptionRegistry, subscription_id, sink)
 
-    if "session_titles.v1" in Keyword.fetch!(opts, :capabilities) and opts[:title_directory] do
-      apply(Sigma.Session.Titles, :subscribe, [opts[:title_directory]])
+    if "session_titles.v1" in capabilities and title_directory do
+      apply(Sigma.Session.Titles, :subscribe, [title_directory, [initialization: true]])
     end
 
     snapshot = Sigma.Agent.subscribe_snapshot(agent)
@@ -137,7 +139,7 @@ defmodule Sigma.Agent.ProtocolSubscription do
        sink: sink,
        sink_monitor_ref: monitor_ref,
        max_sink_queue: Keyword.fetch!(opts, :max_sink_queue),
-       capabilities: Keyword.fetch!(opts, :capabilities),
+       capabilities: capabilities,
        turn_id: snapshot.turn_id,
        snapshot: snapshot,
        ready?: false,
@@ -153,6 +155,7 @@ defmodule Sigma.Agent.ProtocolSubscription do
        last_error: nil,
        dropped: 0,
        cursor: 0,
+       title_directory: title_directory,
        title_watermark: nil,
        resync_required: nil,
        metric_revisions: %{},
@@ -281,14 +284,34 @@ defmodule Sigma.Agent.ProtocolSubscription do
 
   defp seed_snapshot_response(state, _response, _snapshot), do: state
 
-  defp seed_title(state, %{session_title: title}),
-    do: %{state | title_watermark: {title["titleIncarnation"], title["titleRevision"]}}
+  defp seed_title(state, %{session_title: title}) do
+    if "session_titles.v1" in state.capabilities,
+      do: %{state | title_watermark: title_watermark(title)},
+      else: state
+  end
 
   defp seed_title(state, _snapshot), do: state
 
-  defp newer_title?({_incarnation, revision}, nil), do: is_integer(revision)
-  defp newer_title?({incarnation, revision}, {incarnation, previous}), do: revision > previous
-  defp newer_title?(_candidate, _watermark), do: false
+  defp title_watermark(title), do: {title["titleIncarnation"], title["titleRevision"]}
+
+  defp newer_title?(
+         %{
+           "sessionId" => id,
+           "sessionsDirectory" => directory,
+           "title" => text,
+           "titleSource" => source,
+           "titleIncarnation" => incarnation,
+           "titleRevision" => revision
+         },
+         %{session_id: id, title_directory: directory, title_watermark: {incarnation, previous}}
+       )
+       when is_binary(directory) and is_binary(text) and source in ["manual", "auto"] and
+              is_binary(incarnation) and incarnation != "" and is_integer(revision) and
+              revision > 0 and is_integer(previous) do
+    revision > previous
+  end
+
+  defp newer_title?(_title, _state), do: false
 
   defp seed_questions(state, snapshot) do
     if "questions.v1" in state.capabilities and is_map(snapshot) and
@@ -353,20 +376,47 @@ defmodule Sigma.Agent.ProtocolSubscription do
   end
 
   @impl true
+  def handle_info(
+        {:session_title_initialized, directory, id, incarnation},
+        %{ready?: true, title_directory: directory, session_id: id, title_watermark: watermark} =
+          state
+      )
+      when watermark in [nil, {nil, 0}] and is_binary(directory) and is_binary(incarnation) and
+             incarnation != "" do
+    # Bind the identity before the queued title revisions arrive, even if the
+    # durable title has already advanced past the first revision.
+    with true <- "session_titles.v1" in state.capabilities,
+         {:ok,
+          %{
+            "title_state" => %{
+              "incarnation" => ^incarnation,
+              "revision" => revision,
+              "source" => "manual"
+            }
+          }}
+         when is_integer(revision) and revision > 0 <-
+           apply(Sigma.Session.Titles, :read, [directory, id]) do
+      {:noreply, %{state | title_watermark: {incarnation, 0}}}
+    else
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:session_title_initialized, _, _, _}, %{ready?: true} = state),
+    do: {:noreply, state}
+
   def handle_info({:session_title_updated, _title} = message, %{ready?: false} = state) do
     {:noreply, %{state | pending: [message | state.pending]}}
   end
 
   def handle_info({:session_title_updated, title} = raw_event, state) do
-    watermark = {title["titleIncarnation"], title["titleRevision"]}
-
-    if title["sessionId"] == state.session_id and newer_title?(watermark, state.title_watermark) do
-      {event, turn_id} =
-        ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id, state.capabilities)
-
-      {:noreply, deliver(event, %{state | turn_id: turn_id, title_watermark: watermark})}
+    with true <- "session_titles.v1" in state.capabilities and newer_title?(title, state),
+         {%Envelope{} = event, turn_id} <-
+           ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id, state.capabilities) do
+      {:noreply,
+       deliver(event, %{state | turn_id: turn_id, title_watermark: title_watermark(title)})}
     else
-      {:noreply, state}
+      _ -> {:noreply, state}
     end
   end
 
