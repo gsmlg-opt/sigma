@@ -58,6 +58,7 @@ defmodule Sigma.Protocol.CodecTest do
 
   test "publishes the closed protocol capability set" do
     assert Envelope.capabilities() == [
+             "session_titles.v1",
              "metrics.v1",
              "skills.v1",
              "subagents.v1",

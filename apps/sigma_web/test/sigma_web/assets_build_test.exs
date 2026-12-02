@@ -32,13 +32,14 @@ defmodule Sigma.Web.AssetsBuildTest do
     hook_js =
       File.read!(Path.join(@repo_root, "apps/sigma_web/assets/js/hooks/session_terminals.js"))
 
-    assert app_js =~ ~s|import { SessionTerminals } from "./hooks/session_terminals.js"|
+    assert app_js =~
+             ~r/import \{[^}]*\bSessionTerminals\b[^}]*\} from "\.\/hooks\/session_terminals\.js"/
     assert app_js =~ ~r/hooks:\s*\{[^}]*\bSessionTerminals\b/s
     refute app_js =~ "WebShellTerminal"
     assert hook_js =~ "convertEol: false"
     assert hook_js =~ ~s|import { FitAddon } from "@xterm/addon-fit"|
     assert hook_js =~ "terminal.open(host)"
-    assert hook_js =~ "this.resizeObserver.observe(this.el)"
+    assert hook_js =~ "this.resizeObserver?.observe(host)"
     assert hook_js =~ "terminal.loadAddon(fit)"
     assert hook_js =~ "instance.fit.proposeDimensions?.()"
     refute hook_js =~ "instance.fit.fit()"

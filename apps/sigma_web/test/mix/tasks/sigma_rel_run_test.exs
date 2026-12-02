@@ -39,11 +39,11 @@ defmodule Mix.Tasks.SigmaRelRunTest do
     assert output =~ "Usage:"
   end
 
-  test "devenv owns the release as its foreground process" do
+  test "devenv starts Sigma with mix sigma.run" do
     source = File.read!(@devenv_config_path)
 
-    assert source =~ "mix sigma.rel-build"
-    assert source =~ "exec _build/dev/sigma_rel/rel/sigma/bin/sigma start"
+    assert source =~ ~S|exec = "exec mix sigma.run"|
+    assert source =~ ~S|after = ["sigma:mix-tools"]|
     refute source =~ ~S|exec = "mix sigma.rel-run"|
   end
 

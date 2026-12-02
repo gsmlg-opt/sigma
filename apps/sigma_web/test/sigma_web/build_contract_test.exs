@@ -79,8 +79,8 @@ defmodule Sigma.Web.BuildContractTest do
     assert source =~ ~S|ref: ${{ needs.resolve.outputs.source_sha }}|
     assert source =~ ~r/build:\n(?:.*\n){0,8}\s+needs:\n\s+- resolve\n\s+- verify/m
     assert source =~ "verify-release-agent-smoke.exs"
-    assert source =~ ~S|candidate_ref="release-candidate/v${VERSION}"|
-    assert source =~ ~S|"${SOURCE_SHA}:refs/heads/${BRANCH}"|
+    assert source =~ ~S|Commit version ${VERSION} on main before dispatching a release.|
+    assert source =~ ~S|git push origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"|
     refute source =~ "- name: Set release version"
   end
 

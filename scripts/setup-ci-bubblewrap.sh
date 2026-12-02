@@ -8,8 +8,8 @@ if [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_OS:-}" != Linux || "$(uname -m)
   exit 64
 fi
 
-version=0.11.2
-sha256=69abc30005d2186baf7737feacd8da35633b93cf5af38838ecff17c5f8e924f6
+version=0.13.1
+sha256=0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
 archive="bubblewrap-${version}.tar.xz"
 build_root="$(mktemp -d "${RUNNER_TEMP:?}/sigma-bubblewrap.XXXXXXXX")"
 trap 'rm -rf "$build_root"' EXIT
@@ -22,7 +22,7 @@ curl --fail --location --show-error --connect-timeout 10 --max-time 60 --retry 2
 printf '%s  %s\n' "$sha256" "$build_root/$archive" | sha256sum --check --strict
 tar -xJf "$build_root/$archive" -C "$build_root"
 meson setup "$build_root/build" "$build_root/bubblewrap-$version" \
-  --buildtype=release -Dsupport_setuid=false -Dman=disabled -Dtests=false \
+  --buildtype=release -Dc_args=-Wno-error=format-overflow -Dman=disabled -Dtests=false \
   -Dbash_completion=disabled -Dzsh_completion=disabled -Dselinux=disabled
 meson compile -C "$build_root/build"
 sudo install -o root -g root -m 0755 "$build_root/build/bwrap" /usr/local/bin/bwrap
