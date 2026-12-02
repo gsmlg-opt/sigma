@@ -86,9 +86,14 @@ defmodule Sigma.Agent.PluginInstallations do
          do: PluginResources.install_marketplace(host, id, release)
   end
 
+  def list_marketplaces do
+    apply(ConfigManager, :list_plugin_marketplaces, [])
+  end
+
   defp configured_marketplace(url) do
-    config = apply(ConfigManager, :get_plugin_config, [])
-    sources = apply(ConfigManager, :plugin_marketplaces, [config])
+    url = apply(ConfigManager, :normalize_marketplace_url, [url])
+    config = apply(ConfigManager, :get_plugin_config, []) || %{}
+    sources = apply(ConfigManager, :enabled_plugin_marketplaces, [config])
 
     case Enum.find(sources, &(&1["registryUrl"] == url)) do
       nil -> {:error, :marketplace_changed}

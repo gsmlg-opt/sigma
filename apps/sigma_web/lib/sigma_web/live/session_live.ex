@@ -2,8 +2,8 @@ defmodule Sigma.Web.SessionLive do
   use Sigma.Web, :live_view
 
   alias Sigma.Ai.ReasoningEffort
-  alias Sigma.Agent.SessionContext
-  alias Sigma.Agent.Backplane.PlanProjection
+  alias Sigma.Agent.{PluginInventory, SessionContext}
+  alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills}
   alias Sigma.Session.ConfigManager
   alias Sigma.Session.ConfigEvents
   alias Sigma.Session.Models
@@ -4053,7 +4053,10 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp handle_prompt(prompt, socket, delivery) do
-    case SkillExpander.expand(prompt, cwd: socket.assigns.effective_cwd) do
+    case SkillExpander.expand(prompt,
+           cwd: socket.assigns.effective_cwd,
+           plugin_preparer: &PluginInventory.prepare_skill/3
+         ) do
       :not_command ->
         prompt_admission(socket, submit_prompt(socket, prompt, delivery))
 
@@ -5905,7 +5908,28 @@ defmodule Sigma.Web.SessionLive do
         }
       end)
 
-    builtins ++ skills
+    plugin_skills =
+      PluginInventory.skills().skills
+      |> Enum.map(fn skill ->
+        ref = PluginSkills.reference(skill)
+
+        %{
+          kind: "skill",
+          sourceId: skill.source_id,
+          skillId: skill.skill_id,
+          value: "/skill #{ref}",
+          reference: ref,
+          name: skill.name,
+          label: skill.name,
+          description: skill.description,
+          source: "Plugin: #{skill.plugin_name}",
+          manual_only: skill.disable_model_invocation?,
+          argument_hint: skill.argument_hint,
+          status: "available"
+        }
+      end)
+
+    builtins ++ skills ++ plugin_skills
   end
 
   defp read_session_meta(meta_path) do

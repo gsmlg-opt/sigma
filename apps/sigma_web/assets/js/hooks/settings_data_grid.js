@@ -141,6 +141,62 @@ function pluginActions(_, row) {
     h("use", { href: "#plugin-download-icon" })))
 }
 
+function sourceBadge(value, row) {
+  return h("span", {
+    className: row.from_plugin ? "badge badge-sm badge-secondary" : "badge badge-sm badge-ghost",
+  }, value)
+}
+
+function marketplaceOrigin(value, row) {
+  return h("span", {
+    className: row.builtin ? "badge badge-sm badge-primary" : "badge badge-sm badge-ghost",
+  }, value)
+}
+
+function marketplaceEnabled(value, row) {
+  return h("input", {
+    type: "checkbox",
+    role: "switch",
+    className: "switch switch-sm switch-primary skill-grid-switch",
+    checked: value === "Enabled",
+    readOnly: true,
+    title: value,
+    "aria-label": `Enable ${row.url}`,
+    "phx-click": "toggle_marketplace",
+    "phx-target": String(row.target),
+    "phx-value-id": row.id,
+  })
+}
+
+function marketplaceActions(_, row) {
+  if (row.builtin) return null
+
+  const label = "Delete marketplace"
+  return h(Button, {
+    id: `marketplace-delete-${row.id}`,
+    type: "button",
+    size: "sm",
+    shape: "circle",
+    appearance: "ghost",
+    className: "p-0",
+    color: "error",
+    title: label,
+    "aria-label": label,
+    "phx-click": "delete_marketplace",
+    "phx-target": String(row.target),
+    "phx-value-id": row.id,
+  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
+    h("use", { href: "#marketplace-delete-icon" })))
+}
+
+function mcpActions(_, row) {
+  if (row.from_plugin) {
+    return h("span", { className: "text-xs text-on-surface-variant" }, "Managed by plugin")
+  }
+
+  return rowActions(row, "mcp-server", "edit_mcp_server", "confirm_delete_mcp_server")
+}
+
 function skillDescription(value, row) {
   if (!value) return null
 
@@ -173,7 +229,11 @@ export const SettingsDataGrid = createDuskmoonDataGrid({
   renderers: {
     code: (value) => h("code", { className: "break-all text-xs" }, value),
     credentialActions: (_, row) => rowActions(row, "credential", "edit_credential", "confirm_delete_credential"),
-    mcpActions: (_, row) => rowActions(row, "mcp-server", "edit_mcp_server", "confirm_delete_mcp_server"),
+    mcpActions,
+    sourceBadge,
+    marketplaceOrigin,
+    marketplaceEnabled,
+    marketplaceActions,
     skillSelection,
     skillEnabled,
     pluginEnabled,

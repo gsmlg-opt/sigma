@@ -633,7 +633,7 @@ defmodule Sigma.Agent.Backplane.CodexResources do
   end
 
   defp plugin_activation_config(%{plugin_activation_config: :configured}),
-    do: apply(ConfigManager, :get_plugin_config, [])
+    do: apply(ConfigManager, :get_plugin_config, []) || %{}
 
   defp plugin_activation_config(state), do: state.plugin_activation_config
 

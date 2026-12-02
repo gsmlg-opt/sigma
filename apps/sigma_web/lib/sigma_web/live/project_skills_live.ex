@@ -1,6 +1,7 @@
 defmodule Sigma.Web.ProjectSkillsLive do
   use Sigma.Web, :live_view
 
+  alias Sigma.Agent.PluginInventory
   alias Sigma.Session.{RepoManager, Skills}
   alias Sigma.Session.Skills.Facade
   alias Sigma.Web.{SettingsDataGrid, SkillSelection}
@@ -341,11 +342,21 @@ defmodule Sigma.Web.ProjectSkillsLive do
   defp load_skill_results(workdir) do
     %{
       project: Skills.list_repository(workdir),
-      global: Skills.list_global_for_repository(workdir)
+      global: load_skills(workdir, :global)
     }
   end
 
-  defp load_skills(workdir, :global), do: Skills.list_global_for_repository(workdir)
+  defp load_skills(workdir, :global) do
+    global = Skills.list_global_for_repository(workdir)
+    plugin_inventory = PluginInventory.skills()
+
+    %{
+      global
+      | skills: global.skills ++ plugin_inventory.skills,
+        diagnostics: global.diagnostics ++ plugin_inventory.diagnostics
+    }
+  end
+
   defp load_skills(workdir, _tab), do: Skills.list_repository(workdir)
 
   defp count_skills(%{skills: skills}), do: length(skills)
@@ -372,15 +383,19 @@ defmodule Sigma.Web.ProjectSkillsLive do
 
   defp skill_grid_rows(skills, selected_skill_ids) do
     Enum.map(skills, fn skill ->
+      from_plugin? = skill.source == :plugin
+
       %{
         id: SkillSelection.dom_key(skill),
         name: skill.name,
         source_id: skill.source_id,
+        source_label: if(from_plugin?, do: "Plugin: #{skill.plugin_name}", else: skill.source_id),
+        from_plugin: from_plugin?,
         skill_id: skill.skill_id,
         description: skill.description,
         enabled: if(skill.enabled?, do: "Enabled", else: "Disabled"),
         invocation: "Manual",
-        selectable: true,
+        selectable: not from_plugin?,
         selected: MapSet.member?(selected_skill_ids, Skills.identity(skill)),
         search_text: skill_search_text(skill)
       }
@@ -400,7 +415,11 @@ defmodule Sigma.Web.ProjectSkillsLive do
         minWidth: 320,
         renderer: "skillDescription"
       ),
-      SettingsDataGrid.column(:source_id, "Source", width: 200, renderer: "code", wrap: true)
+      SettingsDataGrid.column(:source_label, "Source",
+        width: 200,
+        renderer: "sourceBadge",
+        wrap: true
+      )
     ]
   end
 
@@ -417,10 +436,12 @@ defmodule Sigma.Web.ProjectSkillsLive do
       skill.name,
       skill.description,
       skill.source_id,
+      if(skill.source == :plugin, do: "plugin #{skill.plugin_name}", else: nil),
       if(skill.enabled?, do: "enabled", else: "disabled"),
       "Manual",
       if(!skill.disable_model_invocation?, do: "model")
     ]
+    |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
   end
 

@@ -409,8 +409,16 @@ defmodule Sigma.Agent do
 
     hook_specs =
       case Keyword.fetch(opts, :hook_specs) do
-        {:ok, specs} when is_list(specs) -> specs
-        :error -> Sigma.Coding.Hooks.Discovery.load(cwd)
+        {:ok, specs} when is_list(specs) ->
+          specs
+
+        :error ->
+          plugin_hooks =
+            if Keyword.has_key?(opts, :native_plugins) and is_nil(opts[:native_plugins]),
+              do: [],
+              else: Sigma.Agent.PluginInventory.hook_specs()
+
+          Sigma.Coding.Hooks.Discovery.load(cwd) ++ plugin_hooks
       end
 
     context_snapshot =

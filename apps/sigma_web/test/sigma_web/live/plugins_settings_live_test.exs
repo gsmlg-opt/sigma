@@ -5,14 +5,20 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
   import Sigma.Web.DataGridCase
 
   alias Backplane.PluginProtocol.Archive
-  alias Sigma.Session.{ConfigEvents, ConfigManager}
+  alias Sigma.Agent.Backplane.PluginResources
+  alias Sigma.Agent.PluginInstallations
+  alias Sigma.Session.{ConfigEvents, ConfigManager, RepoManager}
 
   @moduletag :tmp_dir
 
   setup %{tmp_dir: dir} do
     previous = Application.fetch_env(:sigma_session, :agent_dir)
+    previous_builtin = Application.fetch_env(:sigma_session, :builtin_plugin_marketplaces)
+    previous_global_skills = Application.fetch_env(:sigma_session, :global_skills_dir)
     agent_dir = Path.join(dir, "agent")
     Application.put_env(:sigma_session, :agent_dir, agent_dir)
+    Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [])
+    Application.put_env(:sigma_session, :global_skills_dir, Path.join(dir, "global-skills"))
     File.mkdir_p!(agent_dir)
 
     log = Path.join(dir, "http.jsonl")
@@ -71,11 +77,22 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
         {:ok, value} -> Application.put_env(:sigma_session, :agent_dir, value)
         :error -> Application.delete_env(:sigma_session, :agent_dir)
       end
+
+      case previous_builtin do
+        {:ok, value} -> Application.put_env(:sigma_session, :builtin_plugin_marketplaces, value)
+        :error -> Application.delete_env(:sigma_session, :builtin_plugin_marketplaces)
+      end
+
+      case previous_global_skills do
+        {:ok, value} -> Application.put_env(:sigma_session, :global_skills_dir, value)
+        :error -> Application.delete_env(:sigma_session, :global_skills_dir)
+      end
     end)
 
     %{
       dir: dir,
       config: config,
+      base_url: "http://127.0.0.1:#{number}",
       root: root,
       requests: Path.join(root, "requests.json"),
       log: log,
@@ -300,6 +317,283 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     end
   end
 
+  test "built-in Backplane marketplace defaults, disable-only enforcement, and canonical URLs", c do
+    Application.delete_env(:sigma_session, :builtin_plugin_marketplaces)
+    expected_url = "https://marketplace.gsmlg.net/marketplaces/backplane"
+
+    assert ConfigManager.get_plugin_config() == nil
+
+    assert [
+             %{
+               "id" => "backplane",
+               "name" => "Backplane",
+               "registryUrl" => ^expected_url,
+               "builtin" => true,
+               "enabled" => true
+             }
+           ] = ConfigManager.list_plugin_marketplaces()
+
+    assert ConfigManager.normalize_marketplace_url(expected_url <> ".git/") == expected_url
+    assert {:error, :builtin_marketplace} = ConfigManager.delete_plugin_marketplace(expected_url)
+
+    assert :ok = ConfigManager.set_plugin_marketplace_enabled(expected_url <> ".git", false)
+    assert [%{"registryUrl" => ^expected_url, "enabled" => false}] =
+             ConfigManager.list_plugin_marketplaces()
+    assert ConfigManager.enabled_plugin_marketplaces(ConfigManager.get_plugin_config()) == []
+
+    assert :ok = ConfigManager.set_plugin_marketplace_enabled(expected_url, true)
+    assert [%{"registryUrl" => ^expected_url, "enabled" => true}] =
+             ConfigManager.enabled_plugin_marketplaces(ConfigManager.get_plugin_config())
+
+    assert {:error, :marketplace_already_added} =
+             ConfigManager.add_plugin_marketplace(expected_url, "")
+
+    assert File.exists?(c.settings)
+  end
+
+  test "built-in marketplace can be disabled but not deleted alongside multiple custom marketplaces",
+       c do
+    builtin_url = c.base_url <> "/marketplaces/backplane"
+    custom1 = c.base_url <> "/marketplaces/team-one"
+    custom2 = c.base_url <> "/marketplaces/team-two"
+
+    Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [
+      %{
+        "id" => "backplane",
+        "name" => "Backplane",
+        "registryUrl" => builtin_url,
+        "builtin" => true,
+        "enabled" => true
+      }
+    ])
+
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    render_async(view, 5_000)
+
+    for url <- [custom1, custom2] do
+      view
+      |> form("#plugin-marketplace-form", marketplace: %{registryUrl: url})
+      |> render_submit()
+
+      render_async(view, 5_000)
+    end
+
+    rows = grid_rows(view, "plugin-marketplaces-grid")
+    assert Enum.map(rows, & &1["url"]) == [builtin_url, custom1, custom2]
+    assert Enum.map(rows, & &1["origin"]) == ["Built-in", "Custom", "Custom"]
+    assert Enum.map(rows, & &1["enabled"]) == ["Enabled", "Enabled", "Enabled"]
+
+    [builtin_row, custom1_row, custom2_row] = rows
+
+    view
+    |> with_target(to_string(builtin_row["target"]))
+    |> render_click("delete_marketplace", %{"id" => builtin_row["id"]})
+
+    assert has_element?(view, "#marketplace-error", "cannot be deleted")
+
+    assert Enum.map(grid_rows(view, "plugin-marketplaces-grid"), & &1["url"]) ==
+             [builtin_url, custom1, custom2]
+
+    builtin_plugin =
+      Enum.find(
+        grid_rows(view, "marketplace-plugins"),
+        &(&1["marketplace"] == builtin_url)
+      )
+
+    toggle_plugin(view, builtin_plugin)
+    assert {:ok, [%{"registry_url" => ^builtin_url}]} = enabled_plugins()
+
+    view
+    |> with_target(to_string(builtin_row["target"]))
+    |> render_click("toggle_marketplace", %{"id" => builtin_row["id"]})
+
+    render_async(view, 5_000)
+
+    assert [
+             %{"url" => ^builtin_url, "enabled" => "Disabled"},
+             %{"url" => ^custom1, "enabled" => "Enabled"},
+             %{"url" => ^custom2, "enabled" => "Enabled"}
+           ] = grid_rows(view, "plugin-marketplaces-grid")
+
+    assert {:ok, []} = enabled_plugins()
+
+    refute Enum.any?(
+             grid_rows(view, "marketplace-plugins"),
+             &(&1["marketplace"] == builtin_url)
+           )
+
+    view
+    |> with_target(to_string(builtin_row["target"]))
+    |> render_click("toggle_marketplace", %{"id" => builtin_row["id"]})
+
+    render_async(view, 5_000)
+    assert {:ok, [%{"registry_url" => ^builtin_url}]} = enabled_plugins()
+
+    view
+    |> with_target(to_string(custom1_row["target"]))
+    |> render_click("toggle_marketplace", %{"id" => custom1_row["id"]})
+
+    view
+    |> with_target(to_string(custom2_row["target"]))
+    |> render_click("delete_marketplace", %{"id" => custom2_row["id"]})
+
+    render_async(view, 5_000)
+
+    assert [
+             %{"url" => ^builtin_url, "enabled" => "Enabled"},
+             %{"url" => ^custom1, "enabled" => "Disabled"}
+           ] = grid_rows(view, "plugin-marketplaces-grid")
+  end
+
+  test "enabled plugin skills, MCP servers, and hooks are labeled with plugin source across UI pages",
+       c do
+    plugin_files = %{
+      "plugin.json" =>
+        Formata.JSON.encode!(%{
+          "$schema" => "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          "name" => "atlas-tools",
+          "version" => "1.2.0"
+        }),
+      "skills/atlas-review/SKILL.md" =>
+        "---\nname: atlas-review\ndescription: Review changes with Atlas\n---\nRun atlas checks.\n",
+      "mcp.json" =>
+        Formata.JSON.encode!(%{
+          "$schema" => "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+          "mcpServers" => %{
+            "atlas_mcp" => %{
+              "type" => "stdio",
+              "command" => "./bin/server",
+              "args" => ["--port", "0"]
+            }
+          }
+        }),
+      "hooks/hooks.json" =>
+        Formata.JSON.encode!(%{
+          "hooks" => %{
+            "PreToolUse" => [
+              %{
+                "matcher" => "Bash",
+                "hooks" => [
+                  %{
+                    "type" => "command",
+                    "command" => "${PLUGIN_ROOT}/bin/check.sh",
+                    "timeout" => 15
+                  }
+                ]
+              }
+            ]
+          }
+        })
+    }
+
+    assert {:ok, artifact} = Archive.pack(plugin_files)
+    File.write!(Path.join(c.dir, "artifact.tgz"), artifact)
+
+    File.write!(
+      Path.join(c.dir, "release.json"),
+      Formata.JSON.encode!(%{
+        "plugin_id" => "plugin-atlas",
+        "release_id" => "release-atlas",
+        "artifact_digest" => Archive.digest(artifact)
+      })
+    )
+
+    builtin_url = c.base_url <> "/marketplaces/backplane"
+
+    Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [
+      %{
+        "id" => "backplane",
+        "name" => "Backplane",
+        "registryUrl" => builtin_url,
+        "builtin" => true,
+        "enabled" => true
+      }
+    ])
+
+    assert {:ok, _} =
+             PluginInstallations.set_enabled(builtin_url, "plugin-atlas", "release-atlas", true)
+
+    # 1. Settings -> Skills
+    {:ok, skills_view, _} = live(c.conn, "/settings/skills")
+    render_async(skills_view, 5_000)
+
+    assert [
+             %{
+               "name" => "atlas-review",
+               "source_label" => "Plugin: atlas-tools",
+               "from_plugin" => true,
+               "selectable" => false
+             } = skill_row
+           ] = grid_rows(skills_view, "skills-table")
+
+    render_click(skills_view, "preview_skill", %{"key" => skill_row["id"]})
+    preview_html = render_async(skills_view, 5_000)
+    assert preview_html =~ "Plugin: atlas-tools"
+
+    # 2. Project -> Skills (Global tab)
+    workdir = Path.join(c.dir, "repo")
+    File.mkdir_p!(workdir)
+    {:ok, _repo} = RepoManager.add_repo(workdir, name: "Repo")
+    encoded_repo = Base.url_encode64(workdir, padding: false)
+
+    {:ok, project_skills_view, _} = live(c.conn, "/repository/#{encoded_repo}/skills?tab=global")
+
+    assert [
+             %{
+               "name" => "atlas-review",
+               "source_label" => "Plugin: atlas-tools",
+               "from_plugin" => true,
+               "selectable" => false
+             }
+           ] = grid_rows(project_skills_view, "project-skills-table")
+
+    # 3. Settings -> MCP
+    {:ok, _} =
+      ConfigManager.put_mcp_server("user_local", %{
+        "type" => "stdio",
+        "command" => "echo",
+        "args" => ["hi"]
+      })
+
+    {:ok, mcp_view, _} = live(c.conn, "/settings/mcp")
+    render_async(mcp_view, 5_000)
+    mcp_rows = grid_rows(mcp_view, "mcp-servers-table")
+
+    assert Enum.any?(
+             mcp_rows,
+             &(&1["name"] == "user_local" and &1["source_label"] == "User" and
+                 &1["from_plugin"] == false)
+           )
+
+    assert Enum.any?(
+             mcp_rows,
+             &(&1["name"] == "atlas_mcp" and &1["source_label"] == "Plugin: atlas-tools" and
+                 &1["from_plugin"] == true)
+           )
+
+    # 4. Settings -> Hooks
+    {:ok, hooks_view, hooks_html} = live(c.conn, "/settings/hooks")
+    assert hooks_html =~ "1 from plugin"
+    assert has_element?(hooks_view, ~s([data-hook-plugin="atlas-tools"]))
+    assert has_element?(hooks_view, ~s([data-hook-command="${PLUGIN_ROOT}/bin/check.sh"]))
+    refute File.exists?(ConfigManager.hooks_file())
+
+    # 5. Disabling the marketplace removes plugin skills, MCP servers, and hooks
+    assert :ok = ConfigManager.set_plugin_marketplace_enabled(builtin_url, false)
+
+    {:ok, skills_after, _} = live(c.conn, "/settings/skills")
+    render_async(skills_after, 5_000)
+    assert grid_rows(skills_after, "skills-table") == []
+
+    {:ok, mcp_after, _} = live(c.conn, "/settings/mcp")
+    render_async(mcp_after, 5_000)
+    assert [%{"name" => "user_local"}] = grid_rows(mcp_after, "mcp-servers-table")
+
+    {:ok, hooks_after, hooks_after_html} = live(c.conn, "/settings/hooks")
+    refute hooks_after_html =~ "1 from plugin"
+    refute has_element?(hooks_after, ~s([data-hook-plugin="atlas-tools"]))
+  end
+
   defp requests!(c, count) do
     requests =
       Enum.map(1..count, fn index ->
@@ -347,7 +641,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
   end
 
   defp enabled_plugins do
-    Sigma.Agent.Backplane.PluginResources.enabled_installations(ConfigManager.get_plugin_config())
+    PluginResources.enabled_installations(ConfigManager.get_plugin_config() || %{})
   end
 
   defp registry do

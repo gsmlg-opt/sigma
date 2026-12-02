@@ -10,6 +10,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
     {:ok,
      assign(socket,
        sources: nil,
+       enabled_sources: nil,
        catalog_revision: nil,
        catalogs: [],
        loading: false,
@@ -22,15 +23,16 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
   @impl true
   def update(assigns, socket) do
     config = ConfigManager.get_plugin_config()
-    sources = ConfigManager.plugin_marketplaces(config)
+    sources = ConfigManager.plugin_marketplaces(config || %{})
+    enabled_sources = Enum.filter(sources, &(&1["enabled"] != false))
 
     reload? =
       assigns.panel == :plugins and
-        (sources != socket.assigns.sources or
+        (enabled_sources != socket.assigns.enabled_sources or
            assigns.catalog_revision != socket.assigns.catalog_revision)
 
     socket = assign(socket, assigns)
-    socket = assign(socket, config: config, sources: sources)
+    socket = assign(socket, config: config, sources: sources, enabled_sources: enabled_sources)
 
     socket =
       if assigns.panel == :marketplaces do
@@ -55,19 +57,43 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
             url = source["registryUrl"]
             id = source["credentialId"]
             label = if id in [nil, ""], do: "None", else: assigns.credentials[id] || id
-            %{id: url, url: url, credential: label}
+            builtin? = source["builtin"] == true
+
+            %{
+              id: Base.url_encode64(url, padding: false),
+              url: url,
+              origin: if(builtin?, do: "Built-in", else: "Custom"),
+              credential: label,
+              enabled: if(source["enabled"] != false, do: "Enabled", else: "Disabled"),
+              builtin: builtin?,
+              target: assigns.myself.cid
+            }
           end),
         options: [{"", "None"} | Enum.sort_by(assigns.credentials, &elem(&1, 1))],
         columns: [
+          SettingsDataGrid.enum_column(:origin, "Type", ["Built-in", "Custom"],
+            width: 100,
+            renderer: "marketplaceOrigin"
+          ),
           SettingsDataGrid.column(:url, "Marketplace URL", minWidth: 280, renderer: "code"),
-          SettingsDataGrid.column(:credential, "Credential", minWidth: 130)
+          SettingsDataGrid.column(:credential, "Credential", width: 130),
+          SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled"],
+            width: 104,
+            renderer: "marketplaceEnabled"
+          ),
+          SettingsDataGrid.column(:actions, "Actions",
+            width: 86,
+            searchable: false,
+            renderer: "marketplaceActions"
+          )
         ]
       )
 
     ~H"""
     <section id={@id} class="min-w-0 space-y-4">
+      <svg class="hidden" aria-hidden="true"><.dm_mdi id="marketplace-delete-icon" name="delete-outline" width="24" height="24" /></svg>
       <.form for={@form} id="plugin-marketplace-form" phx-target={@myself} phx-submit="save_marketplace" class="flex flex-wrap items-end gap-3">
-        <.dm_input field={@form[:registryUrl]} type="url" label="Marketplace URL" placeholder="https://backplane.example/marketplaces/backplane/sigma" required class="min-w-0 grow" />
+        <.dm_input field={@form[:registryUrl]} type="url" label="Marketplace URL" placeholder="https://marketplace.gsmlg.net/marketplaces/backplane" required class="min-w-0 grow" />
         <.dm_select field={@form[:credentialId]} label="Credential" options={@options} />
         <.dm_btn type="submit" variant="primary">Add marketplace</.dm_btn>
       </.form>
@@ -124,7 +150,10 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
   def handle_event("save_marketplace", %{"marketplace" => fields}, socket) do
     case ConfigManager.add_plugin_marketplace(fields["registryUrl"], fields["credentialId"] || "") do
       :ok ->
-        {:noreply, assign(socket, form: to_form(%{}, as: :marketplace), error: nil)}
+        {:noreply,
+         socket
+         |> reload_sources()
+         |> assign(form: to_form(%{}, as: :marketplace), error: nil)}
 
       {:error, reason} ->
         error =
@@ -134,6 +163,56 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           end
 
         {:noreply, assign(socket, form: to_form(fields, as: :marketplace), error: error)}
+    end
+  end
+
+  def handle_event("toggle_marketplace", %{"id" => id}, socket) do
+    case find_source_by_id(socket.assigns.sources, id) do
+      nil ->
+        {:noreply, socket}
+
+      source ->
+        next_enabled = source["enabled"] == false
+
+        case ConfigManager.set_plugin_marketplace_enabled(source["registryUrl"], next_enabled) do
+          :ok ->
+            {:noreply, socket |> reload_sources() |> assign(:error, nil)}
+
+          {:error, _reason} ->
+            {:noreply, assign(socket, :error, "Marketplace status could not be updated.")}
+        end
+    end
+  end
+
+  def handle_event("delete_marketplace", %{"id" => id}, socket) do
+    case find_source_by_id(socket.assigns.sources, id) do
+      nil ->
+        {:noreply, socket}
+
+      %{"builtin" => true} ->
+        {:noreply,
+         assign(
+           socket,
+           :error,
+           "The built-in Backplane marketplace cannot be deleted. Disable it instead."
+         )}
+
+      source ->
+        case ConfigManager.delete_plugin_marketplace(source["registryUrl"]) do
+          :ok ->
+            {:noreply, socket |> reload_sources() |> assign(:error, nil)}
+
+          {:error, :builtin_marketplace} ->
+            {:noreply,
+             assign(
+               socket,
+               :error,
+               "The built-in Backplane marketplace cannot be deleted. Disable it instead."
+             )}
+
+          {:error, _reason} ->
+            {:noreply, assign(socket, :error, "Marketplace could not be deleted.")}
+        end
     end
   end
 
@@ -214,30 +293,51 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
     do: {:noreply, assign(socket, busy: nil, error: installation_error(result))}
 
   defp load_catalogs(socket) do
-    sources = socket.assigns.sources
+    sources = socket.assigns.enabled_sources || []
 
-    socket
-    |> assign(loading: true, error: nil)
-    |> start_async(:catalogs, fn ->
-      sources
-      |> Task.async_stream(&PluginInstallations.marketplace/1,
-        timeout: 60_000,
-        on_timeout: :kill_task
-      )
-      |> Enum.zip_with(sources, fn
-        {:ok, {entries, error}}, source -> {source["registryUrl"], entries, error}
-        {:exit, _}, source -> {source["registryUrl"], [], :marketplace_unavailable}
+    if sources == [] do
+      assign(socket, catalogs: [], loading: false, error: nil)
+    else
+      socket
+      |> assign(loading: true, error: nil)
+      |> start_async(:catalogs, fn ->
+        sources
+        |> Task.async_stream(&PluginInstallations.marketplace/1,
+          timeout: 60_000,
+          on_timeout: :kill_task
+        )
+        |> Enum.zip_with(sources, fn
+          {:ok, {entries, error}}, source -> {source["registryUrl"], entries, error}
+          {:exit, _}, source -> {source["registryUrl"], [], :marketplace_unavailable}
+        end)
       end)
+    end
+  end
+
+  defp reload_sources(socket) do
+    config = ConfigManager.get_plugin_config()
+    sources = ConfigManager.plugin_marketplaces(config || %{})
+    enabled_sources = Enum.filter(sources, &(&1["enabled"] != false))
+    assign(socket, config: config, sources: sources, enabled_sources: enabled_sources)
+  end
+
+  defp find_source_by_id(sources, id) when is_list(sources) do
+    Enum.find(sources, fn source ->
+      Base.url_encode64(source["registryUrl"], padding: false) == id
     end)
   end
 
+  defp find_source_by_id(_sources, _id), do: nil
+
   defp plugin_rows(assigns) do
+    config = assigns.config || %{}
+
     for {url, entries, _error} <- assigns.catalogs, entry <- entries do
       plugin_id = entry["plugin_id"]
       installed = entry["installed_release"]
 
       enabled? =
-        ConfigManager.plugin_enabled?(assigns.config, url, plugin_id, not is_nil(installed))
+        ConfigManager.plugin_enabled?(config, url, plugin_id, not is_nil(installed))
 
       %{
         id: Base.url_encode64(url <> "\0" <> plugin_id, padding: false),

@@ -1,7 +1,7 @@
 defmodule Sigma.Web.SettingsLive do
   use Sigma.Web, :live_view
 
-  alias Sigma.Agent.ContextBuilder
+  alias Sigma.Agent.{ContextBuilder, PluginInventory}
   alias Sigma.Session.{ConfigEvents, ConfigManager, Providers, Skills}
   alias Sigma.Session.Skills.RemoteAdapter
   alias Sigma.Web.{SettingsDataGrid, SkillInventory, SkillSelection}
@@ -36,6 +36,7 @@ defmodule Sigma.Web.SettingsLive do
      |> assign(:skills_inventory, AsyncResult.loading())
      |> assign(:disabled_local_skills, MapSet.new())
      |> assign(:hooks_file, "")
+     |> assign(:plugin_hooks, [])
      |> assign(:selected_id, nil)}
   end
 
@@ -94,6 +95,9 @@ defmodule Sigma.Web.SettingsLive do
             )
 
             socket
+
+          :hooks ->
+            load_hooks(socket)
 
           _ ->
             reload_current_settings_data(socket)
@@ -197,6 +201,7 @@ defmodule Sigma.Web.SettingsLive do
                 <.settings_async_result :let={data} assign={@settings_data}>
                   <.render_mcp
                     servers={data.servers}
+                    plugin_servers={data.plugin_servers}
                     providers={data.providers}
                     credentials={data.credentials}
                     deleting_server_id={@deleting_mcp_server}
@@ -209,6 +214,7 @@ defmodule Sigma.Web.SettingsLive do
               <% :hooks -> %>
                 <.render_hooks
                   hooks_file={@hooks_file}
+                  plugin_hooks={@plugin_hooks}
                 />
               <% _ -> %>
                 <.settings_loading_state />
@@ -799,7 +805,11 @@ defmodule Sigma.Web.SettingsLive do
       <header class="flex flex-wrap items-center gap-3">
         <h2 class="break-all text-3xl font-bold">{@skill.name}</h2>
         <.dm_badge :if={@skill.disable_model_invocation? == true} variant="secondary" size="sm">Manual only</.dm_badge>
-        <.dm_badge variant="ghost" size="sm">{if local_skill?(@skill), do: "Local", else: "Remote"}</.dm_badge>
+        <%= if plugin_skill?(@skill) do %>
+          <.dm_badge variant="secondary" size="sm">{skill_source_label(@skill)}</.dm_badge>
+        <% else %>
+          <.dm_badge variant="ghost" size="sm">{if local_skill?(@skill), do: "Local", else: "Remote"}</.dm_badge>
+        <% end %>
       </header>
 
       <p :if={@preview.loading} role="status" class="text-sm text-on-surface-variant">Loading skill…</p>
@@ -990,18 +1000,40 @@ defmodule Sigma.Web.SettingsLive do
         _ -> %{}
       end
 
-    rows =
+    plugin_servers = assigns[:plugin_servers] || []
+
+    user_rows =
       Enum.map(servers, fn row ->
         %{
           id: row.id,
-          transport: row.server["type"],
+          name: row.id,
+          source_label: "User",
+          from_plugin: false,
+          transport: mcp_transport_label(row.server["type"]),
           endpoint: mcp_server_summary(row.server),
           linked_values: mcp_linked_values(row.server)
         }
       end)
 
+    plugin_rows =
+      Enum.map(plugin_servers, fn row ->
+        %{
+          id: row.row_id,
+          name: row.server_name,
+          source_label: "Plugin: #{row.plugin_name}",
+          from_plugin: true,
+          plugin_name: row.plugin_name,
+          transport: mcp_transport_label(row.server["type"]),
+          endpoint: mcp_server_summary(row.server),
+          linked_values: mcp_linked_values(row.server)
+        }
+      end)
+
+    rows = user_rows ++ plugin_rows
+
     columns = [
-      SettingsDataGrid.column(:id, "Server", width: 200),
+      SettingsDataGrid.column(:name, "Server", width: 200),
+      SettingsDataGrid.column(:source_label, "Source", width: 180, renderer: "sourceBadge"),
       SettingsDataGrid.enum_column(:transport, "Transport", ["stdio", "http"], width: 115),
       SettingsDataGrid.column(:endpoint, "Endpoint / Command",
         minWidth: 350,
@@ -1281,6 +1313,7 @@ defmodule Sigma.Web.SettingsLive do
         module={Sigma.Web.HooksSettingsComponent}
         id="settings-hooks"
         path={@hooks_file}
+        plugin_hooks={@plugin_hooks}
         form_id="settings-hooks-form"
         editor_id="hooks-editor"
       />
@@ -1803,15 +1836,30 @@ defmodule Sigma.Web.SettingsLive do
 
   defp skill_inventory_request(%{mode: "remote", source: source}) do
     credential = ConfigManager.credential_supplier(source.credential_id).() || ""
-    connection = {Map.delete(source, :disabled_skill_keys), :crypto.hash(:sha256, credential)}
+    plugin_fp = PluginInventory.fingerprint()
+
+    connection =
+      {Map.delete(source, :disabled_skill_keys), :crypto.hash(:sha256, credential), plugin_fp}
 
     {{ConfigManager.agent_dir(), :remote, connection},
-     fn -> RemoteAdapter.inventory([source]) end}
+     fn -> merge_plugin_skills(RemoteAdapter.inventory([source]), PluginInventory.skills()) end}
   end
 
   defp skill_inventory_request(%{mode: "local"}) do
-    scope = {Skills.global_skills_dir(), ConfigManager.load_global_skills?()}
-    {{ConfigManager.agent_dir(), :local, scope}, &Skills.list_global/0}
+    scope =
+      {Skills.global_skills_dir(), ConfigManager.load_global_skills?(),
+       PluginInventory.fingerprint()}
+
+    {{ConfigManager.agent_dir(), :local, scope},
+     fn -> merge_plugin_skills(Skills.list_global(), PluginInventory.skills()) end}
+  end
+
+  defp merge_plugin_skills(inventory, plugin_inventory) do
+    %{
+      inventory
+      | skills: inventory.skills ++ plugin_inventory.skills,
+        diagnostics: inventory.diagnostics ++ plugin_inventory.diagnostics
+    }
   end
 
   defp disabled_local_skills("local"), do: MapSet.new(ConfigManager.disabled_global_skills())
@@ -1835,12 +1883,16 @@ defmodule Sigma.Web.SettingsLive do
          skills_inventory: %{result: %{skills: skills}}
        }) do
     Enum.map(skills, fn skill ->
-      %{
-        skill
-        | enabled?:
-            skill.status == "ready" and
-              not MapSet.member?(source.disabled_skill_keys, skill.source_key)
-      }
+      if plugin_skill?(skill) do
+        %{skill | enabled?: true}
+      else
+        %{
+          skill
+          | enabled?:
+              skill.status == "ready" and
+                not MapSet.member?(source.disabled_skill_keys, skill.source_key)
+        }
+      end
     end)
   end
 
@@ -1849,7 +1901,13 @@ defmodule Sigma.Web.SettingsLive do
          skills_inventory: %{result: %{skills: skills}},
          disabled_local_skills: disabled
        }) do
-    Enum.map(skills, &%{&1 | enabled?: not MapSet.member?(disabled, &1.name)})
+    Enum.map(skills, fn skill ->
+      if plugin_skill?(skill) do
+        %{skill | enabled?: true}
+      else
+        %{skill | enabled?: not MapSet.member?(disabled, skill.name)}
+      end
+    end)
   end
 
   defp current_skills(_assigns), do: []
@@ -1993,6 +2051,7 @@ defmodule Sigma.Web.SettingsLive do
 
     %{
       servers: mcp_server_rows(mcp_config["servers"]),
+      plugin_servers: PluginInventory.mcp_servers(),
       providers: config["providers"] || %{},
       credentials: config["credentials"] || %{},
       file: ConfigManager.mcp_file()
@@ -2008,6 +2067,7 @@ defmodule Sigma.Web.SettingsLive do
 
     socket
     |> assign(:hooks_file, path)
+    |> assign(:plugin_hooks, PluginInventory.hooks())
   end
 
   defp provider_rows(providers) when is_map(providers) do
@@ -2043,6 +2103,9 @@ defmodule Sigma.Web.SettingsLive do
         name: skill.name,
         source_id: skill.source_id,
         skill_id: skill.skill_id,
+        source_label: skill_source_label(skill),
+        from_plugin: plugin_skill?(skill),
+        plugin_name: Map.get(skill, :plugin_name),
         description: skill.description,
         enabled: skill_enabled_label(skill),
         invocation: skill_invocation(skill),
@@ -2058,6 +2121,7 @@ defmodule Sigma.Web.SettingsLive do
     [
       SettingsDataGrid.selection_column("skills-select-all"),
       SettingsDataGrid.column(:name, "Name", width: 210, renderer: "skillName", wrap: true),
+      SettingsDataGrid.column(:source_label, "Source", width: 170, renderer: "sourceBadge"),
       SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled", "Unavailable"],
         width: 120,
         renderer: "skillEnabled"
@@ -2098,6 +2162,8 @@ defmodule Sigma.Web.SettingsLive do
       skill.name,
       skill.description,
       skill.source_id,
+      skill_source_label(skill),
+      if(plugin_skill?(skill), do: "plugin #{skill.plugin_name}", else: nil),
       if(local_skill?(skill), do: "local", else: "remote"),
       skill_enabled_label(skill),
       skill_invocation(skill),
@@ -2105,12 +2171,25 @@ defmodule Sigma.Web.SettingsLive do
       if(skill.disable_model_invocation? == true, do: "disable-model-invocation"),
       if(local_skill?(skill) and not skill.disable_model_invocation?, do: "model")
     ]
+    |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
   end
+
+  defp plugin_skill?(%Skills.Skill{source: :plugin}), do: true
+  defp plugin_skill?(_skill), do: false
+
+  defp skill_source_label(%Skills.Skill{source: :plugin, plugin_name: name})
+       when is_binary(name) and name != "",
+       do: "Plugin: #{name}"
+
+  defp skill_source_label(%Skills.Skill{source: :plugin}), do: "Plugin"
+  defp skill_source_label(%Skills.Skill{}), do: "Local"
+  defp skill_source_label(_skill), do: "Remote"
 
   defp local_skill?(%Skills.Skill{}), do: true
   defp local_skill?(_skill), do: false
 
+  defp selectable_skill?(%Skills.Skill{source: :plugin}), do: false
   defp selectable_skill?(%{status: status}), do: status == "ready"
   defp selectable_skill?(%Skills.Skill{}), do: true
 
@@ -2796,18 +2875,24 @@ defmodule Sigma.Web.SettingsLive do
   defp normalize_mcp_type(type) when type in ["http", "streamable-http", "sse"], do: "http"
   defp normalize_mcp_type(_type), do: "stdio"
 
+  defp mcp_transport_label(type) when type in ["http", "streamable-http", "sse"], do: "http"
+  defp mcp_transport_label(type), do: type || "stdio"
+
   defp mcp_linked_values(%{"type" => "stdio"} = server),
     do: "#{length(server["args"] || [])} args · #{map_size(server["env"] || %{})} env"
 
-  defp mcp_linked_values(%{"type" => "http"} = server),
-    do: "#{map_size(server["headers"] || %{})} headers"
+  defp mcp_linked_values(%{"type" => type} = server)
+       when type in ["http", "streamable-http", "sse"],
+       do: "#{map_size(server["headers"] || %{})} headers"
 
   defp mcp_linked_values(_server), do: "—"
 
-  defp mcp_server_summary(%{"type" => "http", "url" => url}), do: "http: #{url}"
+  defp mcp_server_summary(%{"type" => type, "url" => url})
+       when type in ["http", "streamable-http", "sse"],
+       do: "#{type}: #{url}"
 
-  defp mcp_server_summary(%{"type" => "stdio", "command" => command, "args" => args}) do
-    [command | args || []]
+  defp mcp_server_summary(%{"type" => "stdio", "command" => command} = server) do
+    [command | server["args"] || []]
     |> Enum.reject(&(&1 in [nil, ""]))
     |> Enum.join(" ")
   end

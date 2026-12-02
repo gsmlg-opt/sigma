@@ -21,6 +21,7 @@ defmodule Sigma.Session.Skills do
       :skill_id,
       :source_id,
       :source_key,
+      :plugin_name,
       metadata: %{},
       argument_hint: nil,
       disable_model_invocation?: false,

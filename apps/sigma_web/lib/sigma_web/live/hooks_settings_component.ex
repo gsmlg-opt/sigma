@@ -30,16 +30,19 @@ defmodule Sigma.Web.HooksSettingsComponent do
 
   @impl true
   def render(assigns) do
+    plugin_hooks = assigns[:plugin_hooks] || []
+
     assigns =
       assign(
         assigns,
         :events,
         Enum.map(HooksConfig.events(), fn event ->
-          Map.put(
-            event,
+          event
+          |> Map.put(
             :rows,
             if(assigns.data, do: HooksConfig.rows(assigns.data, event.name), else: [])
           )
+          |> Map.put(:plugin_rows, Enum.filter(plugin_hooks, &(&1.event == event.event)))
         end)
       )
 
@@ -75,6 +78,9 @@ defmodule Sigma.Web.HooksSettingsComponent do
                   event.rows == [] -> "Not configured"
                   true -> "#{length(event.rows)} configured"
                 end}
+              </.dm_badge>
+              <.dm_badge :if={event.plugin_rows != []} variant="secondary" size="sm">
+                {plugin_hooks_badge_label(event.plugin_rows)}
               </.dm_badge>
             </span>
             <span class="mt-1 block text-sm text-on-surface-variant">{event.description}</span>
@@ -123,6 +129,24 @@ defmodule Sigma.Web.HooksSettingsComponent do
               </div>
               <p :if={!command?(row.handler)} class="text-xs text-on-surface-variant">
                 Configure this handler in Advanced JSON.
+              </p>
+            </div>
+
+            <div
+              :for={row <- event.plugin_rows}
+              class="space-y-2 rounded-lg border border-secondary/30 bg-surface-container p-3"
+              data-hook-plugin={row.plugin_name}
+              data-hook-command={command_value(row.handler)}
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <.dm_badge variant="secondary" size="sm">Plugin: {row.plugin_name}</.dm_badge>
+                <span :if={row.source_path} class="text-xs font-mono text-on-surface-variant">{row.source_path}</span>
+              </div>
+              <pre class="whitespace-pre-wrap break-all text-sm font-mono text-on-surface">{handler_label(row.handler)}</pre>
+              <p class="text-xs text-on-surface-variant">
+                Matcher: {if(row.matcher == "", do: "All", else: row.matcher)} · Timeout: {timeout(row.handler, event.default_timeout)}s
+                <span :if={row.handler["async"] == true && event.name != "SessionEnd"}> · Asynchronous</span>
+                · Managed by plugin
               </p>
             </div>
 
@@ -482,4 +506,7 @@ defmodule Sigma.Web.HooksSettingsComponent do
       _ -> default
     end
   end
+
+  defp plugin_hooks_badge_label([_single]), do: "1 from plugin"
+  defp plugin_hooks_badge_label(rows), do: "#{length(rows)} from plugins"
 end

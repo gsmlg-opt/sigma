@@ -59,6 +59,19 @@ defmodule Sigma.Web.SkillPreview do
     end
   end
 
+  defp local_document(%Skills.Skill{source: :plugin, path: path}) when is_binary(path) do
+    with {:ok, content} <- File.read(path),
+         {:ok, document} <- Protocol.parse_document(content) do
+      {:ok,
+       document_preview(
+         %{entrypoint: "SKILL.md", path: "SKILL.md", files: ["SKILL.md"]},
+         document
+       )}
+    else
+      _ -> {:error, :skill_not_found}
+    end
+  end
+
   defp local_document(skill) do
     catalog = Skills.discover_dir(Skills.global_skills_dir(), :global)
     identity = Skills.identity(skill)

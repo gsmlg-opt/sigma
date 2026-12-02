@@ -1,6 +1,7 @@
 defmodule Sigma.Web.ProjectSettingsLive do
   use Sigma.Web, :live_view
 
+  alias Sigma.Agent.PluginInventory
   alias Sigma.Session.{ConfigManager, RepoManager}
   import Sigma.Web.ProjectSidebar
 
@@ -9,6 +10,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
     case fetch_registered_repo(encoded_repository) do
       {:ok, workdir, repo} ->
         mcp_servers = ConfigManager.list_mcp_servers()
+        plugin_mcp_servers = PluginInventory.mcp_servers()
 
         socket =
           socket
@@ -19,6 +21,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
           |> assign(:name_input, repo["name"] || Path.basename(workdir))
           |> assign(:path_input, workdir)
           |> assign(:mcp_servers, mcp_servers)
+          |> assign(:plugin_mcp_servers, plugin_mcp_servers)
           |> assign(:selected_mcp_server_ids, repo_mcp_server_ids(repo, mcp_servers))
           |> assign(:error, nil)
 
@@ -89,7 +92,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
                 </div>
 
                 <div
-                  :if={map_size(@mcp_servers) == 0}
+                  :if={map_size(@mcp_servers) == 0 and @plugin_mcp_servers == []}
                   class="rounded-xl border border-dashed border-outline-variant p-4 text-sm text-on-surface-variant"
                 >
                   No global MCP servers configured.
@@ -113,6 +116,22 @@ defmodule Sigma.Web.ProjectSettingsLive do
                     </p>
                   </div>
                 </label>
+
+                <div
+                  :for={plugin_server <- @plugin_mcp_servers}
+                  class="flex items-start justify-between gap-3 p-3 rounded-xl border border-secondary/30 bg-surface-container"
+                >
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <p class="font-semibold text-sm text-on-surface">{plugin_server.server_name}</p>
+                      <.dm_badge variant="secondary" size="sm">Plugin: {plugin_server.plugin_name}</.dm_badge>
+                    </div>
+                    <p class="text-xs text-on-surface-variant font-mono break-all mt-1">
+                      {mcp_server_summary(plugin_server.server)}
+                    </p>
+                  </div>
+                  <span class="shrink-0 text-xs text-on-surface-variant">Active from plugin</span>
+                </div>
               </div>
 
               <div :if={@error} class="bg-error/10 border border-error rounded-lg p-3 text-error text-sm flex items-center gap-2">
@@ -326,8 +345,8 @@ defmodule Sigma.Web.ProjectSettingsLive do
 
   defp repo_mcp_server_ids(_, _), do: []
 
-  defp mcp_server_summary(%{"type" => "stdio", "command" => command, "args" => args}) do
-    Enum.join([command | args], " ")
+  defp mcp_server_summary(%{"type" => "stdio", "command" => command} = server) do
+    Enum.join([command | server["args"] || []], " ")
   end
 
   defp mcp_server_summary(%{"type" => type, "url" => url}), do: "#{type}: #{url}"

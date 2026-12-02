@@ -14,7 +14,8 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
                                                                                  {:ok, acc} ->
       with :ok <- verify(record),
            {:ok, package} <- PluginProtocol.load_directory(record["root"]) do
-        {entries, diagnostics} = entries(record, package.skills)
+        plugin_name = package.manifest["name"] || record["plugin_id"]
+        {entries, diagnostics} = entries(record, package.skills, plugin_name)
 
         {:cont,
          {:ok,
@@ -48,7 +49,7 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
   def reference(%{source: :plugin, source_id: source_id, source_key: source_key}),
     do: "plugin:" <> source_id <> "/" <> source_key
 
-  defp entries(record, skills) do
+  defp entries(record, skills, plugin_name) do
     source_id =
       Archive.digest(
         Formata.JSON.encode!([
@@ -74,6 +75,7 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
                 skill_id: source_id <> ":" <> plugin_skill.name,
                 source_id: source_id,
                 source_key: plugin_skill.name,
+                plugin_name: plugin_name,
                 metadata: document.metadata,
                 argument_hint: document.metadata["argument-hint"],
                 disable_model_invocation?: document.metadata["disable-model-invocation"] == true

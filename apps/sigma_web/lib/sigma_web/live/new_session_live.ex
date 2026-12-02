@@ -2,7 +2,7 @@ defmodule Sigma.Web.NewSessionLive do
   use Sigma.Web, :live_view
 
   alias Sigma.Session.{ConfigEvents, ConfigManager, Models, RepoManager, SessionFiles}
-  alias Sigma.Agent.ContextPolicy
+  alias Sigma.Agent.{ContextPolicy, PluginInventory}
   alias Phoenix.LiveView.AsyncResult
   import Sigma.Web.ProjectSidebar
 
@@ -26,6 +26,7 @@ defmodule Sigma.Web.NewSessionLive do
           |> assign(:selected_worktree, nil)
           |> assign(:worktree_name, "")
           |> assign(:mcp_servers, %{})
+          |> assign(:plugin_mcp_servers, [])
           |> assign(:selected_mcp_server_ids, [])
           |> assign(:model_options, [])
           |> assign(:selected_model_value, nil)
@@ -46,6 +47,7 @@ defmodule Sigma.Web.NewSessionLive do
     branches = list_git_branches(workdir)
     worktrees = list_existing_worktrees(workdir)
     mcp_servers = ConfigManager.list_mcp_servers()
+    plugin_mcp_servers = PluginInventory.mcp_servers()
     system_config = ConfigManager.get_config()
     active_provider_id = system_config["active_provider_id"]
     model_options = model_options(system_config, active_provider_id)
@@ -58,6 +60,7 @@ defmodule Sigma.Web.NewSessionLive do
        branches: branches,
        worktrees: worktrees,
        mcp_servers: mcp_servers,
+       plugin_mcp_servers: plugin_mcp_servers,
        selected_mcp_server_ids: selected_mcp_server_ids,
        model_options: model_options,
        selected_model_value: default_model_value(system_config, active_provider_id)
@@ -75,6 +78,7 @@ defmodule Sigma.Web.NewSessionLive do
      |> assign(:selected_branch, List.first(options.branches))
      |> assign(:selected_worktree, List.first(options.worktrees))
      |> assign(:mcp_servers, options.mcp_servers)
+     |> assign(:plugin_mcp_servers, options.plugin_mcp_servers)
      |> assign(:selected_mcp_server_ids, options.selected_mcp_server_ids)
      |> assign(:model_options, model_options(config, config["active_provider_id"]))
      |> assign(:selected_model_value, default_model_value(config, config["active_provider_id"]))
@@ -293,14 +297,14 @@ defmodule Sigma.Web.NewSessionLive do
             </div>
 
             <!-- MCP server overrides -->
-            <.dm_card :if={map_size(@mcp_servers) > 0} variant="bordered" class="bg-surface-container-low">
+            <.dm_card :if={map_size(@mcp_servers) > 0 or @plugin_mcp_servers != []} variant="bordered" class="bg-surface-container-low">
               <:title>
                 <div class="flex items-center gap-2 text-on-surface py-1">
                   <.dm_mdi name="server-network-outline" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">MCP Servers</span>
                 </div>
               </:title>
-              <form id="session-mcp-form" phx-change="select_mcp_servers" class="py-4 px-1 space-y-2">
+              <form :if={map_size(@mcp_servers) > 0} id="session-mcp-form" phx-change="select_mcp_servers" class="py-4 px-1 space-y-2">
                 <label
                   :for={{id, server} <- @mcp_servers}
                   class="flex items-start gap-3 p-3 rounded-xl border border-outline-variant hover:border-outline cursor-pointer"
@@ -320,6 +324,23 @@ defmodule Sigma.Web.NewSessionLive do
                   </div>
                 </label>
               </form>
+              <div :if={@plugin_mcp_servers != []} class="py-2 px-1 space-y-2">
+                <div
+                  :for={plugin_server <- @plugin_mcp_servers}
+                  class="flex items-start justify-between gap-3 p-3 rounded-xl border border-secondary/30 bg-surface-container"
+                >
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <p class="font-semibold text-sm text-on-surface">{plugin_server.server_name}</p>
+                      <.dm_badge variant="secondary" size="sm">Plugin: {plugin_server.plugin_name}</.dm_badge>
+                    </div>
+                    <p class="text-xs text-on-surface-variant font-mono break-all mt-1">
+                      {mcp_server_summary(plugin_server.server)}
+                    </p>
+                  </div>
+                  <span class="shrink-0 text-xs text-on-surface-variant">Active from plugin</span>
+                </div>
+              </div>
             </.dm_card>
 
             <!-- Path preview -->
@@ -409,8 +430,8 @@ defmodule Sigma.Web.NewSessionLive do
       else: "Select a branch first"
   end
 
-  defp mcp_server_summary(%{"type" => "stdio", "command" => command, "args" => args}) do
-    Enum.join([command | args], " ")
+  defp mcp_server_summary(%{"type" => "stdio", "command" => command} = server) do
+    Enum.join([command | server["args"] || []], " ")
   end
 
   defp mcp_server_summary(%{"type" => type, "url" => url}), do: "#{type}: #{url}"

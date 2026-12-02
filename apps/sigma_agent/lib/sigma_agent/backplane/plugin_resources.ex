@@ -129,23 +129,31 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   def enabled_installations(config) do
     config
-    |> then(&apply(ConfigManager, :plugin_marketplaces, [&1]))
+    |> then(&apply(ConfigManager, :enabled_plugin_marketplaces, [&1]))
     |> Enum.reduce_while({:ok, []}, fn source, {:ok, accumulated} ->
-      with {:ok, host} <- open(source),
-           {:ok, receipts} <- installed(host) do
-        enabled =
-          Enum.filter(receipts, fn receipt ->
-            apply(ConfigManager, :plugin_enabled?, [
-              config,
-              host.registry_url,
-              receipt["plugin_id"],
-              true
-            ])
-          end)
+      root =
+        (source["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins"))
+        |> Path.expand()
 
-        {:cont, {:ok, Enum.reverse(enabled, accumulated)}}
+      if File.exists?(Path.join(root, "installations.json")) do
+        with {:ok, host} <- open(source),
+             {:ok, receipts} <- installed(host) do
+          enabled =
+            Enum.filter(receipts, fn receipt ->
+              apply(ConfigManager, :plugin_enabled?, [
+                config,
+                host.registry_url,
+                receipt["plugin_id"],
+                true
+              ])
+            end)
+
+          {:cont, {:ok, Enum.reverse(enabled, accumulated)}}
+        else
+          error -> {:halt, error}
+        end
       else
-        error -> {:halt, error}
+        {:cont, {:ok, accumulated}}
       end
     end)
     |> case do
