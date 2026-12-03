@@ -40,8 +40,8 @@ defmodule Sigma.Ai.Providers.CreationSafetyTest do
     end
 
     test "#{provider} with retry disabled does not resubmit when accepted request headers time out" do
-      with_server(fn _socket -> Process.sleep(250) end, fn url ->
-        error = assert_raise ProviderError, fn -> collect(@provider, url) end
+      with_server(fn _socket -> Process.sleep(300) end, fn url ->
+        error = assert_raise ProviderError, fn -> collect(@provider, url, %{}, receive_timeout: 100) end
         assert error.kind == :submission_uncertain
         assert error.raw.reason in [:closed, :timeout, :await_timeout]
       end)
@@ -109,12 +109,46 @@ defmodule Sigma.Ai.Providers.CreationSafetyTest do
   test "Responses transport interruption retains response ID without creating another response" do
     body = created() <> sse(%{"type" => "response.output_text.delta", "delta" => "partial"})
 
-    with_server(fn socket -> respond(socket, 200, body, byte_size(body) + 100) end, fn url ->
-      error = assert_raise ProviderError, fn -> collect(OpenAIResponses, url) end
-      assert error.kind == :stream_interrupted
-      assert error.raw.response_id == "resp_existing"
-      assert error.retry_class == :stream
-    end)
+    gate =
+      spawn_link(fn ->
+        receive do
+          {:server, server_pid} ->
+            receive do
+              :drop -> send(server_pid, :drop)
+            after
+              2_000 -> send(server_pid, :drop)
+            end
+        after
+          2_000 -> :ok
+        end
+      end)
+
+    with_server(
+      fn socket ->
+        send(gate, {:server, self()})
+        respond(socket, 200, body, byte_size(body) + 100)
+
+        receive do
+          :drop -> :ok
+        after
+          2_000 -> :ok
+        end
+      end,
+      fn url ->
+        error =
+          assert_raise ProviderError, fn ->
+            stream(OpenAIResponses, url)
+            |> Enum.each(fn
+              {:text_delta, _, "partial", _} -> send(gate, :drop)
+              _ -> :ok
+            end)
+          end
+
+        assert error.kind == :stream_interrupted
+        assert error.raw.response_id == "resp_existing"
+        assert error.retry_class == :stream
+      end
+    )
   end
 
   test "Responses stops a batch at malformed JSON, before subsequent completion or tool events" do
@@ -212,20 +246,24 @@ defmodule Sigma.Ai.Providers.CreationSafetyTest do
   end
 
   defp collect(provider, url, context \\ %{}, options \\ []) do
+    stream(provider, url, context, options)
+    |> Enum.to_list()
+  end
+
+  defp stream(provider, url, context \\ %{}, options \\ []) do
+    defaults = [
+      api_key: "test",
+      base_url: url,
+      receive_timeout: 2_000,
+      retry: false,
+      retry_delay: fn _ -> 0 end
+    ]
+
     provider.stream(%{
       model: %{id: "test", api: "openai-responses", provider: "test"},
       context: Map.merge(%{messages: [%{role: :user, content: "hello"}], tools: []}, context),
-      options:
-        options ++
-          [
-            api_key: "test",
-            base_url: url,
-            receive_timeout: 100,
-            retry: false,
-            retry_delay: fn _ -> 0 end
-          ]
+      options: Keyword.merge(defaults, options)
     })
-    |> Enum.to_list()
   end
 
   defp created,
@@ -262,7 +300,9 @@ defmodule Sigma.Ai.Providers.CreationSafetyTest do
   end
 
   defp serve(listener, reply, count) do
-    case :gen_tcp.accept(listener, 300) do
+    accept_timeout = if count == 0, do: 5_000, else: 300
+
+    case :gen_tcp.accept(listener, accept_timeout) do
       {:ok, socket} ->
         read_request(socket, "")
         reply.(socket)
