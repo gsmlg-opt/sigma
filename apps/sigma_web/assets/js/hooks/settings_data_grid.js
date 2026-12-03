@@ -36,23 +36,38 @@ function rowActions(row, prefix, edit, remove) {
   )
 }
 
-function skillSelection(selected, row) {
-  if (!row.selectable) return null
-
+function selectionCheckbox(selected, label, attributes) {
   return h("input", {
     type: "checkbox",
     className: "checkbox checkbox-sm",
     checked: selected,
     readOnly: true,
-    "aria-label": `Select ${row.name}`,
-    "phx-click": "toggle_skill_selection",
-    "phx-value-source-id": row.source_id,
-    "phx-value-skill-id": row.skill_id,
+    "aria-label": label,
     "phx-value-selected": String(!selected),
+    ...attributes,
   })
 }
 
-function selectMatchingSkills({ id, checked, disabled, indeterminate }) {
+function skillSelection(selected, row) {
+  if (!row.selectable) return null
+
+  return selectionCheckbox(selected, `Select ${row.name}`, {
+    "phx-click": "toggle_skill_selection",
+    "phx-value-source-id": row.source_id,
+    "phx-value-skill-id": row.skill_id,
+  })
+}
+
+function pluginSelection(selected, row) {
+  return selectionCheckbox(selected, `Select ${row.name} from ${row.marketplace}`, {
+    disabled: !row.selectable,
+    "phx-click": "toggle_plugin_selection",
+    "phx-target": String(row.target),
+    "phx-value-id": row.id,
+  })
+}
+
+function selectMatchingRows({ id, event, target, checked, disabled, indeterminate }) {
   return h("input", {
     id,
     type: "checkbox",
@@ -62,7 +77,8 @@ function selectMatchingSkills({ id, checked, disabled, indeterminate }) {
     readOnly: true,
     ref: (input) => { if (input) input.indeterminate = indeterminate },
     "aria-label": "Select all matches",
-    "phx-click": "toggle_visible_skill_selection",
+    "phx-click": event,
+    "phx-target": target == null ? undefined : String(target),
     "phx-value-selected": String(!checked),
   })
 }
@@ -80,7 +96,7 @@ function mountGrid(element) {
 
       root.render(cloneElement(grid, {
         columns: columns.map((column) => column.selectionHeader
-          ? { ...column, renderHeader: () => selectMatchingSkills(column.selectionHeader) }
+          ? { ...column, renderHeader: () => selectMatchingRows(column.selectionHeader) }
           : column),
       }))
     },
@@ -235,6 +251,7 @@ export const SettingsDataGrid = createDuskmoonDataGrid({
     marketplaceEnabled,
     marketplaceActions,
     skillSelection,
+    pluginSelection,
     skillEnabled,
     pluginEnabled,
     pluginActions,

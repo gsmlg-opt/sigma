@@ -39,13 +39,21 @@ defmodule Sigma.Web.SettingsDataGrid do
   def search(query), do: Map.take(query, ["keyword", "filters"])
 
   def selection_column(id) do
+    selection_column(id, "skillSelection", "toggle_visible_skill_selection")
+  end
+
+  def plugin_selection_column(id) do
+    selection_column(id, "pluginSelection", "toggle_matching_selection")
+  end
+
+  defp selection_column(id, renderer, event) do
     column(:selected, "Select",
       width: 68,
       searchable: false,
       hideable: false,
       movable: false,
-      renderer: "skillSelection",
-      selectionHeader: %{id: id}
+      renderer: renderer,
+      selectionHeader: %{id: id, event: event}
     )
   end
 
@@ -64,6 +72,7 @@ defmodule Sigma.Web.SettingsDataGrid do
       socket
       |> assign(assigns)
       |> assign(:reset_key, assigns[:reset_key])
+      |> assign(:selection_target, assigns[:selection_target])
       |> assign(:track_search, assigns[:track_search] || false)
 
     socket =
@@ -126,6 +135,20 @@ defmodule Sigma.Web.SettingsDataGrid do
   end
 
   def handle_event("data_grid.event", _params, socket), do: {:noreply, socket}
+
+  def handle_event(
+        "toggle_matching_selection",
+        %{"selected" => selected},
+        %{assigns: %{selection_target: %Phoenix.LiveComponent.CID{} = target} = assigns} = socket
+      )
+      when selected in ["true", "false"] do
+    matches = matching_rows(assigns.rows, assigns.columns, assigns.query)
+    ids = for row <- matches, row.selectable, do: row.id
+    send_update(target, matching_selection: {ids, selected == "true"})
+    {:noreply, socket}
+  end
+
+  def handle_event("toggle_matching_selection", _params, socket), do: {:noreply, socket}
 
   defp validate_query(
          %{
@@ -219,7 +242,7 @@ defmodule Sigma.Web.SettingsDataGrid do
     socket
     |> assign(
       query: %{query | "pageIndex" => page},
-      page_columns: selection_headers(columns, results),
+      page_columns: selection_headers(columns, results, socket.assigns),
       page_rows:
         results |> Enum.slice(page * size, size) |> Enum.map(&Map.delete(&1, :search_text)),
       row_count: count
@@ -227,7 +250,7 @@ defmodule Sigma.Web.SettingsDataGrid do
     |> push_snapshot(%{error: nil})
   end
 
-  defp selection_headers(columns, rows) do
+  defp selection_headers(columns, rows, assigns) do
     Enum.map(columns, fn
       %{selectionHeader: header} = column ->
         selectable = Enum.filter(rows, & &1.selectable)
@@ -238,6 +261,7 @@ defmodule Sigma.Web.SettingsDataGrid do
           column
           | selectionHeader:
               Map.merge(header, %{
+                target: if(assigns.selection_target, do: assigns.myself.cid),
                 checked: checked?,
                 indeterminate: count > 0 and !checked?,
                 disabled: selectable == []

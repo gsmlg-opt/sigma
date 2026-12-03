@@ -288,6 +288,98 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert length(installation_requests(c)) == 2
   end
 
+  test "plugin checkboxes select filtered matches across pages and persist bulk activation", c do
+    configure!(c)
+    team_one = c.base_url <> "/marketplaces/team-one"
+    team_two = c.base_url <> "/marketplaces/team-two"
+
+    for url <- [team_one, team_two] do
+      assert :ok = ConfigManager.add_plugin_marketplace(url, "")
+    end
+
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    render_async(view, 5_000)
+    assert has_element?(view, "#plugins-enable-selected[disabled]")
+    assert [_primary, first, second] = grid_rows(view, "marketplace-plugins")
+    assert first["name"] == second["name"]
+
+    select_plugin(view, first)
+
+    assert Enum.map(grid_rows(view, "marketplace-plugins"), & &1["selected"]) ==
+             [false, true, false]
+
+    assert %{"checked" => false, "indeterminate" => true} = plugin_selection_header(view)
+    view |> element("#plugins-clear-selection") |> render_click()
+    assert Enum.all?(grid_rows(view, "marketplace-plugins"), &(&1["selected"] == false))
+
+    grid_query(view, "marketplace-plugins", %{
+      "filters" => [%{"columnId" => "marketplace", "operator" => "contains", "value" => "team-"}],
+      "pageSize" => 1
+    })
+
+    select_matching_plugins(view)
+    assert %{"checked" => true, "indeterminate" => false} = plugin_selection_header(view)
+    assert [%{"id" => first_id, "selected" => true}] = grid_rows(view, "marketplace-plugins")
+    assert first_id == first["id"]
+    grid_query(view, "marketplace-plugins", %{"pageIndex" => 1})
+    assert [%{"id" => second_id, "selected" => true}] = grid_rows(view, "marketplace-plugins")
+    assert second_id == second["id"]
+    assert installation_requests(c) == []
+
+    view |> element("#plugins-enable-selected") |> render_click()
+    render_async(view, 5_000)
+    assert {:ok, records} = enabled_plugins()
+    assert Enum.sort(Enum.map(records, & &1["registry_url"])) == [team_one, team_two]
+
+    requests = installation_requests(c)
+    assert length(requests) == 4
+    {:ok, reopened, _} = live(c.conn, "/settings/plugins")
+    render_async(reopened, 5_000)
+
+    rows = grid_rows(reopened, "marketplace-plugins")
+
+    assert Enum.map(rows, &{&1["enabled"], &1["selected"]}) ==
+             [{"Disabled", false}, {"Enabled", false}, {"Enabled", false}]
+
+    [primary, first, _second] = rows
+    select_plugin(reopened, primary)
+    select_plugin(reopened, first)
+    reopened |> element("#plugins-disable-selected") |> render_click()
+    render_async(reopened, 5_000)
+    assert {:ok, [%{"registry_url" => ^team_two}]} = enabled_plugins()
+    assert installation_requests(c) == requests
+    assert has_element?(reopened, "#plugins-disable-selected[disabled]")
+  end
+
+  test "a failed bulk activation keeps only the failed marketplace plugin selected for retry",
+       c do
+    configure!(c)
+    failed = c.base_url <> "/withdrawn"
+    assert :ok = ConfigManager.add_plugin_marketplace(failed, "")
+    File.touch!(Path.join(c.dir, "withdraw-release"))
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    render_async(view, 5_000)
+
+    select_matching_plugins(view)
+    view |> element("#plugins-enable-selected") |> render_click()
+    render_async(view, 5_000)
+    assert has_element?(view, "#plugin-activation-error")
+
+    assert [
+             %{"selected" => false, "enabled" => "Enabled"},
+             %{"selected" => true, "enabled" => "Disabled", "marketplace" => ^failed}
+           ] = grid_rows(view, "marketplace-plugins")
+
+    File.rm!(Path.join(c.dir, "withdraw-release"))
+    view |> element("#plugins-enable-selected") |> render_click()
+    render_async(view, 5_000)
+    refute has_element?(view, "#plugin-activation-error")
+    assert {:ok, records} = enabled_plugins()
+    assert Enum.sort(Enum.map(records, & &1["registry_url"])) == [c.base_url, failed]
+    assert Enum.all?(grid_rows(view, "marketplace-plugins"), &(&1["selected"] == false))
+    assert Enum.count(installation_requests(c), &String.contains?(&1, "/artifacts/")) == 2
+  end
+
   test "invalid URL values leave the existing marketplace intact", c do
     configure!(c)
 
@@ -317,7 +409,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     end
   end
 
-  test "built-in Backplane marketplace defaults, disable-only enforcement, and canonical URLs", c do
+  test "built-in Backplane marketplace defaults, disable-only enforcement, and canonical URLs",
+       c do
     Application.delete_env(:sigma_session, :builtin_plugin_marketplaces)
     expected_url = "https://marketplace.gsmlg.net/marketplaces/backplane"
 
@@ -337,11 +430,14 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert {:error, :builtin_marketplace} = ConfigManager.delete_plugin_marketplace(expected_url)
 
     assert :ok = ConfigManager.set_plugin_marketplace_enabled(expected_url <> ".git", false)
+
     assert [%{"registryUrl" => ^expected_url, "enabled" => false}] =
              ConfigManager.list_plugin_marketplaces()
+
     assert ConfigManager.enabled_plugin_marketplaces(ConfigManager.get_plugin_config()) == []
 
     assert :ok = ConfigManager.set_plugin_marketplace_enabled(expected_url, true)
+
     assert [%{"registryUrl" => ^expected_url, "enabled" => true}] =
              ConfigManager.enabled_plugin_marketplaces(ConfigManager.get_plugin_config())
 
@@ -640,6 +736,26 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     render_async(view, 5_000)
   end
 
+  defp select_plugin(view, row) do
+    view
+    |> with_target(to_string(row["target"]))
+    |> render_click("toggle_plugin_selection", %{"id" => row["id"], "selected" => "true"})
+  end
+
+  defp select_matching_plugins(view) do
+    %{"event" => event, "target" => target} = plugin_selection_header(view)
+
+    view
+    |> with_target(to_string(target))
+    |> render_click(event, %{"selected" => "true"})
+  end
+
+  defp plugin_selection_header(view) do
+    grid_snapshot(view, "marketplace-plugins")["columns"]
+    |> Enum.find(&(&1["renderer"] == "pluginSelection"))
+    |> Map.fetch!("selectionHeader")
+  end
+
   defp enabled_plugins do
     PluginResources.enabled_installations(ConfigManager.get_plugin_config() || %{})
   end
@@ -657,6 +773,9 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
                 self.send_error(503)
                 return
             failure=(directory/'install-error')
+            if path.startswith('/withdrawn/') and path.endswith('/resolve') and (directory/'withdraw-release').exists():
+                self.send_error(404)
+                return
             if path.endswith('/resolve') and failure.exists() and failure.read_text().isdigit():
                 self.send_error(int(failure.read_text()))
                 return
