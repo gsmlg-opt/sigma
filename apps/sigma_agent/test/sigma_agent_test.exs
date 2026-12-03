@@ -203,9 +203,21 @@ defmodule Sigma.AgentTest do
     end
 
     def handle_call(:async_interaction_state, _from, active_leaf) do
-      {:reply,
-       {:ok, %{entries: [], leaf_id: active_leaf, projection: %{items: [], leaf_id: active_leaf}}},
+      {:reply, {:ok, %{entries: [], leaf_id: nil, projection: %{items: %{}, leaf_id: nil}}},
        active_leaf}
+    end
+
+    def handle_call(:hook_feedback_state, _from, active_leaf) do
+      {:reply,
+       {:ok,
+        %{
+          entries: [],
+          leaf_id: nil,
+          session_id: "runtime-context",
+          history: %{items: %{}, events: %{}},
+          projection: %{items: %{}, events: %{}},
+          entry_ids: %{}
+        }}, active_leaf}
     end
 
     def handle_call({:put_leaf, active_leaf}, _from, _previous) do
