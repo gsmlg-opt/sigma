@@ -3,7 +3,7 @@ defmodule Sigma.Web.SessionLive do
 
   alias Sigma.Ai.ReasoningEffort
   alias Sigma.Agent.{CodeReview, PluginInventory, SessionContext}
-  alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills}
+  alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills, TurnDiffStore}
   alias Sigma.Coding.GitWorkspace
   alias Sigma.Session.ConfigManager
   alias Sigma.Session.ConfigEvents
@@ -738,7 +738,7 @@ defmodule Sigma.Web.SessionLive do
         do: start_async(socket, :agent_status, fn -> Sigma.Agent.status(agent) end),
         else: socket
 
-    socket = refresh_workspace_diff_summary(socket)
+    socket = socket |> refresh_turn_diffs() |> refresh_workspace_diff_summary()
 
     if chat_metadata,
       do: replace_chat_snapshot(socket, chat_metadata),
@@ -1333,12 +1333,15 @@ defmodule Sigma.Web.SessionLive do
 
       <SessionDiffComponents.diff_drawer
         open?={@diff_drawer_open}
+        mode={@diff_mode}
         summary={@diff_summary}
         summary_loading?={@diff_summary_loading}
         scope={@diff_scope}
         selected_file={@diff_selected_file}
         patch={@diff_patch}
         patch_loading?={@diff_patch_loading}
+        turn_diffs={@turn_diffs}
+        selected_turn_id={@selected_turn_diff_id}
         workdir={@workdir}
         effective_cwd={@effective_cwd}
       />
@@ -2132,9 +2135,13 @@ defmodule Sigma.Web.SessionLive do
         normalized =
           Enum.map(files, fn file ->
             %{
-              kind: to_string(file["kind"] || "update"),
-              path: to_string(file["path"] || ""),
-              destination: file["destination"]
+              kind: to_string(file["action"] || file["kind"] || "update"),
+              path: to_string(file["from"] || file["path"] || ""),
+              destination:
+                if(is_binary(file["from"]),
+                  do: file["path"],
+                  else: file["destination"]
+                )
             }
           end)
 
@@ -3600,6 +3607,25 @@ defmodule Sigma.Web.SessionLive do
 
   def handle_event("select_diff_scope", _params, socket), do: {:noreply, socket}
 
+  def handle_event("select_diff_mode", %{"mode" => mode}, socket)
+      when mode in ["workspace", "turns"] do
+    socket =
+      socket
+      |> assign(:diff_mode, mode)
+      |> refresh_turn_diffs()
+
+    {:noreply, socket}
+  end
+
+  def handle_event("select_diff_mode", _params, socket), do: {:noreply, socket}
+
+  def handle_event("select_turn_diff", %{"turn-id" => turn_id}, socket)
+      when is_binary(turn_id) and turn_id != "" do
+    {:noreply, assign(socket, :selected_turn_diff_id, turn_id)}
+  end
+
+  def handle_event("select_turn_diff", _params, socket), do: {:noreply, socket}
+
   def handle_event("select_diff_file", %{"scope" => scope, "path" => path} = params, socket)
       when scope in ["staged", "unstaged", "untracked"] and is_binary(path) and path != "" do
     old_path =
@@ -4853,7 +4879,39 @@ defmodule Sigma.Web.SessionLive do
   defp open_workspace_diff_drawer(socket) do
     socket
     |> assign(:diff_drawer_open, true)
+    |> refresh_turn_diffs()
     |> refresh_workspace_diff_summary()
+  end
+
+  defp refresh_turn_diffs(socket) do
+    ordered_messages =
+      socket.assigns.chat_order
+      |> Enum.map(&Map.get(socket.assigns.display_messages, &1))
+      |> Enum.reject(&is_nil/1)
+
+    turn_diffs =
+      TurnDiffStore.project_turns(
+        socket.assigns.storage_path,
+        ordered_messages,
+        socket.assigns.tool_results
+      )
+
+    selected =
+      cond do
+        is_binary(socket.assigns[:selected_turn_diff_id]) and
+            Enum.any?(turn_diffs, &(&1["turn_id"] == socket.assigns.selected_turn_diff_id)) ->
+          socket.assigns.selected_turn_diff_id
+
+        turn_diffs != [] ->
+          List.last(turn_diffs)["turn_id"]
+
+        true ->
+          nil
+      end
+
+    socket
+    |> assign(:turn_diffs, turn_diffs)
+    |> assign(:selected_turn_diff_id, selected)
   end
 
   defp refresh_workspace_diff_summary(socket) do
@@ -5128,6 +5186,7 @@ defmodule Sigma.Web.SessionLive do
      socket
      |> assign(turn_in_flight: false, streaming_message_id: nil, provider_retry: nil)
      |> refresh_continue_button()
+     |> refresh_turn_diffs()
      |> refresh_workspace_diff_summary()}
   end
 
@@ -6280,6 +6339,7 @@ defmodule Sigma.Web.SessionLive do
     |> assign(:workdir, workdir)
     |> assign(:effective_cwd, initial_effective_cwd)
     |> assign(:diff_drawer_open, false)
+    |> assign(:diff_mode, "workspace")
     |> assign(:diff_scope, "all")
     |> assign(:diff_summary, nil)
     |> assign(:diff_summary_loading, false)
@@ -6287,6 +6347,8 @@ defmodule Sigma.Web.SessionLive do
     |> assign(:diff_patch, nil)
     |> assign(:diff_patch_loading, false)
     |> assign(:diff_request_seq, 0)
+    |> assign(:turn_diffs, [])
+    |> assign(:selected_turn_diff_id, nil)
     |> assign(:review_drawer_open, false)
     |> assign(:reviews, [])
     |> assign(:selected_review_id, nil)

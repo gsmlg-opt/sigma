@@ -2,7 +2,7 @@ defmodule Sigma.Agent.Backplane.NativeTools do
   @moduledoc false
 
   alias Backplane.AgentRuntime.{Codex, Error}
-  alias Sigma.Agent.Backplane.ToolPostHooks
+  alias Sigma.Agent.Backplane.{ToolPostHooks, TurnDiffDecorator}
   alias Sigma.Ai.Providers.OpenAIResponses
 
   @discovery_names ~w(tool_search)
@@ -69,10 +69,9 @@ defmodule Sigma.Agent.Backplane.NativeTools do
            Codex.profile(:configured, context, %{authority | grants: selected},
              families: families,
              tools: selected
-           ) do
-      profile
-      |> resource_context(context)
-      |> ToolPostHooks.decorate(hook_context)
+           ),
+         {:ok, profile} <- TurnDiffDecorator.decorate(resource_context(profile, context), context) do
+      ToolPostHooks.decorate(profile, hook_context)
     end
   end
 

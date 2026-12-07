@@ -54,12 +54,15 @@ defmodule Sigma.Web.SessionDiffComponents do
   end
 
   attr(:open?, :boolean, default: false)
+  attr(:mode, :string, default: "workspace")
   attr(:summary, :map, default: nil)
   attr(:summary_loading?, :boolean, default: false)
   attr(:scope, :string, default: "all")
   attr(:selected_file, :map, default: nil)
   attr(:patch, :map, default: nil)
   attr(:patch_loading?, :boolean, default: false)
+  attr(:turn_diffs, :list, default: [])
+  attr(:selected_turn_id, :string, default: nil)
   attr(:workdir, :string, required: true)
   attr(:effective_cwd, :string, required: true)
 
@@ -70,9 +73,14 @@ defmodule Sigma.Web.SessionDiffComponents do
       (is_map(summary) and summary[:is_worktree] == true) or
         assigns.effective_cwd != assigns.workdir
 
+    selected_turn =
+      Enum.find(assigns.turn_diffs, &(&1["turn_id"] == assigns.selected_turn_id)) ||
+        List.last(assigns.turn_diffs)
+
     assigns =
       assigns
       |> assign(:is_worktree, is_worktree)
+      |> assign(:selected_turn, selected_turn)
       |> assign(
         :counts,
         (summary && summary[:counts]) ||
@@ -127,6 +135,36 @@ defmodule Sigma.Web.SessionDiffComponents do
           </div>
 
           <div class="flex items-center gap-1.5">
+            <div class="mr-1 inline-flex rounded-md border border-outline-variant bg-surface p-0.5 text-xs">
+              <button
+                id="diff-mode-workspace"
+                type="button"
+                phx-click="select_diff_mode"
+                phx-value-mode="workspace"
+                aria-pressed={to_string(@mode == "workspace")}
+                class={[
+                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  @mode == "workspace" && "bg-primary text-primary-content",
+                  @mode != "workspace" && "text-on-surface-variant hover:text-on-surface"
+                ]}
+              >
+                Workspace (Git)
+              </button>
+              <button
+                id="diff-mode-turns"
+                type="button"
+                phx-click="select_diff_mode"
+                phx-value-mode="turns"
+                aria-pressed={to_string(@mode == "turns")}
+                class={[
+                  "rounded px-2 py-0.5 font-medium transition-colors",
+                  @mode == "turns" && "bg-primary text-primary-content",
+                  @mode != "turns" && "text-on-surface-variant hover:text-on-surface"
+                ]}
+              >
+                By turn ({length(@turn_diffs)})
+              </button>
+            </div>
             <.dm_btn
               id="diff-refresh-btn"
               type="button"
@@ -151,12 +189,129 @@ defmodule Sigma.Web.SessionDiffComponents do
           </div>
         </header>
 
-        <div :if={@summary_loading? and is_nil(@summary)} id="diff-loading" class="flex flex-1 items-center justify-center gap-3 p-8 text-sm text-on-surface-variant">
+        <div :if={@mode == "turns"} id="diff-turns-view" class="flex min-h-0 flex-1 flex-col">
+          <div :if={@turn_diffs == []} id="diff-turns-empty" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-sm text-on-surface-variant">
+            <.dm_mdi name="history" class="h-8 w-8 opacity-60" />
+            <p class="font-semibold text-on-surface">No confirmed per-turn patches recorded</p>
+            <p class="max-w-md text-xs">
+              Per-turn diffs track confirmed <code class="font-mono">apply_patch</code> changes per turn.
+              Changes made via <code class="font-mono">exec_command</code> appear in the Workspace (Git) view.
+            </p>
+          </div>
+
+          <div :if={@turn_diffs != []} class="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[17rem_minmax(0,1fr)]">
+            <nav id="diff-turn-list" aria-label="Turns with patches" class="min-h-0 overflow-y-auto border-b border-outline-variant bg-surface-container-lowest p-3 md:border-r md:border-b-0">
+              <div class="mb-2 text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
+                Turns ({length(@turn_diffs)})
+              </div>
+              <ul class="space-y-1.5">
+                <li :for={{turn, idx} <- Enum.with_index(@turn_diffs, 1)}>
+                  <% active? = @selected_turn && @selected_turn["turn_id"] == turn["turn_id"] %>
+                  <button
+                    id={"diff-turn-btn-#{turn["turn_id"]}"}
+                    type="button"
+                    phx-click="select_turn_diff"
+                    phx-value-turn-id={turn["turn_id"]}
+                    aria-current={if(active?, do: "true", else: "false")}
+                    class={[
+                      "w-full rounded-lg border p-2 text-left text-xs transition-colors",
+                      active? && "border-primary bg-primary/10",
+                      not active? && "border-outline-variant bg-surface hover:bg-surface-container"
+                    ]}
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-semibold">Turn #{idx}</span>
+                      <span class="font-mono text-[10px] text-on-surface-variant">{length(turn["files"] || [])} file(s)</span>
+                    </div>
+                    <p class="mt-0.5 truncate font-mono text-[10px] text-on-surface-variant">{turn["turn_id"]}</p>
+                    <div class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                      <span :if={is_integer(turn["total_additions"])} class="sigma-diff-stat-add">+{turn["total_additions"]}</span>
+                      <span :if={is_integer(turn["total_deletions"])} class="sigma-diff-stat-del">-{turn["total_deletions"]}</span>
+                      <span :if={turn["evidence"] == "legacy_tool_result_only"} class="text-on-surface-variant">legacy</span>
+                      <span :if={(turn["failed_patch_calls"] || []) != []} class="text-error">
+                        {length(turn["failed_patch_calls"])} failed
+                      </span>
+                      <span :if={(turn["unconfirmed_patch_calls"] || []) != []} class="text-warning">
+                        {length(turn["unconfirmed_patch_calls"])} unknown
+                      </span>
+                    </div>
+                  </button>
+                </li>
+              </ul>
+            </nav>
+
+            <section id="diff-turn-detail" aria-label="Selected turn diff" class="min-h-0 overflow-y-auto p-4 space-y-4">
+              <div :if={@selected_turn}>
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-outline-variant pb-2">
+                  <div>
+                    <code class="font-mono text-xs font-semibold">{@selected_turn["turn_id"]}</code>
+                    <p :if={@selected_turn["cwd"]} class="font-mono text-[11px] text-on-surface-variant">{@selected_turn["cwd"]}</p>
+                  </div>
+                  <.dm_badge size="sm" variant={if(@selected_turn["evidence"] == "confirmed_apply_patch", do: "primary", else: "secondary")}>
+                    {if(@selected_turn["evidence"] == "confirmed_apply_patch", do: "Confirmed apply_patch net diff", else: "Legacy tool-result evidence only")}
+                  </.dm_badge>
+                </div>
+
+                <div :if={@selected_turn["evidence"] == "legacy_tool_result_only"} id="diff-turn-legacy-notice" class="mt-3 rounded-lg border border-outline-variant bg-surface-container p-2.5 text-xs text-on-surface-variant">
+                  Historical session recorded before per-turn diff persistence. Only file paths explicitly confirmed in tool results are shown.
+                </div>
+
+                <div :if={(@selected_turn["failed_patch_calls"] || []) != []} id="diff-turn-failed-notice" class="mt-3 rounded-lg border border-error/30 bg-error/10 p-2.5 text-xs text-error">
+                  {length(@selected_turn["failed_patch_calls"])} failed <code class="font-mono">apply_patch</code> call(s) in this turn were excluded from confirmed file changes.
+                </div>
+
+                <div :if={(@selected_turn["unconfirmed_patch_calls"] || []) != []} id="diff-turn-unknown-notice" class="mt-3 rounded-lg border border-warning/30 bg-warning/10 p-2.5 text-xs text-warning">
+                  {length(@selected_turn["unconfirmed_patch_calls"])} <code class="font-mono">apply_patch</code> call(s) have unknown/unconfirmed outcome and are not attributed as applied changes.
+                </div>
+
+                <p :if={(@selected_turn["files"] || []) == []} id="diff-turn-net-zero" class="mt-4 text-xs text-on-surface-variant">
+                  Net zero confirmed file changes in this turn (e.g. edits cancelled out, or no patches succeeded).
+                </p>
+
+                <div :for={file <- @selected_turn["files"] || []} class="mt-3 overflow-hidden rounded-lg border border-outline-variant">
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-outline-variant bg-surface-container-low px-3 py-2 text-xs">
+                    <div class="flex items-center gap-2 font-mono">
+                      <span class={["sigma-diff-status-pill text-[10px] font-bold", turn_action_class(file["action"])]}>
+                        {file["action"]}
+                      </span>
+                      <span>
+                        <%= if file["old_path"] do %>
+                          {file["old_path"]} → {file["path"]}
+                        <% else %>
+                          {file["path"]}
+                        <% end %>
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-2 font-mono text-[11px]">
+                      <span :if={file["interleaved"]} class="text-warning">interleaved</span>
+                      <span :if={is_integer(file["additions"])} class="sigma-diff-stat-add">+{file["additions"]}</span>
+                      <span :if={is_integer(file["deletions"])} class="sigma-diff-stat-del">-{file["deletions"]}</span>
+                    </div>
+                  </div>
+                  <div :if={is_binary(file["patch"]) and file["patch"] != ""} class="sigma-diff-code font-mono text-xs">
+                    <% {parsed_lines, _, _} = Sigma.Coding.GitWorkspace.parse_unified_diff(file["patch"]) %>
+                    <div
+                      :for={line <- parsed_lines}
+                      data-line-type={line.type}
+                      class={["sigma-diff-line", diff_line_class(line.type)]}
+                    >
+                      <span class="sigma-diff-gutter">{line.old_line || ""}</span>
+                      <span class="sigma-diff-gutter">{line.new_line || ""}</span>
+                      <span class="sigma-diff-text">{line.text}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <div :if={@mode == "workspace" and @summary_loading? and is_nil(@summary)} id="diff-loading" class="flex flex-1 items-center justify-center gap-3 p-8 text-sm text-on-surface-variant">
           <.dm_loading_spinner size="sm" />
           <span>Inspecting workspace changes…</span>
         </div>
 
-        <div :if={@summary && @summary.status == :not_git_repo} id="diff-not-git-repo" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+        <div :if={@mode == "workspace" and @summary && @summary.status == :not_git_repo} id="diff-not-git-repo" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
           <.dm_mdi name="folder-outline" class="h-8 w-8 text-on-surface-variant" />
           <p class="text-sm font-semibold">Not a Git repository</p>
           <p class="max-w-md text-xs text-on-surface-variant">
@@ -164,19 +319,19 @@ defmodule Sigma.Web.SessionDiffComponents do
           </p>
         </div>
 
-        <div :if={@summary && @summary.status == :missing_directory} id="diff-missing-dir" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+        <div :if={@mode == "workspace" and @summary && @summary.status == :missing_directory} id="diff-missing-dir" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
           <.dm_mdi name="folder-alert-outline" class="h-8 w-8 text-error" />
           <p class="text-sm font-semibold text-error">Workspace directory not found</p>
           <p class="max-w-md font-mono text-xs text-on-surface-variant">{@effective_cwd}</p>
         </div>
 
-        <div :if={@summary && @summary.status == :error} id="diff-error" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+        <div :if={@mode == "workspace" and @summary && @summary.status == :error} id="diff-error" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
           <.dm_mdi name="alert-circle-outline" class="h-8 w-8 text-error" />
           <p class="text-sm font-semibold text-error">Could not read Git status</p>
           <p class="max-w-md text-xs text-on-surface-variant">{@summary.error}</p>
         </div>
 
-        <div :if={@summary && @summary.status == :ok} class="flex min-h-0 flex-1 flex-col">
+        <div :if={@mode == "workspace" and @summary && @summary.status == :ok} class="flex min-h-0 flex-1 flex-col">
           <div :if={@summary.empty_repo} id="diff-empty-repo-banner" role="status" class="border-b border-outline-variant bg-surface-container px-4 py-2 text-xs text-on-surface-variant">
             Empty repository (no commits yet). Staged and untracked files are shown below.
           </div>
@@ -404,6 +559,11 @@ defmodule Sigma.Web.SessionDiffComponents do
   defp status_pill_class("D"), do: "is-del"
   defp status_pill_class("R"), do: "is-rename"
   defp status_pill_class(_), do: "is-mod"
+
+  defp turn_action_class("add"), do: "is-add"
+  defp turn_action_class("delete"), do: "is-del"
+  defp turn_action_class("rename"), do: "is-rename"
+  defp turn_action_class(_), do: "is-mod"
 
   defp diff_line_class(:add), do: "sigma-diff-line-add"
   defp diff_line_class(:del), do: "sigma-diff-line-del"

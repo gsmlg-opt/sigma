@@ -17,6 +17,7 @@ defmodule Sigma.Agent.Backplane.Engine do
     PlanProjection,
     PluginResources,
     ToolCatalog,
+    TurnDiffDecorator,
     UserInput
   }
 
@@ -107,74 +108,100 @@ defmodule Sigma.Agent.Backplane.Engine do
   defp run_prepared(state, turn_id, authority, collaboration) do
     {eager, deferred} = partition_tools(state)
 
-    with {:ok, collaboration} <- prepare_discovery(state, turn_id, collaboration, deferred),
-         :ok <- hydrate_plan(state, collaboration.native_context),
-         {:ok, profiles} <- native_profiles(state, turn_id, authority, collaboration),
-         authority <- %{
-           authority
-           | grants:
-               Enum.map(eager, &Tool.name/1) ++
-                 Enum.map(
-                   collaboration.contracts,
-                   &Contract.canonical_name(&1.namespace, &1.name)
-                 ) ++
-                 Enum.flat_map(profiles, &Map.keys(&1.registry.tools))
-         },
-         {:ok, catalog} <-
-           catalog(state, turn_id, eager, authority, collaboration.contracts, profiles),
-         {:ok, conversation, responder} <-
-           start_conversation(state, turn_id, catalog, collaboration) do
-      state = %{
-        state
-        | backplane_catalog_tools: catalog.tools,
-          backplane_catalog_revision: Conversation.status(conversation).catalog_revision
-      }
-
-      try do
-        case Conversation.prompt(conversation, List.last(state.messages).content) do
-          {:ok, admission} ->
-            initial = List.last(state.messages)
-
-            require_async_delivery(
-              AsyncDelivery.runtime_admitted(state.writer, initial, turn_id, admission.message_id)
-            )
-
-            require_hook_feedback(admit_hook_feedback(state, initial, admission.message_id))
-
-            loop(
-              state,
-              conversation,
-              turn_id,
-              %{admission.message_id => initial},
-              MapSet.new(),
-              nil,
-              collaboration.native_context
-            )
-
-          {:error, error} ->
-            Sigma.Agent.__backplane_emit__(state, {:turn_error, normalize_error(error)})
-            {state, :failed}
+    turn_diff_tracker =
+      if state.native_tools and is_binary(state.cwd) do
+        case TurnDiffDecorator.start_tracker(turn_id, state.cwd, state.transcript_path) do
+          {:ok, pid} -> pid
+          _ -> nil
         end
-      after
-        if Process.alive?(conversation), do: GenServer.stop(conversation, :normal)
-        stop_responder(responder)
       end
-    else
-      {:error, error} ->
-        error =
-          if collaboration.binding do
-            case Sigma.Agent.Subagents.close(state.subagents) do
-              {:error, cleanup_error} -> cleanup_error
-              _ -> error
-            end
-          else
-            error
-          end
 
-        Sigma.Agent.__backplane_emit__(state, {:turn_error, normalize_error(error)})
-        {state, :failed}
+    try do
+      with {:ok, collaboration} <- prepare_discovery(state, turn_id, collaboration, deferred),
+           collaboration = attach_turn_diff_tracker(collaboration, turn_diff_tracker),
+           :ok <- hydrate_plan(state, collaboration.native_context),
+           {:ok, profiles} <- native_profiles(state, turn_id, authority, collaboration),
+           authority <- %{
+             authority
+             | grants:
+                 Enum.map(eager, &Tool.name/1) ++
+                   Enum.map(
+                     collaboration.contracts,
+                     &Contract.canonical_name(&1.namespace, &1.name)
+                   ) ++
+                   Enum.flat_map(profiles, &Map.keys(&1.registry.tools))
+           },
+           {:ok, catalog} <-
+             catalog(state, turn_id, eager, authority, collaboration.contracts, profiles),
+           {:ok, conversation, responder} <-
+             start_conversation(state, turn_id, catalog, collaboration) do
+        state = %{
+          state
+          | backplane_catalog_tools: catalog.tools,
+            backplane_catalog_revision: Conversation.status(conversation).catalog_revision
+        }
+
+        try do
+          case Conversation.prompt(conversation, List.last(state.messages).content) do
+            {:ok, admission} ->
+              initial = List.last(state.messages)
+
+              require_async_delivery(
+                AsyncDelivery.runtime_admitted(
+                  state.writer,
+                  initial,
+                  turn_id,
+                  admission.message_id
+                )
+              )
+
+              require_hook_feedback(admit_hook_feedback(state, initial, admission.message_id))
+
+              loop(
+                state,
+                conversation,
+                turn_id,
+                %{admission.message_id => initial},
+                MapSet.new(),
+                nil,
+                collaboration.native_context
+              )
+
+            {:error, error} ->
+              Sigma.Agent.__backplane_emit__(state, {:turn_error, normalize_error(error)})
+              {state, :failed}
+          end
+        after
+          if Process.alive?(conversation), do: GenServer.stop(conversation, :normal)
+          stop_responder(responder)
+        end
+      else
+        {:error, error} ->
+          error =
+            if collaboration.binding do
+              case Sigma.Agent.Subagents.close(state.subagents) do
+                {:error, cleanup_error} -> cleanup_error
+                _ -> error
+              end
+            else
+              error
+            end
+
+          Sigma.Agent.__backplane_emit__(state, {:turn_error, normalize_error(error)})
+          {state, :failed}
+      end
+    after
+      TurnDiffDecorator.stop_tracker(turn_diff_tracker)
     end
   end
+
+  defp attach_turn_diff_tracker(collaboration, nil), do: collaboration
+
+  defp attach_turn_diff_tracker(%{native_context: %{} = ctx} = collaboration, tracker) do
+    %{collaboration | native_context: Map.put(ctx, :turn_diff_tracker, tracker)}
+  end
+
+  defp attach_turn_diff_tracker(collaboration, _tracker), do: collaboration
 
   defp prepare_discovery(%{native_tools: false}, _turn_id, collaboration, _deferred),
     do: {:ok, collaboration}

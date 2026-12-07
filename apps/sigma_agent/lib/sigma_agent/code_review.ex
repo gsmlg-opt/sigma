@@ -256,7 +256,7 @@ defmodule Sigma.Agent.CodeReview do
       session_id: "review_#{review_id}",
       writer: nil,
       transcript_path: nil,
-      max_concurrent_threads_per_session: 0
+      max_concurrent_threads_per_session: 1
     ]
 
     result =
