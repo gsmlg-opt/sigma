@@ -494,7 +494,17 @@ defmodule Sigma.Agent.Backplane.Engine do
   end
 
   defp authority(state, turn_id) do
-    collaboration = if state.subagents, do: Sigma.Agent.Subagents.collaboration_tools(), else: []
+    collaboration =
+      if state.subagents do
+        tools = Sigma.Agent.Subagents.collaboration_tools()
+
+        case Map.get(state, :allowed_native_tools) do
+          allowed when is_list(allowed) -> Enum.filter(tools, &(&1 in allowed))
+          _ -> tools
+        end
+      else
+        []
+      end
 
     %{
       caller: state.session_id || "sigma",
@@ -540,15 +550,21 @@ defmodule Sigma.Agent.Backplane.Engine do
     goals = if state.goal_integration, do: NativeTools.goal_names(), else: []
     board = if archive != [] and state.subagents, do: NativeTools.board_names(), else: []
 
-    NativeTools.names(state.provider, state.model, state.provider_options) ++
-      NativeTools.environment_names() ++
-      resources ++
-      discovery ++
-      async ++
-      plugins ++
-      NativeTools.skill_names() ++
-      NativeTools.memory_names() ++
-      archive ++ goals ++ board
+    names =
+      NativeTools.names(state.provider, state.model, state.provider_options) ++
+        NativeTools.environment_names() ++
+        resources ++
+        discovery ++
+        async ++
+        plugins ++
+        NativeTools.skill_names() ++
+        NativeTools.memory_names() ++
+        archive ++ goals ++ board
+
+    case Map.get(state, :allowed_native_tools) do
+      allowed when is_list(allowed) -> Enum.filter(names, &(&1 in allowed))
+      _ -> names
+    end
   end
 
   defp prepare_goal(%{goal_integration: nil}, _authority, collaboration),

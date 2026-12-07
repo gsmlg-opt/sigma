@@ -2,7 +2,7 @@ defmodule Sigma.Web.SessionLive do
   use Sigma.Web, :live_view
 
   alias Sigma.Ai.ReasoningEffort
-  alias Sigma.Agent.{PluginInventory, SessionContext}
+  alias Sigma.Agent.{CodeReview, PluginInventory, SessionContext}
   alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills}
   alias Sigma.Coding.GitWorkspace
   alias Sigma.Session.ConfigManager
@@ -19,6 +19,7 @@ defmodule Sigma.Web.SessionLive do
   alias Sigma.Web.SessionDiffComponents
   alias Sigma.Web.SessionObservability
   alias Sigma.Web.SessionPlan
+  alias Sigma.Web.SessionReviewComponents
   alias Sigma.Web.SessionSubagents
   alias Sigma.Web.SessionTerminalComponents
   alias Phoenix.LiveView.AsyncResult
@@ -75,6 +76,7 @@ defmodule Sigma.Web.SessionLive do
       Sigma.Session.Titles.subscribe(sessions_dir)
       ConfigEvents.subscribe()
       Phoenix.PubSub.subscribe(Sigma.Web.PubSub, logs_topic(repo_key, session_id))
+      Phoenix.PubSub.subscribe(Sigma.Web.PubSub, review_topic(repo_key, session_id))
       Sigma.Logs.start_session(log_session_id)
     end
 
@@ -89,6 +91,7 @@ defmodule Sigma.Web.SessionLive do
         log_session_id
       )
       |> assign(:storage_path, storage_path)
+      |> load_saved_reviews()
       |> load_persisted_history()
       |> mount_chat_history()
       |> start_async(:session_load, fn ->
@@ -576,6 +579,11 @@ defmodule Sigma.Web.SessionLive do
   def handle_async(:workspace_diff_patch, _other, socket),
     do: {:noreply, assign(socket, :diff_patch_loading, false)}
 
+  def handle_async(:review_branches, {:ok, {:ok, branches}}, socket),
+    do: {:noreply, assign(socket, :review_branches, branches)}
+
+  def handle_async(:review_branches, _other, socket), do: {:noreply, socket}
+
   defp load_failed_session(socket, reason) do
     socket
     |> assign(:session_load, AsyncResult.failed(socket.assigns.session_load, reason))
@@ -965,6 +973,11 @@ defmodule Sigma.Web.SessionLive do
                 loading?={@diff_summary_loading}
               />
 
+              <SessionReviewComponents.review_trigger
+                reviews={@reviews}
+                open?={@review_drawer_open}
+              />
+
               <SessionTerminalComponents.terminal_trigger
                 catalog={@terminal_catalog}
                 session={@terminal_session}
@@ -1324,6 +1337,17 @@ defmodule Sigma.Web.SessionLive do
         patch={@diff_patch}
         patch_loading?={@diff_patch_loading}
         workdir={@workdir}
+        effective_cwd={@effective_cwd}
+      />
+
+      <SessionReviewComponents.review_drawer
+        open?={@review_drawer_open}
+        reviews={@reviews}
+        selected_review_id={@selected_review_id}
+        form={@review_form}
+        branches={@review_branches}
+        diff_summary={@diff_summary}
+        model_unavailable={@model_unavailable}
         effective_cwd={@effective_cwd}
       />
 
@@ -3542,6 +3566,74 @@ defmodule Sigma.Web.SessionLive do
 
   def handle_event("select_diff_file", _params, socket), do: {:noreply, socket}
 
+  def handle_event("open_review_drawer", _params, socket) do
+    {:noreply, open_review_drawer(socket)}
+  end
+
+  def handle_event("close_review_drawer", _params, socket) do
+    {:noreply, assign(socket, :review_drawer_open, false)}
+  end
+
+  def handle_event("review_drawer_keydown", %{"key" => "Escape"}, socket) do
+    if socket.assigns.review_drawer_open,
+      do: {:noreply, assign(socket, :review_drawer_open, false)},
+      else: {:noreply, socket}
+  end
+
+  def handle_event("review_drawer_keydown", _params, socket), do: {:noreply, socket}
+
+  def handle_event("review_form_change", params, socket) do
+    next =
+      socket.assigns.review_form
+      |> Map.merge(
+        Map.take(params, ["target_type", "branch", "sha", "custom_scope", "instructions"])
+      )
+
+    {:noreply, assign(socket, :review_form, next)}
+  end
+
+  def handle_event("start_review", params, socket) do
+    form =
+      socket.assigns.review_form
+      |> Map.merge(
+        Map.take(params, ["target_type", "branch", "sha", "custom_scope", "instructions"])
+      )
+
+    socket = assign(socket, :review_form, form)
+    target = review_target_from_form(form)
+    {:noreply, launch_standalone_review(socket, target)}
+  end
+
+  def handle_event("select_review", %{"id" => review_id}, socket) do
+    {:noreply, assign(socket, :selected_review_id, review_id)}
+  end
+
+  def handle_event("cancel_review", %{"id" => review_id}, socket) do
+    case CodeReview.cancel(review_id) do
+      :ok ->
+        {:noreply, put_flash(socket, :info, "Cancelling review…")}
+
+      {:error, :not_running} ->
+        {:noreply, load_saved_reviews(socket)}
+    end
+  end
+
+  def handle_event("review_open_finding_file", %{"path" => path}, socket)
+      when is_binary(path) and path != "" do
+    scope = find_file_scope(socket.assigns.diff_summary, path)
+    old_path = find_file_old_path(socket.assigns.diff_summary, scope, path)
+
+    socket =
+      socket
+      |> assign(:review_drawer_open, false)
+      |> open_workspace_diff_drawer()
+      |> load_workspace_diff_patch(%{scope: scope, path: path, old_path: old_path})
+
+    {:noreply, socket}
+  end
+
+  def handle_event("review_open_finding_file", _params, socket), do: {:noreply, socket}
+
   @impl true
   def handle_event(
         "discard_unrecorded_runs",
@@ -4289,11 +4381,24 @@ defmodule Sigma.Web.SessionLive do
     trimmed = String.trim(prompt)
 
     cond do
-      trimmed == "/diff" and images != [] ->
+      (trimmed == "/diff" or trimmed == "/review" or String.starts_with?(trimmed, "/review ")) and
+          images != [] ->
         {:rejected, put_flash(socket, :error, "Images cannot be combined with slash commands.")}
 
       trimmed == "/diff" ->
         {:handled, open_workspace_diff_drawer(socket)}
+
+      trimmed == "/review" or String.starts_with?(trimmed, "/review ") ->
+        case CodeReview.parse_command(trimmed) do
+          :open_drawer ->
+            {:handled, open_review_drawer(socket)}
+
+          {:start, target} ->
+            {:handled, socket |> open_review_drawer() |> launch_standalone_review(target)}
+
+          {:error, message} ->
+            {:rejected, put_flash(socket, :error, message)}
+        end
 
       true ->
         :passthrough
@@ -4301,6 +4406,173 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp dispatch_ui_command(_prompt, _images, _socket), do: :passthrough
+
+  defp open_review_drawer(socket) do
+    cwd = socket.assigns.effective_cwd
+
+    socket
+    |> assign(:review_drawer_open, true)
+    |> load_saved_reviews()
+    |> refresh_workspace_diff_summary()
+    |> start_async(:review_branches, fn -> GitWorkspace.branches(cwd) end)
+  end
+
+  defp load_saved_reviews(socket) do
+    reviews = CodeReview.list(socket.assigns.storage_path)
+
+    selected =
+      cond do
+        is_binary(socket.assigns[:selected_review_id]) and
+            Enum.any?(reviews, &(&1["review_id"] == socket.assigns.selected_review_id)) ->
+          socket.assigns.selected_review_id
+
+        reviews != [] ->
+          hd(reviews)["review_id"]
+
+        true ->
+          nil
+      end
+
+    socket
+    |> assign(:reviews, reviews)
+    |> assign(:selected_review_id, selected)
+  end
+
+  defp launch_standalone_review(socket, target) do
+    cond do
+      socket.assigns.model_unavailable ->
+        put_flash(socket, :error, "Choose a configured model before starting a review.")
+
+      true ->
+        case resolve_review_provider(socket) do
+          {:ok, {provider_mod, model_spec, provider_options}} ->
+            repo_key = ConfigManager.repository_key(socket.assigns.workdir)
+            topic = review_topic(repo_key, socket.assigns.session_id)
+            effective_cwd = socket.assigns.effective_cwd
+            system_config = ConfigManager.get_config()
+            global_agents = Map.get(system_config, "system_prompt")
+            context_discovery = Sigma.Session.ContextFiles.discover(nil, effective_cwd)
+            review_input_opts = Application.get_env(:sigma_web, :code_review_input_opts, [])
+
+            case CodeReview.start(
+                   parent_session_id: socket.assigns.session_id,
+                   transcript_path: socket.assigns.storage_path,
+                   cwd: effective_cwd,
+                   target: target,
+                   provider: provider_mod,
+                   model: model_spec,
+                   provider_options: provider_options,
+                   agents_context: [global_agents, context_discovery.content],
+                   review_input_opts: review_input_opts,
+                   on_update: fn record ->
+                     Phoenix.PubSub.broadcast(
+                       Sigma.Web.PubSub,
+                       topic,
+                       {:code_review_updated, record}
+                     )
+                   end
+                 ) do
+              {:ok, record} ->
+                socket
+                |> upsert_review_in_assigns(record)
+                |> assign(:selected_review_id, record["review_id"])
+                |> put_flash(:info, "Started standalone review (#{record["target"]["label"]}).")
+
+              {:error, message} ->
+                put_flash(socket, :error, message)
+            end
+
+          {:error, message} ->
+            put_flash(socket, :error, message)
+        end
+    end
+  end
+
+  defp resolve_review_provider(socket) do
+    session_meta = read_session_meta(socket.assigns.meta_path)
+
+    config =
+      Application.get_env(:sigma_web, :test_provider_config) ||
+        cond do
+          is_binary(socket.assigns.active_provider_id) and is_binary(socket.assigns.current_model) ->
+            case Models.resolve(socket.assigns.active_provider_id, socket.assigns.current_model) do
+              {:ok, resolved} -> resolved
+              _ -> session_provider_config(session_meta)
+            end
+
+          true ->
+            session_provider_config(session_meta)
+        end
+
+    case resolve_provider(config) do
+      {:ok, {provider_mod, model_id, provider_id, provider_options}} ->
+        {:ok, {provider_mod, agent_model(config, provider_id, model_id), provider_options}}
+
+      {:error, :model_unavailable} ->
+        {:error, "Choose a configured model before starting a review."}
+
+      {:error, reason} when is_binary(reason) ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, "Could not resolve model for review: #{inspect(reason)}"}
+    end
+  end
+
+  defp review_target_from_form(%{"target_type" => "base_branch"} = form),
+    do: %{"type" => "base_branch", "branch" => form["branch"] || ""}
+
+  defp review_target_from_form(%{"target_type" => "commit"} = form),
+    do: %{"type" => "commit", "sha" => form["sha"] || ""}
+
+  defp review_target_from_form(%{"target_type" => "custom"} = form) do
+    scope =
+      case form["custom_scope"] do
+        "base_branch" -> %{"type" => "base_branch", "branch" => form["branch"] || ""}
+        "commit" -> %{"type" => "commit", "sha" => form["sha"] || ""}
+        _ -> %{"type" => "uncommitted"}
+      end
+
+    %{
+      "type" => "custom",
+      "instructions" => form["instructions"] || "",
+      "scope" => scope
+    }
+  end
+
+  defp review_target_from_form(_form), do: %{"type" => "uncommitted"}
+
+  defp upsert_review_in_assigns(socket, %{"review_id" => id} = record) do
+    reviews = socket.assigns.reviews
+
+    updated =
+      case Enum.find_index(reviews, &(&1["review_id"] == id)) do
+        nil -> [record | reviews]
+        idx -> List.replace_at(reviews, idx, record)
+      end
+
+    assign(socket, :reviews, updated)
+  end
+
+  defp find_file_scope(%{status: :ok} = summary, path) do
+    cond do
+      Enum.any?(summary.unstaged, &(&1.path == path)) -> :unstaged
+      Enum.any?(summary.staged, &(&1.path == path)) -> :staged
+      Enum.any?(summary.untracked, &(&1.path == path)) -> :untracked
+      true -> :unstaged
+    end
+  end
+
+  defp find_file_scope(_summary, _path), do: :unstaged
+
+  defp find_file_old_path(%{status: :ok} = summary, scope, path) do
+    case Enum.find(Map.get(summary, scope, []), &(&1.path == path)) do
+      %{old_path: old_path} -> old_path
+      _ -> nil
+    end
+  end
+
+  defp find_file_old_path(_summary, _scope, _path), do: nil
 
   defp open_workspace_diff_drawer(socket) do
     socket
@@ -4440,6 +4712,12 @@ defmodule Sigma.Web.SessionLive do
 
   defp prompt_admission(socket, {:rejected, reason}) do
     {:rejected, put_flash(socket, :error, "Prompt rejected: #{inspect(reason)}")}
+  end
+
+  @impl true
+  def handle_info({:code_review_updated, %{"review_id" => _id} = record}, socket) do
+    socket = upsert_review_in_assigns(socket, record)
+    {:noreply, socket}
   end
 
   @impl true
@@ -5728,6 +6006,17 @@ defmodule Sigma.Web.SessionLive do
     |> assign(:diff_patch, nil)
     |> assign(:diff_patch_loading, false)
     |> assign(:diff_request_seq, 0)
+    |> assign(:review_drawer_open, false)
+    |> assign(:reviews, [])
+    |> assign(:selected_review_id, nil)
+    |> assign(:review_branches, [])
+    |> assign(:review_form, %{
+      "target_type" => "uncommitted",
+      "branch" => "main",
+      "sha" => "HEAD",
+      "custom_scope" => "uncommitted",
+      "instructions" => ""
+    })
     |> assign(:encoded_repository, encoded_repository)
     |> assign(:sessions_dir, sessions_dir)
     |> assign(:agent, nil)
@@ -6221,6 +6510,7 @@ defmodule Sigma.Web.SessionLive do
 
   defp session_topic(repo_key, session_id), do: "session:#{repo_key}:#{session_id}"
   defp logs_topic(repo_key, session_id), do: "sigma:logs:#{repo_key}:#{session_id}"
+  defp review_topic(repo_key, session_id), do: "sigma:reviews:#{repo_key}:#{session_id}"
 
   defp session_skills_context(effective_cwd) do
     (effective_cwd |> Skills.Catalog.build() |> Skills.Catalog.automatic()) ++
@@ -6230,6 +6520,11 @@ defmodule Sigma.Web.SessionLive do
   defp slash_commands(cwd) do
     builtins = [
       %{value: "/diff", label: "/diff", description: "Inspect workspace Git changes"},
+      %{
+        value: "/review",
+        label: "/review",
+        description: "Start a standalone read-only code review"
+      },
       %{value: "/init", label: "/init", description: "Create or update AGENTS.md"},
       %{
         value: "/reload-tools",

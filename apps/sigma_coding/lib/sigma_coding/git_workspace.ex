@@ -322,6 +322,516 @@ defmodule Sigma.Coding.GitWorkspace do
   end
 
   @doc """
+  Lists local branch names in `cwd`.
+  """
+  @spec branches(String.t(), keyword()) :: {:ok, [String.t()]} | {:error, term()}
+  def branches(cwd, opts \\ []) when is_binary(cwd) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    case run_git(Path.expand(cwd), ["branch", "--format=%(refname:short)"],
+           timeout_ms: timeout_ms
+         ) do
+      {:ok, output, 0} ->
+        list =
+          output
+          |> String.split("\n", trim: true)
+          |> Enum.map(&String.trim/1)
+          |> Enum.reject(&(&1 == ""))
+
+        {:ok, list}
+
+      {:ok, output, _code} ->
+        {:error, String.trim(output)}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  @doc """
+  Captures a read-only snapshot of Git HEAD, index, and working-tree state so
+  callers can verify no files were written, staged, or committed.
+  """
+  @spec mutation_snapshot(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
+  def mutation_snapshot(cwd, opts \\ []) when is_binary(cwd) do
+    expanded_cwd = Path.expand(cwd)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    with {:ok, repo} <- inspect_repo(expanded_cwd, timeout_ms),
+         {:ok, raw_status, 0} <-
+           run_git(
+             repo.repo_root,
+             ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
+             timeout_ms: timeout_ms,
+             max_bytes: 4_000_000
+           ) do
+      index_hash =
+        case File.read(Path.join(repo.git_dir, "index")) do
+          {:ok, bytes} -> :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+          _ -> nil
+        end
+
+      {staged, unstaged, untracked} = parse_porcelain_z(raw_status)
+
+      file_hashes =
+        (staged ++ unstaged ++ untracked)
+        |> Enum.map(& &1.path)
+        |> Enum.uniq()
+        |> Enum.sort()
+        |> Map.new(fn rel ->
+          full = Path.join(repo.repo_root, rel)
+
+          digest =
+            case File.read(full) do
+              {:ok, data} -> :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)
+              _ -> :missing_or_unreadable
+            end
+
+          {rel, digest}
+        end)
+
+      {:ok,
+       %{
+         head_sha: repo.head_sha,
+         branch: repo.branch,
+         index_hash: index_hash,
+         status_raw_hash: :crypto.hash(:sha256, raw_status) |> Base.encode16(case: :lower),
+         file_hashes: file_hashes
+       }}
+    end
+  end
+
+  @default_review_max_bytes 512_000
+
+  @doc """
+  Resolves a review target and prepares model-oriented diff input (distinct from
+  the UI drawer's display-truncated patch previews).
+
+  Supported targets:
+  - `%{"type" => "uncommitted"}` (staged + unstaged + untracked files)
+  - `%{"type" => "base_branch", "branch" => branch}` (diff from `merge-base(branch, HEAD)..HEAD`)
+  - `%{"type" => "commit", "sha" => ref}` (resolved commit SHA)
+  - `%{"type" => "custom", "instructions" => text, "scope" => scope_target}`
+  """
+  @spec review_input(String.t(), map(), keyword()) :: {:ok, map()} | {:error, String.t()}
+  def review_input(cwd, target, opts \\ []) when is_binary(cwd) and is_map(target) do
+    expanded_cwd = Path.expand(cwd)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+    max_bytes = Keyword.get(opts, :max_bytes, @default_review_max_bytes)
+
+    if not File.dir?(expanded_cwd) do
+      {:error, "Workspace directory does not exist."}
+    else
+      case inspect_repo(expanded_cwd, timeout_ms) do
+        {:ok, repo} ->
+          resolve_review_target(repo, normalize_review_target(target), max_bytes, timeout_ms)
+
+        {:error, :not_git_repo} ->
+          {:error, "Workspace is not a Git repository."}
+
+        {:error, reason} ->
+          {:error, "Could not inspect Git repository: #{format_error(reason)}"}
+      end
+    end
+  end
+
+  defp normalize_review_target(target) do
+    type = to_string(target["type"] || target[:type] || "uncommitted")
+
+    case type do
+      "base_branch" ->
+        %{
+          "type" => "base_branch",
+          "branch" => String.trim(to_string(target["branch"] || target[:branch] || ""))
+        }
+
+      "commit" ->
+        %{
+          "type" => "commit",
+          "sha" => String.trim(to_string(target["sha"] || target[:sha] || ""))
+        }
+
+      "custom" ->
+        scope = target["scope"] || target[:scope] || %{"type" => "uncommitted"}
+
+        %{
+          "type" => "custom",
+          "instructions" =>
+            String.trim(to_string(target["instructions"] || target[:instructions] || "")),
+          "scope" => normalize_review_target(scope)
+        }
+
+      _ ->
+        %{"type" => "uncommitted"}
+    end
+  end
+
+  defp resolve_review_target(repo, %{"type" => "uncommitted"}, max_bytes, timeout_ms) do
+    with {:ok, summary} <- build_summary(repo.repo_root, repo, 500, max_bytes, timeout_ms) do
+      omitted = []
+
+      omitted =
+        if summary.truncated_files,
+          do: ["File list exceeded 500 entries" | omitted],
+          else: omitted
+
+      budget_per_section = max(div(max_bytes, 3), 16_384)
+
+      {staged_text, omitted} =
+        read_review_git_diff(
+          repo.repo_root,
+          ["--cached", "-M"],
+          budget_per_section,
+          timeout_ms,
+          "staged diff",
+          omitted
+        )
+
+      {unstaged_text, omitted} =
+        read_review_git_diff(
+          repo.repo_root,
+          ["-M"],
+          budget_per_section,
+          timeout_ms,
+          "unstaged diff",
+          omitted
+        )
+
+      {untracked_sections, omitted} =
+        read_review_untracked_files(
+          repo.repo_root,
+          summary.untracked,
+          budget_per_section,
+          omitted
+        )
+
+      sections =
+        []
+        |> append_section("Staged Changes (index vs HEAD)", staged_text)
+        |> append_section("Unstaged Changes (worktree vs index)", unstaged_text)
+        |> append_section("Untracked New Files", untracked_sections)
+
+      content =
+        if sections == [],
+          do: "(No uncommitted changes found in working tree or index.)",
+          else: Enum.join(sections, "\n\n")
+
+      head_short =
+        if is_binary(repo.head_sha), do: String.slice(repo.head_sha, 0, 7), else: "unborn"
+
+      {:ok,
+       %{
+         target: %{
+           "type" => "uncommitted",
+           "label" => "Uncommitted changes"
+         },
+         snapshot: %{
+           "head_sha" => repo.head_sha,
+           "branch" => repo.branch,
+           "fingerprint" => summary.fingerprint,
+           "snapshot_id" =>
+             "#{repo.branch || "HEAD"}@#{head_short}##{summary.fingerprint || "clean"}",
+           "input_complete" => omitted == [],
+           "omitted_reasons" => Enum.reverse(omitted),
+           "file_count" => summary.counts.unique_files
+         },
+         has_changes: summary.counts.total_entries > 0,
+         content: content
+       }}
+    end
+  end
+
+  defp resolve_review_target(
+         repo,
+         %{"type" => "base_branch", "branch" => ""},
+         _max_bytes,
+         _timeout_ms
+       ) do
+    _ = repo
+    {:error, "Base branch name is required."}
+  end
+
+  defp resolve_review_target(
+         repo,
+         %{"type" => "base_branch", "branch" => branch},
+         max_bytes,
+         timeout_ms
+       ) do
+    cond do
+      repo.empty_repo or is_nil(repo.head_sha) ->
+        {:error, "Repository has no commits yet (HEAD is unborn)."}
+
+      true ->
+        with {:ok, base_sha} <- resolve_ref(repo.repo_root, branch, timeout_ms: timeout_ms),
+             {:ok, merge_base_sha} <-
+               merge_base(repo.repo_root, branch, "HEAD", timeout_ms: timeout_ms) do
+          {stat_out, _} =
+            case run_git(
+                   repo.repo_root,
+                   [
+                     "-c",
+                     "core.quotepath=false",
+                     "diff",
+                     "--name-only",
+                     "#{merge_base_sha}..HEAD"
+                   ], timeout_ms: timeout_ms) do
+              {:ok, out, 0} -> {out, 0}
+              _ -> {"", 1}
+            end
+
+          files = String.split(stat_out, "\n", trim: true)
+
+          {diff_text, omitted} =
+            read_review_git_diff(
+              repo.repo_root,
+              ["-M", "#{merge_base_sha}..HEAD"],
+              max_bytes,
+              timeout_ms,
+              "branch diff #{branch}..HEAD",
+              []
+            )
+
+          short_base = String.slice(merge_base_sha, 0, 7)
+          short_head = String.slice(repo.head_sha, 0, 7)
+
+          {:ok,
+           %{
+             target: %{
+               "type" => "base_branch",
+               "branch" => branch,
+               "base_branch_sha" => base_sha,
+               "merge_base_sha" => merge_base_sha,
+               "label" => "Branch vs #{branch} (#{short_base}..#{short_head})"
+             },
+             snapshot: %{
+               "head_sha" => repo.head_sha,
+               "branch" => repo.branch,
+               "merge_base_sha" => merge_base_sha,
+               "fingerprint" => "#{short_base}..#{short_head}",
+               "snapshot_id" => "#{short_base}..#{short_head}",
+               "input_complete" => omitted == [],
+               "omitted_reasons" => Enum.reverse(omitted),
+               "file_count" => length(files)
+             },
+             has_changes: files != [] or String.trim(diff_text) != "",
+             content:
+               if(String.trim(diff_text) == "",
+                 do:
+                   "(No differences between merge-base #{merge_base_sha} of #{branch} and HEAD #{repo.head_sha}.)",
+                 else:
+                   "### Diff from merge-base #{merge_base_sha} (#{branch}) to HEAD #{repo.head_sha}\n\n" <>
+                     diff_text
+               )
+           }}
+        else
+          {:error, {:invalid_ref, ref, _}} ->
+            {:error, "Base branch '#{ref}' not found."}
+
+          {:error, {:merge_base_failed, ref, msg}} ->
+            {:error, "Could not compute merge-base with '#{ref}': #{msg}"}
+
+          {:error, reason} ->
+            {:error, format_error(reason)}
+        end
+    end
+  end
+
+  defp resolve_review_target(_repo, %{"type" => "commit", "sha" => ""}, _max_bytes, _timeout_ms) do
+    {:error, "Commit SHA or ref is required."}
+  end
+
+  defp resolve_review_target(repo, %{"type" => "commit", "sha" => ref}, max_bytes, timeout_ms) do
+    with {:ok, resolved_sha} <- resolve_ref(repo.repo_root, ref, timeout_ms: timeout_ms) do
+      short_sha = String.slice(resolved_sha, 0, 7)
+
+      files =
+        case run_git(
+               repo.repo_root,
+               [
+                 "-c",
+                 "core.quotepath=false",
+                 "diff-tree",
+                 "--no-commit-id",
+                 "--name-only",
+                 "-r",
+                 "--root",
+                 resolved_sha
+               ],
+               timeout_ms: timeout_ms
+             ) do
+          {:ok, out, 0} -> String.split(out, "\n", trim: true)
+          _ -> []
+        end
+
+      {show_text, omitted} =
+        case run_git(
+               repo.repo_root,
+               [
+                 "-c",
+                 "core.quotepath=false",
+                 "show",
+                 "--no-color",
+                 "-M",
+                 "--format=medium",
+                 "--stat",
+                 "--patch",
+                 resolved_sha
+               ],
+               timeout_ms: timeout_ms,
+               max_bytes: max_bytes
+             ) do
+          {:ok, out, 0} ->
+            {out, []}
+
+          {:truncated, partial} ->
+            {cleaned, _} = clip_bytes_cleanly(partial, max_bytes)
+
+            {cleaned,
+             ["Commit #{short_sha} diff exceeded #{format_bytes(max_bytes)} review input budget"]}
+
+          {:ok, out, _code} ->
+            {"", ["Could not read commit #{short_sha}: #{String.trim(out)}"]}
+
+          {:error, reason} ->
+            {"", ["Could not read commit #{short_sha}: #{format_error(reason)}"]}
+        end
+
+      {:ok,
+       %{
+         target: %{
+           "type" => "commit",
+           "sha" => ref,
+           "resolved_sha" => resolved_sha,
+           "label" => "Commit #{short_sha}"
+         },
+         snapshot: %{
+           "head_sha" => repo.head_sha,
+           "branch" => repo.branch,
+           "resolved_sha" => resolved_sha,
+           "fingerprint" => resolved_sha,
+           "snapshot_id" => short_sha,
+           "input_complete" => omitted == [],
+           "omitted_reasons" => omitted,
+           "file_count" => length(files)
+         },
+         has_changes: files != [] or String.trim(show_text) != "",
+         content: show_text
+       }}
+    else
+      {:error, {:invalid_ref, bad, _}} -> {:error, "Commit '#{bad}' could not be resolved."}
+      {:error, reason} -> {:error, format_error(reason)}
+    end
+  end
+
+  defp resolve_review_target(
+         _repo,
+         %{"type" => "custom", "instructions" => ""},
+         _max_bytes,
+         _timeout_ms
+       ) do
+    {:error, "Custom review instructions are required."}
+  end
+
+  defp resolve_review_target(
+         repo,
+         %{"type" => "custom", "instructions" => instructions, "scope" => scope},
+         max_bytes,
+         timeout_ms
+       ) do
+    safe_scope =
+      if scope["type"] == "custom",
+        do: %{"type" => "uncommitted"},
+        else: scope
+
+    with {:ok, scoped} <- resolve_review_target(repo, safe_scope, max_bytes, timeout_ms) do
+      {:ok,
+       %{
+         target: %{
+           "type" => "custom",
+           "instructions" => instructions,
+           "scope" => scoped.target,
+           "label" => "Custom review · #{scoped.target["label"]}"
+         },
+         snapshot: scoped.snapshot,
+         has_changes: scoped.has_changes,
+         content: scoped.content
+       }}
+    end
+  end
+
+  defp read_review_git_diff(repo_root, extra_args, max_bytes, timeout_ms, label, omitted) do
+    args = ["-c", "core.quotepath=false", "diff", "--no-color"] ++ extra_args
+
+    case run_git(repo_root, args, timeout_ms: timeout_ms, max_bytes: max_bytes) do
+      {:ok, out, 0} ->
+        omitted =
+          if binary_diff_output?(out),
+            do: ["Binary file changes in #{label} cannot be read as text" | omitted],
+            else: omitted
+
+        {out, omitted}
+
+      {:truncated, partial} ->
+        {cleaned, _} = clip_bytes_cleanly(partial, max_bytes)
+        {cleaned, ["#{label} exceeded #{format_bytes(max_bytes)} review input budget" | omitted]}
+
+      {:ok, out, _code} ->
+        {"", ["Failed to read #{label}: #{String.trim(out)}" | omitted]}
+
+      {:error, reason} ->
+        {"", ["Failed to read #{label}: #{format_error(reason)}" | omitted]}
+    end
+  end
+
+  defp read_review_untracked_files(repo_root, entries, max_bytes, omitted) do
+    {parts, _used, omitted} =
+      Enum.reduce(entries, {[], 0, omitted}, fn entry, {acc, used, omit_acc} ->
+        full = Path.join(repo_root, entry.path)
+
+        cond do
+          entry.binary ->
+            {acc, used, ["Untracked binary file skipped: #{entry.path}" | omit_acc]}
+
+          used >= max_bytes ->
+            {acc, used,
+             ["Untracked file omitted (review input budget exceeded): #{entry.path}" | omit_acc]}
+
+          true ->
+            remaining = max_bytes - used
+
+            case read_prefix(full, remaining + 1) do
+              {:ok, data} ->
+                if byte_size(data) > remaining do
+                  {clipped, _} = clip_bytes_cleanly(data, remaining)
+                  section = "### Untracked file: #{entry.path} (truncated)\n```\n#{clipped}\n```"
+
+                  {[section | acc], max_bytes,
+                   ["Untracked file truncated: #{entry.path}" | omit_acc]}
+                else
+                  section = "### Untracked file: #{entry.path}\n```\n#{data}\n```"
+                  {[section | acc], used + byte_size(data), omit_acc}
+                end
+
+              {:error, reason} ->
+                {acc, used,
+                 [
+                   "Could not read untracked file #{entry.path}: #{format_error(reason)}"
+                   | omit_acc
+                 ]}
+            end
+        end
+      end)
+
+    {parts |> Enum.reverse() |> Enum.join("\n\n"), omitted}
+  end
+
+  defp append_section(acc, _heading, ""), do: acc
+
+  defp append_section(acc, heading, text) do
+    if String.trim(text) == "", do: acc, else: acc ++ ["## #{heading}\n\n#{text}"]
+  end
+
+  @doc """
   Parses unified diff text into structured lines with old/new line numbers.
   """
   @spec parse_unified_diff(String.t()) ::

@@ -10,8 +10,10 @@ defmodule Sigma.Agent.Application do
     children = [
       {Registry, keys: :unique, name: Sigma.Agent.RepositoryRegistry},
       {Registry, keys: :unique, name: Sigma.Agent.ProtocolSubscriptionRegistry},
+      {Registry, keys: :unique, name: Sigma.Agent.CodeReview.Registry},
       {DynamicSupervisor,
        name: Sigma.Agent.ProtocolSubscriptionSupervisor, strategy: :one_for_one},
+      {Task.Supervisor, name: Sigma.Agent.CodeReview.Supervisor},
       Sigma.Agent.Terminals.ResourceLedger,
       {DynamicSupervisor, name: Sigma.Agent.DynamicSupervisor, strategy: :one_for_one}
     ]

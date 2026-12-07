@@ -71,6 +71,7 @@ defmodule Sigma.Agent do
     :native_memory_root,
     :native_plugins,
     :configured_plugin_activation,
+    :allowed_native_tools,
     :start_hook_pending,
     :hook_async_contexts,
     :hook_async_runtime,
@@ -503,6 +504,7 @@ defmodule Sigma.Agent do
           else: :configured
         ),
       configured_plugin_activation: not Keyword.has_key?(opts, :native_plugins),
+      allowed_native_tools: Keyword.get(opts, :allowed_native_tools),
       subagents: opts[:subagents]
     }
 
