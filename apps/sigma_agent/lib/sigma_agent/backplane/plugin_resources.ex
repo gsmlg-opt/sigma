@@ -4,9 +4,10 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   One application-owned writer serializes requests under the configured root.
   Catalog reads use the public Plugin Protocol client and never create files.
-  Requests retain their original Runtime invocation and exact arguments. Exact
-  retries return the saved receipt without another write. Native calls retain
-  their public request identity and wait for an explicit settings or Protocol
+  Requests retain their original Runtime invocation, exact arguments, normalized
+  marketplace source, plugin ID, and pinned release ID. Exact retries return the
+  saved receipt without another write or network call. Native calls retain their
+  public request identity and wait for an explicit settings or Protocol
   installation. Host outcomes are durable facts separate from Runtime settlement;
   late installation never rewrites an already settled tool result. Native calls
   never install or activate plugins automatically.
@@ -24,30 +25,100 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   @identity_fields ~w(caller run_id incarnation step_id attempt_id invocation_id enclosing_invocation_id tool_call_id turn_id)a
 
+  @doc "Returns whether at least one enabled plugin marketplace is available for the given config."
+  def available?(nil), do: false
+
+  def available?(:configured) do
+    available?(apply(ConfigManager, :get_plugin_config, []) || %{})
+  end
+
+  def available?(config) when is_map(config) do
+    apply(ConfigManager, :enabled_plugin_marketplaces, [config]) != []
+  end
+
+  def available?(_), do: false
+
+  @doc "Opens a multi-marketplace plugin host from settings (`:configured`), an explicit map, or `nil`."
   def open(nil), do: {:ok, nil}
 
-  def open(%{"registryUrl" => url} = config) when is_binary(url) and url != "" do
+  def open(:configured) do
+    open(apply(ConfigManager, :get_plugin_config, []) || %{})
+  end
+
+  def open(config) when is_map(config) do
+    sources = apply(ConfigManager, :enabled_plugin_marketplaces, [config])
+
+    if sources == [] do
+      {:ok, nil}
+    else
+      root =
+        (config["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins"))
+        |> Path.expand()
+
+      entries = Enum.map(sources, &build_source/1)
+      first = hd(entries)
+
+      with {:ok, writer} <- writer(root) do
+        {:ok,
+         %{
+           root: root,
+           writer: writer,
+           sources: entries,
+           client: first.client,
+           registry_url: first.registry_url,
+           single_source?: false
+         }}
+      end
+    end
+  end
+
+  def open(_config),
+    do: error(:validation, "plugin configuration must be a map, :configured, or nil")
+
+  @doc "Opens a single normalized marketplace entry without merging other configured sources."
+  def open_source(%{"registryUrl" => url} = source) when is_binary(url) and url != "" do
     root =
-      config["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins")
+      (source["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins"))
+      |> Path.expand()
 
-    root = Path.expand(root)
+    entry = build_source(source)
 
-    {headers, auth} = marketplace_auth(config)
+    with {:ok, writer} <- writer(root) do
+      {:ok,
+       %{
+         root: root,
+         writer: writer,
+         sources: [entry],
+         client: entry.client,
+         registry_url: entry.registry_url,
+         single_source?: true
+       }}
+    end
+  end
+
+  def open_source(_source),
+    do: error(:validation, "plugin marketplace source requires registryUrl")
+
+  defp build_source(%{"registryUrl" => url} = source) do
+    normalized_url = apply(ConfigManager, :normalize_marketplace_url, [url])
+    {headers, auth} = marketplace_auth(source)
 
     client =
       Client.new(
-        base_url: url,
+        base_url: normalized_url,
         headers: headers,
         auth: auth,
         transport: &transport/1
       )
 
-    with {:ok, writer} <- writer(root),
-         do: {:ok, %{root: root, writer: writer, client: client, registry_url: client.base_url}}
+    %{
+      registry_url: client.base_url,
+      name: source["name"],
+      builtin: source["builtin"] == true,
+      client: client,
+      source: source
+    }
   end
-
-  def open(_config),
-    do: error(:validation, "plugin configuration requires registryUrl")
 
   defp marketplace_auth(config) do
     headers = Enum.to_list(config["headers"] || %{})
@@ -69,6 +140,59 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     end
   end
 
+  @doc "Encodes an unambiguous marketplace-qualified tool_id selector for `request_plugin_install`."
+  def encode_tool_id(registry_url, plugin_id, release_id \\ nil)
+      when is_binary(registry_url) and is_binary(plugin_id) do
+    base = apply(ConfigManager, :normalize_marketplace_url, [registry_url])
+
+    params =
+      if is_binary(release_id) and release_id != "" do
+        "plugin_id=#{URI.encode_www_form(plugin_id)}&release_id=#{URI.encode_www_form(release_id)}"
+      else
+        "plugin_id=#{URI.encode_www_form(plugin_id)}"
+      end
+
+    base <> "#" <> params
+  end
+
+  @doc "Parses a qualified or bare `tool_id` selector."
+  def parse_tool_id(tool_id) when is_binary(tool_id) and tool_id != "" do
+    if String.starts_with?(tool_id, ["http://", "https://"]) and String.contains?(tool_id, "#") do
+      [raw_url, fragment] = String.split(tool_id, "#", parts: 2)
+      url = apply(ConfigManager, :normalize_marketplace_url, [raw_url])
+      params = URI.decode_query(fragment)
+      plugin_id = params["plugin_id"]
+      release_id = params["release_id"]
+
+      cond do
+        url == "" ->
+          {:error, :invalid_tool_id}
+
+        not (is_binary(plugin_id) and plugin_id != "") ->
+          {:error, :invalid_tool_id}
+
+        not (is_nil(release_id) or (is_binary(release_id) and release_id != "")) ->
+          {:error, :invalid_tool_id}
+
+        true ->
+          {:ok, {:qualified, url, plugin_id, release_id}}
+      end
+    else
+      {:ok, {:unqualified, tool_id}}
+    end
+  end
+
+  def parse_tool_id(_), do: {:error, :invalid_tool_id}
+
+  @doc "Extracts the canonical plugin ID from a bare or marketplace-qualified tool_id."
+  def extract_plugin_id(tool_id) do
+    case parse_tool_id(tool_id) do
+      {:ok, {:qualified, _url, plugin_id, _release_id}} -> plugin_id
+      {:ok, {:unqualified, plugin_id}} -> plugin_id
+      {:error, _} -> tool_id
+    end
+  end
+
   def start_link(root), do: GenServer.start_link(__MODULE__, root, name: via(root))
 
   @doc "Resolves the application writer for a new run without reading or rewriting storage."
@@ -79,39 +203,358 @@ defmodule Sigma.Agent.Backplane.PluginResources do
   end
 
   def list_candidates(operation, _context) do
-    with {:ok, host} <- host(operation),
-         {:ok, catalog} <- Client.catalog(host.client) do
-      {:ok, catalog}
-    else
-      {:error, %Error{}} = error ->
-        error
+    with {:ok, host} <- host(operation) do
+      sources = host_sources(host)
 
-      {:error, reason} ->
-        error(:execution_failure, "plugin catalog request failed", reason)
+      results =
+        sources
+        |> Task.async_stream(&fetch_source_catalog/1, timeout: 60_000, on_timeout: :kill_task)
+        |> Enum.zip_with(sources, fn
+          {:ok, {:ok, items}}, source -> {:ok, source, items}
+          {:ok, {:error, reason}}, source -> {:error, source, reason}
+          {:exit, reason}, source -> {:error, source, reason}
+        end)
+
+      {entries, errors} =
+        Enum.reduce(results, {[], []}, fn
+          {:ok, source, items}, {acc_entries, acc_errors} ->
+            enriched = Enum.map(items, &enrich_catalog_entry(&1, source))
+            {acc_entries ++ enriched, acc_errors}
+
+          {:error, source, reason}, {acc_entries, acc_errors} ->
+            {acc_entries,
+             acc_errors ++
+               [
+                 %{
+                   "registry_url" => source.registry_url,
+                   "error" => format_catalog_error(reason)
+                 }
+               ]}
+        end)
+
+      if length(errors) == length(sources) do
+        error(:execution_failure, "plugin catalog request failed", errors)
+      else
+        {:ok,
+         %{
+           "data" => entries,
+           "marketplaces" =>
+             Enum.map(sources, fn source ->
+               %{
+                 "registry_url" => source.registry_url,
+                 "name" => source.name,
+                 "builtin" => source.builtin
+               }
+             end),
+           "errors" => errors,
+           "next_cursor" => nil
+         }}
+      end
     end
   end
 
+  defp fetch_source_catalog(source) do
+    fetch_catalog_pages(source.client, nil, MapSet.new(), [])
+  end
+
+  defp fetch_catalog_pages(client, cursor, seen, pages) do
+    with {:ok, %{"data" => entries} = page} when is_list(entries) <-
+           Client.catalog(client, cursor: cursor),
+         true <- Enum.all?(entries, &catalog_entry?/1) do
+      pages = [entries | pages]
+
+      case page["next_cursor"] do
+        nil ->
+          {:ok, pages |> Enum.reverse() |> Enum.concat() |> Enum.uniq_by(& &1["plugin_id"])}
+
+        next when is_binary(next) and next != "" ->
+          if MapSet.member?(seen, next),
+            do: {:error, :invalid_marketplace_catalog},
+            else: fetch_catalog_pages(client, next, MapSet.put(seen, next), pages)
+
+        _ ->
+          {:error, :invalid_marketplace_catalog}
+      end
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_marketplace_catalog}
+    end
+  end
+
+  defp catalog_entry?(%{"plugin_id" => id}) when is_binary(id) and id != "", do: true
+  defp catalog_entry?(_), do: false
+
+  defp enrich_catalog_entry(entry, source) do
+    plugin_id = entry["plugin_id"]
+    release_id = entry["release_id"]
+
+    entry
+    |> Map.put("registry_url", source.registry_url)
+    |> Map.put("tool_id", encode_tool_id(source.registry_url, plugin_id, release_id))
+  end
+
+  defp format_catalog_error({:http_status, status}), do: "HTTP #{status}"
+  defp format_catalog_error(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_catalog_error(reason), do: inspect(reason)
+
   def request_install(arguments, operation) do
     with {:ok, host} <- host(operation),
-         {:ok, request} <-
-           GenServer.call(
-             host.writer,
-             {:request, host.registry_url, arguments, operation},
-             :infinity
-           ) do
+         :ok <- validate_install_arguments(arguments),
+         {:ok, request} <- find_or_create_request(host, arguments, operation) do
       if is_binary(request["plugin_request_id"]),
         do: observe_installation(host, request, operation),
         else: {:ok, request}
+    else
+      {:error, %Error{class: class} = err}
+      when class in [:validation, :not_found] ->
+        if is_binary(Map.get(operation, :plugin_request_id)) do
+          {:ok, pre_request_rejection_payload(err)}
+        else
+          {:error, err}
+        end
+
+      other ->
+        other
     end
   catch
     :exit, cause -> error(:unknown_outcome, "plugin request did not acknowledge", cause)
   end
 
+  defp pre_request_rejection_payload(%Error{} = err) do
+    base = %{
+      "status" =>
+        if(err.details[:reason] == :ambiguous_plugin_source,
+          do: "ambiguous_source",
+          else: "rejected"
+        ),
+      "is_error" => true,
+      "error" => Error.to_map(err)
+    }
+
+    case err.details[:candidates] do
+      candidates when is_list(candidates) -> Map.put(base, "candidates", candidates)
+      _ -> base
+    end
+  end
+
+  defp validate_install_arguments(%{
+         "tool_type" => "plugin",
+         "action_type" => "install",
+         "tool_id" => tool_id
+       })
+       when is_binary(tool_id) and tool_id != "",
+       do: :ok
+
+  defp validate_install_arguments(_),
+    do: error(:validation, "plugin install request requires plugin tool_type, install action_type, and tool_id")
+
+  defp find_or_create_request(host, arguments, operation) do
+    case GenServer.call(host.writer, {:lookup_request, arguments, operation}, :infinity) do
+      {:found, request} ->
+        {:ok, request}
+
+      {:error, _} = err ->
+        err
+
+      :not_found ->
+        with {:ok, %{registry_url: registry_url, plugin_id: plugin_id, release_id: release_id}} <-
+               resolve_install_target(host, arguments) do
+          GenServer.call(
+            host.writer,
+            {:request, registry_url, plugin_id, release_id, arguments, operation},
+            :infinity
+          )
+        end
+    end
+  end
+
+  defp resolve_install_target(host, arguments) do
+    sources = host_sources(host)
+    explicit_url = normalize_optional_url(arguments["registry_url"])
+    explicit_release = non_empty_string(arguments["release_id"])
+
+    case parse_tool_id(arguments["tool_id"]) do
+      {:ok, {:qualified, url, plugin_id, release_id}} ->
+        if explicit_url && explicit_url != url do
+          error(:validation, "conflicting marketplace URLs in plugin install request")
+        else
+          resolve_from_explicit_source(sources, url, plugin_id, release_id || explicit_release)
+        end
+
+      {:ok, {:unqualified, plugin_id}} ->
+        if explicit_url do
+          resolve_from_explicit_source(sources, explicit_url, plugin_id, explicit_release)
+        else
+          resolve_from_any_source(sources, plugin_id, explicit_release)
+        end
+
+      {:error, :invalid_tool_id} ->
+        error(:validation, "invalid plugin tool_id selector")
+    end
+  end
+
+  defp resolve_from_explicit_source(sources, url, plugin_id, requested_release) do
+    case Enum.find(sources, &(&1.registry_url == url)) do
+      nil ->
+        {:error,
+         Error.new(:validation, "requested plugin marketplace is not enabled",
+           details: %{
+             reason: :marketplace_unavailable,
+             registry_url: url,
+             available_sources: Enum.map(sources, & &1.registry_url)
+           }
+         )}
+
+      source ->
+        resolve_release(source, plugin_id, requested_release)
+    end
+  end
+
+  defp resolve_from_any_source([source], plugin_id, requested_release) do
+    resolve_release(source, plugin_id, requested_release)
+  end
+
+  defp resolve_from_any_source(sources, plugin_id, requested_release) do
+    probes =
+      sources
+      |> Task.async_stream(
+        fn source ->
+          {source, Client.resolve(source.client, plugin_id: plugin_id, release_id: requested_release)}
+        end,
+        timeout: 60_000,
+        on_timeout: :kill_task
+      )
+      |> Enum.zip_with(sources, fn
+        {:ok, result}, _source -> result
+        {:exit, reason}, source -> {source, {:error, reason}}
+      end)
+
+    {matches, errors} =
+      Enum.reduce(probes, {[], []}, fn
+        {source, {:ok, %{"plugin_id" => ^plugin_id, "release_id" => release} = descriptor}},
+        {acc_m, acc_e}
+        when is_binary(release) and release != "" ->
+          if is_nil(requested_release) or release == requested_release do
+            {acc_m ++ [{source, release, descriptor}], acc_e}
+          else
+            {acc_m, acc_e}
+          end
+
+        {_source, {:error, {:http_status, 404}}}, acc ->
+          acc
+
+        {source, {:error, reason}}, {acc_m, acc_e} ->
+          {acc_m, acc_e ++ [%{"registry_url" => source.registry_url, "error" => format_catalog_error(reason)}]}
+
+        {_source, _other}, acc ->
+          acc
+      end)
+
+    cond do
+      length(matches) > 1 ->
+        candidates =
+          Enum.map(matches, fn {source, release, _descriptor} ->
+            %{
+              "registry_url" => source.registry_url,
+              "plugin_id" => plugin_id,
+              "release_id" => release,
+              "tool_id" => encode_tool_id(source.registry_url, plugin_id, release)
+            }
+          end)
+
+        {:error,
+         Error.new(
+           :validation,
+           "plugin matches multiple enabled marketplaces; specify a marketplace source",
+           details: %{
+             reason: :ambiguous_plugin_source,
+             plugin_id: plugin_id,
+             candidates: candidates
+           }
+         )}
+
+      errors != [] ->
+        error(:execution_failure, "plugin resolution failed while checking marketplaces", errors)
+
+      matches == [] ->
+        {:error,
+         Error.new(:not_found, "plugin was not found in any enabled marketplace",
+           details: %{
+             plugin_id: plugin_id,
+             sources: Enum.map(sources, & &1.registry_url)
+           }
+         )}
+
+      true ->
+        [{source, release, _descriptor}] = matches
+        {:ok, %{registry_url: source.registry_url, plugin_id: plugin_id, release_id: release}}
+    end
+  end
+
+  defp resolve_release(source, plugin_id, requested_release) do
+    case Client.resolve(source.client, plugin_id: plugin_id, release_id: requested_release) do
+      {:ok, %{"plugin_id" => ^plugin_id, "release_id" => release}}
+      when is_binary(release) and release != "" ->
+        if is_nil(requested_release) or release == requested_release do
+          {:ok, %{registry_url: source.registry_url, plugin_id: plugin_id, release_id: release}}
+        else
+          {:error,
+           Error.new(:validation, "requested plugin release does not match resolved release",
+             details: %{
+               registry_url: source.registry_url,
+               plugin_id: plugin_id,
+               requested_release: requested_release,
+               resolved_release: release
+             }
+           )}
+        end
+
+      {:error, {:http_status, 404}} ->
+        {:error,
+         Error.new(:not_found, "plugin or release was not found in marketplace",
+           details: %{
+             registry_url: source.registry_url,
+             plugin_id: plugin_id,
+             release_id: requested_release
+           }
+         )}
+
+      {:error, cause} ->
+        error(:execution_failure, "plugin release resolution failed", cause)
+
+      other ->
+        error(:validation, "plugin marketplace returned an invalid release descriptor", other)
+    end
+  end
+
+  defp normalize_optional_url(url) when is_binary(url) and url != "" do
+    case apply(ConfigManager, :normalize_marketplace_url, [url]) do
+      "" -> nil
+      normalized -> normalized
+    end
+  end
+
+  defp normalize_optional_url(_), do: nil
+
+  defp non_empty_string(value) when is_binary(value) and value != "", do: value
+  defp non_empty_string(_), do: nil
+
+  defp host_sources(%{sources: sources}) when is_list(sources) and sources != [], do: sources
+
+  defp host_sources(%{client: client, registry_url: registry_url}) do
+    [%{registry_url: registry_url, name: nil, builtin: false, client: client, source: %{}}]
+  end
+
   @doc "Installs a saved request through the configured host, independently of a native tool call."
   def install(host, request_id, confirmation_source \\ nil) do
+    sources_by_url =
+      host
+      |> host_sources()
+      |> Map.new(&{&1.registry_url, &1.client})
+
     GenServer.call(
       host.writer,
-      {:install, host.registry_url, host.client, request_id, confirmation_source},
+      {:install, sources_by_url, request_id, confirmation_source},
       :infinity
     )
   catch
@@ -127,7 +570,13 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     :exit, cause -> error(:unavailable, "plugin installation host is unavailable", cause)
   end
 
-  def enabled_installations(config) do
+  def enabled_installations(nil), do: {:ok, []}
+
+  def enabled_installations(:configured) do
+    enabled_installations(apply(ConfigManager, :get_plugin_config, []) || %{})
+  end
+
+  def enabled_installations(config) when is_map(config) do
     config
     |> then(&apply(ConfigManager, :enabled_plugin_marketplaces, [&1]))
     |> Enum.reduce_while({:ok, []}, fn source, {:ok, accumulated} ->
@@ -136,7 +585,7 @@ defmodule Sigma.Agent.Backplane.PluginResources do
         |> Path.expand()
 
       if File.exists?(Path.join(root, "installations.json")) do
-        with {:ok, host} <- open(source),
+        with {:ok, host} <- open_source(source),
              {:ok, receipts} <- installed(host) do
           enabled =
             Enum.filter(receipts, fn receipt ->
@@ -162,6 +611,8 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     end
   end
 
+  def enabled_installations(_), do: {:ok, []}
+
   def install_marketplace(host, plugin_id, release_id) do
     with {:ok, items} <- installed(host) do
       current = Enum.find(items, &(&1["plugin_id"] == plugin_id))
@@ -185,15 +636,22 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   @doc "Reads requests and installation receipts together under their application writer."
   def requests(host) do
-    GenServer.call(host.writer, {:requests, host.registry_url}, :infinity)
+    scope = if Map.get(host, :single_source?, false), do: host.registry_url, else: :all
+    available_sources = MapSet.new(host_sources(host), & &1.registry_url)
+
+    with {:ok, snapshot} <- GenServer.call(host.writer, {:requests, scope}, :infinity) do
+      {:ok, Map.put(snapshot, :available_sources, available_sources)}
+    end
   catch
     :exit, cause -> error(:unavailable, "plugin installation host is unavailable", cause)
   end
 
   @doc "Starts a public run-owned plugin Session; the calling host owns and must stop it."
   def activate(host, request_id, run_id, opts \\ []) do
+    scope = if Map.get(host, :single_source?, false), do: host.registry_url, else: :all
+
     with {:ok, record} <-
-           GenServer.call(host.writer, {:installation, host.registry_url, request_id}, :infinity) do
+           GenServer.call(host.writer, {:installation, scope, request_id}, :infinity) do
       installation =
         Map.new(~w(root data_dir plugin_id release_id artifact_digest content_digest)a, fn key ->
           {key, Map.fetch!(record, Atom.to_string(key))}
@@ -210,10 +668,34 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     do: {:ok, %{root: root, path: Path.join(root, "requests.json"), completion_errors: %{}}}
 
   @impl true
-  def handle_call({:request, registry, arguments, operation}, _from, state) do
+  def handle_call({:lookup_request, arguments, operation}, _from, state) do
     result =
       with {:ok, _host} <- host(operation),
            {:ok, requests} <- load(state.path) do
+        invocation = invocation_map(operation)
+
+        case Enum.find(requests, &(&1["invocation"] == invocation)) do
+          nil ->
+            :not_found
+
+          %{"arguments" => ^arguments} = request ->
+            if request["plugin_request_id"] == Map.get(operation, :plugin_request_id),
+              do: {:found, request},
+              else: error(:resource_conflict, "plugin invocation has a different public request")
+
+          _ ->
+            error(:resource_conflict, "plugin invocation already has a different request")
+        end
+      end
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:request, registry, plugin_id, release_id, arguments, operation}, _from, state) do
+    result =
+      with {:ok, _host} <- host(operation),
+           {:ok, requests} <- load(state.path) do
+        invocation = invocation_map(operation)
         identity = Enum.map(@identity_fields, &Map.get(operation, &1))
 
         id =
@@ -222,16 +704,19 @@ defmodule Sigma.Agent.Backplane.PluginResources do
               padding: false
             )
 
-        case Enum.find(requests, &(&1["id"] == id)) do
+        existing = Enum.find(requests, &(&1["id"] == id or &1["invocation"] == invocation))
+
+        case existing do
           nil ->
             request = %{
               "id" => id,
               "status" => "requested",
               "registry_url" => registry,
+              "plugin_id" => plugin_id,
+              "release_id" => release_id,
               "arguments" => arguments,
               "plugin_request_id" => Map.get(operation, :plugin_request_id),
-              "invocation" =>
-                Map.new(@identity_fields, &{Atom.to_string(&1), Map.get(operation, &1)}),
+              "invocation" => invocation,
               "requested_at" => System.system_time(:microsecond)
             }
 
@@ -250,19 +735,48 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     {:reply, result, state}
   end
 
-  def handle_call({:install, registry, client, request_id, source}, _from, state) do
+  def handle_call({:install, sources_by_url, request_id, source}, _from, state) do
     result =
       with true <- source in [nil, :settings, :protocol],
            {:ok, requests} <- load(state.path) do
         case Enum.find(requests, &(&1["id"] == request_id)) do
-          %{"registry_url" => ^registry} = request ->
-            install_request(state, client, request, source)
-
           nil ->
             error(:validation, "plugin request was not found")
 
-          _ ->
-            error(:validation, "plugin request belongs to another registry")
+          request ->
+            req_url = apply(ConfigManager, :normalize_marketplace_url, [request["registry_url"]])
+
+            case Map.fetch(sources_by_url, req_url) do
+              {:ok, client} ->
+                install_request(state, client, request, source)
+
+              :error ->
+                case PluginPackages.records(state.root, :all) do
+                  {:ok, records} ->
+                    case Enum.find(
+                           records,
+                           &(&1["request_id"] == request["id"] and &1["status"] == "installed")
+                         ) do
+                      nil ->
+                        {:error,
+                         Error.new(
+                           :validation,
+                           "plugin request marketplace is unavailable or disabled",
+                           details: %{
+                             reason: :marketplace_unavailable,
+                             registry_url: req_url,
+                             request_id: request["id"]
+                           }
+                         )}
+
+                      installed ->
+                        {:ok, installed}
+                    end
+
+                  {:error, _} = err ->
+                    err
+                end
+            end
         end
       else
         false -> error(:validation, "plugin installation confirmation source is invalid")
@@ -297,8 +811,8 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     {:reply, result, state}
   end
 
-  def handle_call({:installation, registry, request_id}, _from, state),
-    do: {:reply, PluginPackages.lookup(state.root, registry, request_id), state}
+  def handle_call({:installation, scope, request_id}, _from, state),
+    do: {:reply, PluginPackages.lookup(state.root, scope, request_id), state}
 
   def handle_call({:installed, registry}, _from, state),
     do: {:reply, PluginPackages.installed(state.root, registry), state}
@@ -317,6 +831,16 @@ defmodule Sigma.Agent.Backplane.PluginResources do
      state}
   end
 
+  def handle_call({:requests, :all}, _from, state) do
+    result =
+      with {:ok, requests} <- load(state.path),
+           {:ok, installations} <- PluginPackages.records(state.root, :all) do
+        {:ok, %{requests: requests, installations: installations}}
+      end
+
+    {:reply, result, state}
+  end
+
   def handle_call({:requests, registry}, _from, state) do
     result =
       with {:ok, requests} <- load(state.path),
@@ -329,6 +853,10 @@ defmodule Sigma.Agent.Backplane.PluginResources do
       end
 
     {:reply, result, state}
+  end
+
+  defp invocation_map(operation) do
+    Map.new(@identity_fields, &{Atom.to_string(&1), Map.get(operation, &1)})
   end
 
   defp host(%{backend_context: %{plugin_resources: %{binding: binding} = host}} = operation) do

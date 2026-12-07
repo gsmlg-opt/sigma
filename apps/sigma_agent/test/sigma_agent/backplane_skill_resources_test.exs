@@ -1041,6 +1041,7 @@ defmodule Sigma.Agent.BackplaneSkillResourcesTest do
                cwd: dir,
                transcript_path: Path.join(dir, "skills.jsonl"),
                native_tools: true,
+               native_plugins: nil,
                provider: Provider,
                model: %{id: "test", provider: "test", api: "openai-responses"},
                tools: [],

@@ -15,6 +15,7 @@ defmodule Sigma.Agent.Backplane.Engine do
     LifetimeRecovery,
     NativeTools,
     PlanProjection,
+    PluginResources,
     ToolCatalog,
     UserInput
   }
@@ -301,7 +302,13 @@ defmodule Sigma.Agent.Backplane.Engine do
          native_context: context,
          provider_hosted: hosted
        }) do
-    selected = native_names(state, context[:plugin_tools] || [])
+    selected =
+      native_names(
+        state,
+        context[:plugin_tools] || [],
+        not is_nil(context[:plugin_resources]) and
+          Enum.all?(NativeTools.plugin_names(), &(&1 in authority.grants))
+      )
 
     owner = self()
 
@@ -354,7 +361,13 @@ defmodule Sigma.Agent.Backplane.Engine do
       hook_specs: state.hook_specs,
       hook_context: Sigma.Agent.__backplane_hook_context__(state, turn_id),
       initial_message: initial_message,
-      native_tool_names: native_names(state, collaboration.native_context[:plugin_tools] || []),
+      native_tool_names:
+        native_names(
+          state,
+          collaboration.native_context[:plugin_tools] || [],
+          not is_nil(collaboration.native_context[:plugin_resources]) and
+            Enum.all?(NativeTools.plugin_names(), &(&1 in catalog.authority.grants))
+        ),
       context_window: fn -> ContextControls.request(self_owner, :window, turn_id) end,
       build_context: fn messages, window, tools, on_activity ->
         prepare_context(self_owner, turn_id, messages, window, tools, on_activity)
@@ -493,23 +506,30 @@ defmodule Sigma.Agent.Backplane.Engine do
     }
   end
 
-  defp native_names(%{native_tools: false}), do: []
+  defp native_names(state, plugin_tools \\ nil, plugins_available? \\ :check)
+  defp native_names(%{native_tools: false}, _plugin_tools, _plugins_available?), do: []
 
-  defp native_names(state, plugin_tools \\ nil) do
+  defp native_names(state, plugin_tools, plugins_available?) do
     resources =
       if map_size(state.mcp_session.clients) > 0, do: NativeTools.resource_names(), else: []
 
     {_, deferred} = partition_tools(state)
 
+    plugins_enabled? =
+      case plugins_available? do
+        :check -> PluginResources.available?(state.native_plugins)
+        bool when is_boolean(bool) -> bool
+      end
+
     # A settings-backed binding may find plugins configured after the Agent started.
     discovery =
       if deferred != [] or plugin_tools not in [nil, []] or
-           (is_nil(plugin_tools) and (state.native_plugins || state.configured_plugin_activation)),
+           (is_nil(plugin_tools) and (plugins_enabled? or state.configured_plugin_activation)),
          do: NativeTools.discovery_names(),
          else: []
 
     async = if is_nil(state.writer), do: [], else: NativeTools.async_names()
-    plugins = if state.native_plugins, do: NativeTools.plugin_names(), else: []
+    plugins = if plugins_enabled?, do: NativeTools.plugin_names(), else: []
 
     archive =
       if not is_nil(state.writer) and is_binary(state.transcript_path) and

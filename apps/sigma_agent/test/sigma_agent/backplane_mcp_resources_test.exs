@@ -47,6 +47,7 @@ defmodule Sigma.Agent.BackplaneMcpResourcesTest do
                cwd: dir,
                transcript_path: Path.join(dir, "resources.jsonl"),
                native_tools: true,
+               native_plugins: nil,
                provider: Provider,
                model: %{id: "test", provider: "test", api: "openai-responses"},
                mcp_servers: servers,

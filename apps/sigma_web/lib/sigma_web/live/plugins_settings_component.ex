@@ -73,13 +73,25 @@ defmodule Sigma.Web.PluginsSettingsComponent do
 
           <%= if @page do %>
             <%= if @page["configured"] do %>
-              <p class="text-sm text-on-surface-variant break-all">Registry: {@page["registryUrl"]}</p>
+              <p class="text-sm text-on-surface-variant break-all">
+                <%= if length(@page["marketplaces"] || []) > 1 do %>
+                  Marketplaces: {Enum.join(@page["marketplaces"], ", ")}
+                <% else %>
+                  Registry: {@page["registryUrl"]}
+                <% end %>
+              </p>
               <p :if={@page["total"] == 0} id="plugins-empty" class="text-on-surface-variant">No plugin installation requests yet.</p>
               <div id="plugin-requests" class="grid gap-4 lg:grid-cols-2">
                 <.dm_card :for={request <- @page["items"]} id={request_dom_id(request["requestId"])} variant="bordered" class="min-w-0 bg-surface-container-low">
                   <:title>{request["pluginId"]}</:title>
                   <p class="text-sm font-medium">{status_label(request["status"])}</p>
-                  <p :if={request["releaseId"]} class="mt-2 text-sm break-all">Release: {request["releaseId"]}</p>
+                  <p :if={request["registryUrl"]} class="mt-2 text-xs text-on-surface-variant break-all">Marketplace: {request["registryUrl"]}</p>
+                  <p :if={request["sourceAvailable"] == false and request["status"] in ["requested", "installing"]} class="mt-1 text-xs font-medium text-warning">Marketplace removed or disabled</p>
+                  <%= if request["releaseId"] do %>
+                    <p class="mt-2 text-sm break-all">Release: {request["releaseId"]}</p>
+                  <% else %>
+                    <p class="mt-2 text-xs text-on-surface-variant">Release: Latest available at install (legacy request without pinned release)</p>
+                  <% end %>
                   <p class="mt-2 text-xs text-on-surface-variant break-all">Request: {request["requestId"]}</p>
                   <p class="text-xs text-on-surface-variant">Requested: {format_time(request["requestedAt"])}</p>
                   <.dm_btn :if={request["status"] in ["requested", "installing"]} id={install_dom_id(request["requestId"])} phx-click="install_plugin" phx-value-request-id={request["requestId"]} phx-target={@myself} variant="primary" size="sm" class="mt-4" disabled={@installing != nil or @loading}>
@@ -207,6 +219,12 @@ defmodule Sigma.Web.PluginsSettingsComponent do
   end
 
   defp format_time(_timestamp), do: "Unknown"
+
+  defp error_message(%{details: %{reason: :marketplace_unavailable, registry_url: url}}),
+    do: "Marketplace #{url} is no longer configured or enabled. The original request was preserved."
+
+  defp error_message(%{cause: {:http_status, 404}}),
+    do: "The requested plugin release is no longer available from its marketplace. The original request was preserved."
 
   defp error_message(%{message: message}) when is_binary(message), do: message
   defp error_message(:plugin_host_unconfigured), do: "No plugin registry is configured."

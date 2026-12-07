@@ -34,6 +34,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
     LifetimeRecovery,
     NativeTools,
     PlanProjection,
+    PluginResources,
     Provider,
     Store,
     ToolCatalog
@@ -971,13 +972,15 @@ defmodule Sigma.Agent.Backplane.ChildIO do
         do: NativeTools.archive_names() ++ NativeTools.board_names(),
         else: []
 
+    plugins_enabled? = PluginResources.available?(state.config[:native_plugins])
+
     discovery =
-      if state.config[:native_plugins] || state.config[:configured_plugin_activation] ||
+      if plugins_enabled? || state.config[:configured_plugin_activation] ||
            elem(partition_tools(state, tools), 1) != [],
          do: NativeTools.discovery_names(),
          else: []
 
-    plugins = if state.config[:native_plugins], do: NativeTools.plugin_names(), else: []
+    plugins = if plugins_enabled?, do: NativeTools.plugin_names(), else: []
 
     config = state.config
 
@@ -1039,6 +1042,11 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       selected =
         if deferred ++ plugins == [],
           do: selected -- NativeTools.discovery_names(),
+          else: selected
+
+      selected =
+        if is_nil(context[:plugin_resources]),
+          do: selected -- NativeTools.plugin_names(),
           else: selected
 
       context =

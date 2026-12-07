@@ -45,7 +45,9 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
     File.mkdir_p!(sessions)
     File.mkdir_p!(agent_dir)
     previous = Application.get_env(:sigma_session, :agent_dir)
+    previous_builtin = Application.fetch_env(:sigma_session, :builtin_plugin_marketplaces)
     Application.put_env(:sigma_session, :agent_dir, agent_dir)
+    Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [])
 
     # The live session override is intentionally different from global settings.
     File.write!(
@@ -131,6 +133,11 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
       if previous,
         do: Application.put_env(:sigma_session, :agent_dir, previous),
         else: Application.delete_env(:sigma_session, :agent_dir)
+
+      case previous_builtin do
+        {:ok, value} -> Application.put_env(:sigma_session, :builtin_plugin_marketplaces, value)
+        :error -> Application.delete_env(:sigma_session, :builtin_plugin_marketplaces)
+      end
     end)
 
     %{
@@ -174,7 +181,8 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
     assert [%{"requestId" => first_id}] = next.payload["items"]
     assert first_id == first["id"]
     assert is_nil(next.payload["nextOffset"])
-    assert File.read!(c.log) == ""
+    requests_before_install = http_requests(c)
+    assert Enum.all?(requests_before_install, &String.contains?(&1["path"], "/resolve"))
 
     assert {:ok, installed} =
              execute(c.context, "plugins.install", opted(%{"requestId" => first_id}))
@@ -185,7 +193,7 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
     assert receipt["status"] == "installed"
     assert receipt["releaseId"] == "release-example"
     assert receipt["registryUrl"] == c.config["registryUrl"]
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == length(requests_before_install) + 2
 
     assert {:error, %{error: %{code: "plugin_requests_stale"}}} =
              execute(c.context, "plugins.requests", opted(continuation))
@@ -204,7 +212,7 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
     assert file_state(c.ledger) == ledger_before
     assert file_state(c.requests) == requests_before
     assert file_state(c.journal) == journal_before
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == length(requests_before_install) + 2
 
     [{writer, _}] = Registry.lookup(Sigma.Agent.RepositoryRegistry, {:plugin_requests, c.root})
     GenServer.stop(writer, :normal)
@@ -213,7 +221,7 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
     assert file_state(c.ledger) == ledger_before
     assert file_state(c.requests) == requests_before
     assert file_state(c.journal) == journal_before
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == length(requests_before_install) + 2
   end
 
   test "explicit nil session configuration remains disabled despite global plugin settings", c do
@@ -272,7 +280,7 @@ defmodule Sigma.Agent.ProtocolPluginInstallationsTest do
              Sigma.Session.Writer.flush(Runtime.lookup(c.context.repo_path, @session, :writer))
 
     assert file_state(c.requests) == before
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
     assert {:ok, journal} = Sigma.Session.Log.snapshot(c.journal)
     saved = Enum.find(journal.messages, &(field(&1, :tool_call_id) == "native-protocol-install"))
     assert saved

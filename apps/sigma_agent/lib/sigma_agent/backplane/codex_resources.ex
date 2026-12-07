@@ -100,9 +100,15 @@ defmodule Sigma.Agent.Backplane.CodexResources do
              dynamic_runtime: dynamic_runtime,
              dynamic_binding: nil,
              candidates: [],
+             plugin_config: Keyword.get(opts, :plugins),
              plugin_resources: plugins,
              plugin_activation_config:
-               if(opts[:configured_plugin_activation], do: :configured, else: opts[:plugins]),
+               if(
+                 opts[:configured_plugin_activation] == true or
+                   Keyword.get(opts, :plugins) == :configured,
+                 do: :configured,
+                 else: opts[:plugins]
+               ),
              plugin_installations: [],
              plugin_runtime: nil,
              plugin_binding: nil,
@@ -598,7 +604,7 @@ defmodule Sigma.Agent.Backplane.CodexResources do
       project_id: state.workspace
     }
 
-    with {:ok, plugin_host} <- PluginResources.refresh(state.plugin_resources),
+    with {:ok, plugin_host} <- refresh_plugin_host(state),
          {:ok, plugins} <- PluginResources.enabled_installations(plugin_activation_config(state)),
          {:ok, memories} <- MemoryResources.open(root: state.memory_root),
          {:ok, notes} <- open_notes(state.archive),
@@ -631,6 +637,14 @@ defmodule Sigma.Agent.Backplane.CodexResources do
       end
     end
   end
+
+  defp refresh_plugin_host(%{plugin_config: :configured}), do: PluginResources.open(:configured)
+  defp refresh_plugin_host(%{plugin_config: nil}), do: {:ok, nil}
+
+  defp refresh_plugin_host(%{plugin_resources: nil, plugin_config: config}),
+    do: PluginResources.open(config)
+
+  defp refresh_plugin_host(%{plugin_resources: host}), do: PluginResources.refresh(host)
 
   defp plugin_activation_config(%{plugin_activation_config: :configured}),
     do: apply(ConfigManager, :get_plugin_config, []) || %{}

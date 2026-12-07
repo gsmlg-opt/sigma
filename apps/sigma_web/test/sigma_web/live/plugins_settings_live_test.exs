@@ -832,6 +832,90 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     refute has_element?(hooks_after, ~s([data-hook-plugin="atlas-tools"]))
   end
 
+  test "multi-marketplace requests display legacy unpinned semantics, removed sources, and install from pinned secondary source",
+       c do
+    configure!(c)
+    secondary = c.base_url <> "/marketplaces/secondary"
+    removed = c.base_url <> "/marketplaces/removed"
+    assert :ok = ConfigManager.add_plugin_marketplace(secondary, "")
+
+    requests = [
+      %{
+        "id" => "req-legacy-unpinned",
+        "status" => "requested",
+        "registry_url" => c.base_url,
+        "arguments" => %{
+          "tool_type" => "plugin",
+          "action_type" => "install",
+          "tool_id" => "plugin-example",
+          "suggest_reason" => "Legacy request"
+        },
+        "invocation" => %{"invocation_id" => "legacy-1"},
+        "requested_at" => 1_700_000_000_000_001
+      },
+      %{
+        "id" => "req-secondary-pinned",
+        "status" => "requested",
+        "registry_url" => secondary,
+        "plugin_id" => "plugin-example",
+        "release_id" => "release-example",
+        "arguments" => %{
+          "tool_type" => "plugin",
+          "action_type" => "install",
+          "tool_id" => PluginResources.encode_tool_id(secondary, "plugin-example", "release-example"),
+          "suggest_reason" => "Secondary pinned request"
+        },
+        "invocation" => %{"invocation_id" => "sec-1"},
+        "requested_at" => 1_700_000_000_000_002
+      },
+      %{
+        "id" => "req-removed-source",
+        "status" => "requested",
+        "registry_url" => removed,
+        "plugin_id" => "plugin-example",
+        "release_id" => "release-example",
+        "arguments" => %{
+          "tool_type" => "plugin",
+          "action_type" => "install",
+          "tool_id" => PluginResources.encode_tool_id(removed, "plugin-example", "release-example"),
+          "suggest_reason" => "Removed marketplace request"
+        },
+        "invocation" => %{"invocation_id" => "rem-1"},
+        "requested_at" => 1_700_000_000_000_003
+      }
+    ]
+
+    File.mkdir_p!(c.root)
+    File.write!(c.requests, Formata.JSON.encode!(%{"version" => 1, "requests" => requests}))
+
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    html = settle_async(view)
+
+    # Legacy unpinned request shows explicit legacy semantics
+    assert html =~ "Latest available at install (legacy request without pinned release)"
+    # Removed marketplace request stays visible with warning
+    assert html =~ removed
+    assert html =~ "Marketplace removed or disabled"
+    # Pinned secondary request shows its marketplace and release
+    assert html =~ secondary
+    assert html =~ "release-example"
+
+    # Clicking install on removed-source request gives explicit error and preserves request
+    removed_btn = "#plugin-install-" <> Base.url_encode64("req-removed-source", padding: false)
+    view |> element(removed_btn) |> render_click()
+    settle_async(view)
+    assert has_element?(view, "#plugins-error", "no longer configured or enabled")
+    assert length(Formata.JSON.decode!(File.read!(c.requests))["requests"]) == 3
+
+    # Clicking install on secondary pinned request installs from secondary marketplace
+    sec_btn = "#plugin-install-" <> Base.url_encode64("req-secondary-pinned", padding: false)
+    view |> element(sec_btn) |> render_click()
+    settle_async(view)
+    assert has_element?(view, "#plugin-installation-result", secondary)
+    assert [%{"registry_url" => ^secondary, "release_id" => "release-example", "status" => "installed"}] =
+             installations(c)
+  end
+
   defp requests!(c, count) do
     requests =
       Enum.map(1..count, fn index ->

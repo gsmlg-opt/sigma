@@ -873,6 +873,7 @@ defmodule Sigma.Agent.BackplaneNativeProductionTest do
       provider: Provider,
       model: %{id: "test", provider: "test", api: "openai-responses"},
       native_tools: true,
+      native_plugins: nil,
       tools: [],
       hook_specs: [],
       options: [test_pid: self()]

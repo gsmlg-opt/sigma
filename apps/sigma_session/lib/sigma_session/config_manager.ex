@@ -1174,7 +1174,8 @@ defmodule Sigma.Session.ConfigManager do
               Enum.any?(plugin_marketplaces(old), &(&1["registryUrl"] == url)) ->
                 {:error, :marketplace_already_added}
 
-              !is_binary(old["registryUrl"]) or old["registryUrl"] == "" ->
+              (!is_binary(old["registryUrl"]) or old["registryUrl"] == "") and
+                  List.wrap(old["marketplaces"]) == [] ->
                 primary = %{
                   "registryUrl" => url,
                   "credentialId" => credential_id,

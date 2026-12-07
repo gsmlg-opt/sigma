@@ -51,6 +51,9 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
   end
 
   setup %{tmp_dir: dir} do
+    previous_builtin = Application.fetch_env(:sigma_session, :builtin_plugin_marketplaces)
+    Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [])
+
     catalog = %{
       "data" => [
         %{"plugin_id" => "plugin-example", "name" => "完整插件", "description" => "原文\r\n  e\u0301"}
@@ -87,6 +90,11 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       end
 
       if Port.info(port), do: Port.close(port)
+
+      case previous_builtin do
+        {:ok, value} -> Application.put_env(:sigma_session, :builtin_plugin_marketplaces, value)
+        :error -> Application.delete_env(:sigma_session, :builtin_plugin_marketplaces)
+      end
     end)
 
     %{
@@ -132,7 +140,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     root = install_call!(root, "exec", code, c)
     nested = data!(root, "exec")
     assert nested["status"] == "completed"
-    assert nested["value"]["catalog"] == c.catalog
+    assert nested["value"]["catalog"] == expected_catalog_data(c)
     assert nested["value"]["requested"]["status"] == "completed"
     assert nested["value"]["requested"]["user_confirmed"]
     assert length(saved!(c)) == 2
@@ -159,8 +167,8 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert data!(root, @list) == expected_catalog(c)
     assert file_state(c.requests) == state
     finish!(root, agent, c)
-    assert length(http_requests(c)) == 8
     assert Enum.count(http_requests(c), &(&1["path"] == "/plugin-protocol/v1/catalog")) == 4
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 2
   end
 
   test "actual managed children retain the configured plugin host on followup and use real Code Mode",
@@ -234,6 +242,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
   test "an exact request retry survives writer replacement and preserves its original receipt",
        c do
+    package!(c)
     resources =
       start_supervised!(
         {CodexResources,
@@ -325,12 +334,13 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
            }
 
     assert file_state(c.requests) == before
-    assert length(http_requests(c)) == 2
+    requests_after_install = length(http_requests(c))
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
 
     assert {:ok, {:completed, ^completed}} =
              PluginResources.request_install(operation.arguments, operation)
 
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == requests_after_install
 
     changed = Map.put(operation, :plugin_request_id, "another-public-request")
 
@@ -366,7 +376,8 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       )
 
     assert {:error, ^error} = PluginResources.request_install(operation.arguments, operation)
-    assert length(http_requests(c)) == 1
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/resolve")) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 0
     assert :ok = Session.prepare_detach(binding)
     assert {:ok, %{status: :retained}} = Session.detach(binding)
     assert {:ok, %{status: :confirmed}} = CodexResources.close(resources)
@@ -392,7 +403,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
     assert {:error, ^closed} = PluginResources.request_install(operation.arguments, operation)
     assert file_state(c.requests) == before
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
     assert {:ok, %{status: :confirmed}} = CodexResources.close(resources)
   end
 
@@ -438,7 +449,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       assert eventually(fn -> File.exists?(c.requests) end)
       assert [request] = saved!(c)
       assert is_binary(request["plugin_request_id"])
-      assert http_requests(c) == []
+      assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 0
       refute File.exists?(package.mcp_log)
       refute_receive {:plugins_provider, _, _}, 50
 
@@ -629,7 +640,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert {:error, %{class: :unknown_outcome, message: message}} = Task.await(pending)
     assert message == "native plugin completion persistence is unconfirmed"
     assert {:ok, [%{"status" => "installed"}]} = PluginResources.installed(c.host)
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
     assert :ok = Session.prepare_detach(binding)
     assert {:ok, %{status: :retained}} = Session.detach(binding)
     assert {:ok, %{status: :confirmed}} = CodexResources.close(resources)
@@ -697,7 +708,8 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
            )
 
     assert file_state(c.requests) == request_state
-    assert length(http_requests(c)) == 3
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/catalog")) == 1
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
   end
 
   test "installed receipts survive writer replacement and concurrent exact installs without HTTP or file rewrites",
@@ -779,7 +791,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert eventually(fn -> Enum.all?(plugin_starts(package), &(not os_process?(&1))) end)
     assert length(plugin_starts(package)) == 3
     assert Enum.filter(plugin_events(package), &(&1["method"] == "tools/call")) == calls
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
     assert package_state(c, installed) == before
   end
 
@@ -1039,7 +1051,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert {:ok, host} = PluginResources.open(c.config)
     assert {:ok, [^latest]} = PluginResources.installed(host)
     assert package_state(c, latest) == before
-    assert length(http_requests(c)) == 4
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 2
     assert first.mcp_log == second.mcp_log
     assert file_state(first.mcp_log) == mcp_before
   end
@@ -1059,11 +1071,12 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
              PluginResources.install(c.host, request["id"])
 
     assert file_state(ledger) == before
-    assert length(http_requests(c)) == 2
+    requests_before_reconcile = length(http_requests(c))
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
     assert :ok = File.rename(installed["root"] <> ".unpublished", installed["root"])
     assert {:ok, confirmed} = PluginResources.install(c.host, request["id"])
     assert Map.drop(confirmed, ["installed_at"]) == Map.drop(installed, ["installed_at"])
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == requests_before_reconcile
     refute File.exists?(package.mcp_log)
   end
 
@@ -1084,7 +1097,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     File.write!(release, descriptor)
     assert {:ok, %{"status" => "installed"}} = PluginResources.install(c.host, request["id"])
     assert file_state(c.requests) == before
-    assert length(http_requests(c)) == 3
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
   end
 
   test "a package write failure retains a failed receipt and an explicit retry does not repeat preparation",
@@ -1110,7 +1123,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
     assert file_state(ledger) == receipt
     assert file_state(c.requests) == before
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
   end
 
   test "product requests page immutable native receipts and explicit installs survive writer replacement",
@@ -1143,7 +1156,8 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert first_id == first["id"]
     assert is_nil(tail["nextOffset"])
     assert file_state(c.requests) == before
-    assert http_requests(c) == []
+    requests_before_install = length(http_requests(c))
+    assert Enum.all?(http_requests(c), &String.contains?(&1["path"], "/resolve"))
 
     assert {:ok, receipt} = PluginInstallations.install(c.host, first_id)
     assert receipt["status"] == "installed"
@@ -1176,7 +1190,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert {:ok, ^updated} = PluginInstallations.list(replacement)
     assert {:ok, ^receipt} = PluginInstallations.install(replacement, first_id)
     assert package_state(c, raw_receipt) == storage
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == requests_before_install + 2
     refute File.exists?(package.mcp_log)
   end
 
@@ -1198,7 +1212,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
     assert {:ok, ^failed} = PluginInstallations.list(c.host)
     assert file_state(c.requests) == before
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
   end
 
   defp request!(c) do
@@ -1248,7 +1262,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert PluginResources.request_install(operation.arguments, operation) == failure
     assert file_state(native_ledger) == original_native
     assert file_state(c.requests) == original_request
-    assert length(http_requests(c)) == 2
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
     refute File.exists?(package.mcp_log)
     assert :ok = Session.prepare_detach(binding)
     assert {:ok, %{status: :retained}} = Session.detach(binding)
@@ -1808,7 +1822,26 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       |> Formata.JSON.decode!()
   end
 
-  defp expected_catalog(c), do: Map.put(c.catalog, "is_error", false)
+  defp expected_catalog_data(c) do
+    registry_url = c.config["registryUrl"]
+
+    %{
+      "data" =>
+        Enum.map(c.catalog["data"], fn item ->
+          item
+          |> Map.put("registry_url", registry_url)
+          |> Map.put(
+            "tool_id",
+            PluginResources.encode_tool_id(registry_url, item["plugin_id"], item["release_id"])
+          )
+        end),
+      "marketplaces" => [%{"registry_url" => registry_url, "name" => nil, "builtin" => false}],
+      "errors" => [],
+      "next_cursor" => nil
+    }
+  end
+
+  defp expected_catalog(c), do: Map.put(expected_catalog_data(c), "is_error", false)
   defp field(map, key), do: Map.get(map, key, Map.get(map, Atom.to_string(key)))
   defp names(provider), do: Enum.map(provider.params.context.tools, & &1.name)
 

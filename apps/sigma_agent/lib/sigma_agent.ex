@@ -498,9 +498,10 @@ defmodule Sigma.Agent do
           Path.join(apply(Sigma.Session.ConfigManager, :agent_dir, []), "memories")
         end),
       native_plugins:
-        Keyword.get_lazy(opts, :native_plugins, fn ->
-          apply(Sigma.Session.ConfigManager, :get_plugin_config, [])
-        end),
+        if(Keyword.has_key?(opts, :native_plugins),
+          do: opts[:native_plugins],
+          else: :configured
+        ),
       configured_plugin_activation: not Keyword.has_key?(opts, :native_plugins),
       subagents: opts[:subagents]
     }

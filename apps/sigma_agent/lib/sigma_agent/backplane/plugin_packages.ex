@@ -88,12 +88,22 @@ defmodule Sigma.Agent.Backplane.PluginPackages do
     end
   end
 
+  def lookup(root, :all, request_id) do
+    with {:ok, records} <- load(root) do
+      case Enum.find(records, &(&1["request_id"] == request_id)) do
+        %{"status" => "installed"} = record -> {:ok, record}
+        nil -> error(:not_found, "plugin request has no installation")
+        record -> error(:resource_conflict, "plugin installation is not available", record)
+      end
+    end
+  end
+
   def lookup(root, registry, request_id) do
     with {:ok, records} <- load(root) do
       case Enum.find(records, &(&1["request_id"] == request_id)) do
         %{"registry_url" => ^registry, "status" => "installed"} = record -> {:ok, record}
-        nil -> error(:unavailable, "plugin request has no installation")
-        record -> error(:unavailable, "plugin installation is not available", record)
+        nil -> error(:not_found, "plugin request has no installation")
+        record -> error(:resource_conflict, "plugin installation is not available", record)
       end
     end
   end
@@ -113,14 +123,18 @@ defmodule Sigma.Agent.Backplane.PluginPackages do
     end
   end
 
+  def records(root, :all), do: load(root)
+
   def records(root, registry) do
     with {:ok, records} <- load(root),
          do: {:ok, Enum.filter(records, &(&1["registry_url"] == registry))}
   end
 
   defp prepare(root, client, request, records) do
-    with %{"tool_type" => "plugin", "action_type" => "install", "tool_id" => id} <-
+    with %{"tool_type" => "plugin", "action_type" => "install", "tool_id" => raw_tool_id} <-
            request["arguments"],
+         id = request["plugin_id"] || raw_tool_id,
+         true <- is_binary(id) and id != "",
          selected = request["release_id"],
          {:ok, descriptor} <- Client.resolve(client, plugin_id: id, release_id: selected),
          %{"plugin_id" => ^id, "release_id" => release, "artifact_digest" => digest} <-

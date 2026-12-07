@@ -15,11 +15,11 @@ defmodule Sigma.Agent.PluginInstallations do
   @public_fields ~w(requestId registryUrl pluginId releaseId artifactDigest contentDigest status startedAt installedAt)
 
   def configured do
-    PluginResources.open(apply(ConfigManager, :get_plugin_config, []))
+    PluginResources.open(:configured)
   end
 
   def marketplace(source) do
-    with {:ok, host} <- PluginResources.open(source),
+    with {:ok, host} <- PluginResources.open_source(source),
          {:ok, installed} <- PluginResources.installed(host) do
       case catalog(host.client, nil, MapSet.new(), []) do
         {:ok, entries} -> {join_installations(entries, installed), nil}
@@ -82,7 +82,7 @@ defmodule Sigma.Agent.PluginInstallations do
 
   def install_release(url, id, release) do
     with {:ok, source} <- configured_marketplace(url),
-         {:ok, host} <- PluginResources.open(source),
+         {:ok, host} <- PluginResources.open_source(source),
          do: PluginResources.install_marketplace(host, id, release)
   end
 
@@ -104,7 +104,7 @@ defmodule Sigma.Agent.PluginInstallations do
   defp prepare_activation(_source, _id, _release, false), do: {:ok, nil}
 
   defp prepare_activation(source, id, release, true) do
-    with {:ok, host} <- PluginResources.open(source),
+    with {:ok, host} <- PluginResources.open_source(source),
          {:ok, installed} <- PluginResources.installed(host) do
       case Enum.find(installed, &(&1["plugin_id"] == id)) do
         nil when is_binary(release) -> PluginResources.install_marketplace(host, id, release)
@@ -129,6 +129,7 @@ defmodule Sigma.Agent.PluginInstallations do
        %{
          "configured" => not is_nil(host),
          "registryUrl" => if(host, do: host.registry_url),
+         "marketplaces" => if(host, do: Enum.map(host.sources, & &1.registry_url), else: []),
          "revision" => revision,
          "offset" => offset,
          "nextOffset" => if(next < length(items), do: next),
@@ -152,23 +153,35 @@ defmodule Sigma.Agent.PluginInstallations do
 
   def install(_host, _request_id, _source), do: {:error, :invalid_plugin_request_id}
 
-  defp snapshot(nil), do: {:ok, %{requests: [], installations: []}}
+  defp snapshot(nil), do: {:ok, %{requests: [], installations: [], available_sources: MapSet.new()}}
   defp snapshot(host), do: PluginResources.requests(host)
 
   defp summaries(snapshot) do
     installed = Map.new(snapshot.installations, &{&1["request_id"], &1})
+    available_sources = Map.get(snapshot, :available_sources, MapSet.new())
 
     snapshot.requests
     |> Enum.sort_by(&{&1["requested_at"], &1["id"]}, :desc)
     |> Enum.map(fn request ->
-      request_summary = %{
-        "requestId" => request["id"],
-        "pluginId" => request["arguments"]["tool_id"],
-        "registryUrl" => request["registry_url"],
-        "requestStatus" => request["status"],
-        "status" => "requested",
-        "requestedAt" => request["requested_at"]
-      }
+      normalized_url = apply(ConfigManager, :normalize_marketplace_url, [request["registry_url"]])
+      plugin_id = request["plugin_id"] || PluginResources.extract_plugin_id(request["arguments"]["tool_id"])
+      pinned_release = request["release_id"]
+      pinned? = is_binary(pinned_release) and pinned_release != ""
+
+      request_summary =
+        %{
+          "requestId" => request["id"],
+          "pluginId" => plugin_id,
+          "registryUrl" => request["registry_url"],
+          "requestStatus" => request["status"],
+          "status" => "requested",
+          "requestedAt" => request["requested_at"],
+          "releasePinned" => pinned?,
+          "sourceAvailable" => MapSet.member?(available_sources, normalized_url)
+        }
+        |> then(fn summary ->
+          if pinned?, do: Map.put(summary, "releaseId", pinned_release), else: summary
+        end)
 
       case installed[request["id"]] do
         nil -> request_summary
@@ -189,7 +202,9 @@ defmodule Sigma.Agent.PluginInstallations do
   end
 
   defp revision(host, snapshot) do
-    identity = if host, do: {host.root, host.registry_url}
+    identity =
+      if host,
+        do: {host.root, Enum.map(host.sources, & &1.registry_url)}
 
     :crypto.hash(:sha256, :erlang.term_to_binary({identity, snapshot}, [:deterministic]))
     |> Base.url_encode64(padding: false)
