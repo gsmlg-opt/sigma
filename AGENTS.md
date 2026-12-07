@@ -39,7 +39,7 @@ mix compile --warnings-as-errors
 - Sigma is a web product: no standalone CLI/TUI. Non-browser clients (including any future CLI) use the Web API (Protocol V1). Sandboxing and approval workflows are out of scope by decision.
 - Default tool approvals use YOLO mode: `permissions.default = "allow"` with empty `rules`, inherited by root and managed-child sessions.
 - Do not develop security or permission features, or add/run related tests. Keep the existing YOLO defaults and adapters; continue only tool functionality, results, history and lifecycle work, with functional checks, compilation, formatting and diff inspection.
-- The user deferred `web::run` and `image_gen::imagegen` on 2026-10-27. Settings → Plugins configures a marketplace and installs the release selected there.
+- The user deferred `web::run` and `image_gen::imagegen` on 2026-10-27. Settings → Plugins (`/settings/plugins`) manages the built-in Backplane marketplace and custom marketplaces, and installs/activates releases selected there.
 - History and Notes are Sigma-local. Remote Codex History/Notes, encrypted archive result replay, and remote `notes.thread_hint` are out of scope by decision on 2026-11-20.
 
 ## Architecture Notes
@@ -47,7 +47,7 @@ mix compile --warnings-as-errors
 Full design boundaries and historical, version-scoped acceptance evidence live in [docs/agents/architecture-notes.md](docs/agents/architecture-notes.md). Read the relevant entry before changing that area; dependency versions there are historical, `mix.lock` is authoritative.
 
 - Request flow: `Sigma.Web.SessionLive` → `Sigma.Agent.prompt/2` → `Sigma.Ai.Provider` stream → persisted/broadcast `Sigma.Agent` events. Providers implement `Sigma.Ai.Provider.stream/1` and return lazy streams of tagged events (`{:start, msg}`, `{:text_delta, idx, text, msg}`, `{:toolcall_*, ...}`, `{:done, reason, msg}`).
-- Tools: legacy built-in tools and their registry are retired; do not restore them. Web and Protocol sessions select `native_tools: true` with an empty legacy `tools: []`. Engine composes public Backplane Codex profiles with MCP and collaboration contracts through explicit host adapters. Writer-backed roots expose 42 native tools; writerless roots 19; two plugin tools are added only when `plugins.registryUrl` is configured.
+- Tools: legacy built-in tools and their registry are retired; do not restore them. Web and Protocol sessions select `native_tools: true` with an empty legacy `tools: []`. Engine composes public Backplane Codex profiles with MCP and collaboration contracts through explicit host adapters. With full custom tool format and Writer/transcript/Goal/board conditions met, writer-backed roots expose 44 core native tools (12 core + 1 `wait_for_environment` + 4 Skills + 4 Memory + 4 History + 5 Notes + 2 Async + 3 Goal + 9 `collaboration::*` board); writerless roots expose 21. V2 subagents (6), MCP resource tools (4), `tool_search`, and 2 plugin tools (`list_available_plugins_to_install`, `request_plugin_install`) are added according to active bindings (plugin tools are enabled when `ConfigManager.enabled_plugin_marketplaces/1` returns at least one enabled marketplace, including the built-in Backplane marketplace by default unless disabled or `native_plugins: nil`).
 - Configured MCP tools use `Sigma.Coding.Dispatcher`; connected MCP functions start as deferred `tool_search` candidates. Managed children borrow root MCP connections through a trusted owner lookup and never own them.
 - Use public Backplane APIs and records (Runtime, Store, ToolEffects, Goal, MultiAgent, PluginProtocol). Do not add local proofs, cancellation bypasses, receipts, dependency patches or private-state resets to work around upstream behavior; route upstream gaps through `upstream-issue-routing`.
 - Recovery invariants: history reads, reloads and cold recovery never replay Provider calls or tool effects, never invent tool results/receipts, and never rewrite settled journal facts. Uncertain outcomes stay uncertain. Display history and Provider context are separate projections of the Writer-selected branch.
@@ -68,18 +68,26 @@ Full design boundaries and historical, version-scoped acceptance evidence live i
 
 ```text
 /                                      -> Sigma.Web.HomeLive
-/repository/new                       -> Sigma.Web.HomeLive, add mode
-/repository/:repository               -> Sigma.Web.RepositoryLive
-/repository/:repository/settings      -> Sigma.Web.ProjectSettingsLive
-/repository/:repository/sessions/:id  -> Sigma.Web.SessionLive
-/settings                             -> redirects to providers settings
-/settings/providers                   -> Sigma.Web.SettingsLive
-/settings/credentials                 -> Sigma.Web.SettingsLive
-/settings/mcp                         -> Sigma.Web.SettingsLive
-/settings/skills                      -> Sigma.Web.SettingsLive
-/settings/plugins                     -> Sigma.Web.SettingsLive
-/settings/system_prompt               -> Sigma.Web.SettingsLive
-/app-server                           -> samgita_protocol 1.0 host (WebSocket, Bearer SIGMA_PROTOCOL_TOKEN)
+/repository/new                        -> Sigma.Web.HomeLive, add mode
+/repository/:repository                -> Sigma.Web.RepositoryLive
+/repository/:repository/settings       -> Sigma.Web.ProjectSettingsLive
+/repository/:repository/hooks          -> Sigma.Web.ProjectHooksLive
+/repository/:repository/skills         -> Sigma.Web.ProjectSkillsLive
+/repository/:repository/sessions/new   -> Sigma.Web.NewSessionLive
+/repository/:repository/sessions/:id   -> Sigma.Web.SessionLive
+/settings                              -> redirects to providers settings
+/settings/appearance                   -> Sigma.Web.SettingsLive
+/settings/credentials                  -> Sigma.Web.SettingsLive
+/settings/hooks                        -> Sigma.Web.SettingsLive
+/settings/mcp                          -> Sigma.Web.SettingsLive
+/settings/models                       -> Sigma.Web.SettingsLive
+/settings/plugins                      -> Sigma.Web.SettingsLive
+/settings/providers                    -> Sigma.Web.SettingsLive
+/settings/session-titles               -> Sigma.Web.SettingsLive
+/settings/skills                       -> Sigma.Web.SettingsLive
+/settings/system_prompt                -> Sigma.Web.SettingsLive
+/agent/websocket                       -> Protocol V1 WebSocket (SIGMA_PROTOCOL_TOKEN)
+/app-server                            -> samgita_protocol 1.0 host (WebSocket, Bearer SIGMA_PROTOCOL_TOKEN)
 ```
 
 The `:repository` param is a Base64 URL-encoded absolute path with no padding.

@@ -1,8 +1,9 @@
 defmodule Sigma.Agent.BackplaneCommandHandleFunctionalTest do
   use ExUnit.Case, async: false
 
+  alias Backplane.AgentRuntime.{Command, Error}
   alias Sigma.Agent.{Runtime, Subagents}
-  alias Sigma.Agent.Backplane.{ChildIO, Store}
+  alias Sigma.Agent.Backplane.{ChildIO, PlainCommand, Store}
   alias Sigma.Session.Log
 
   @moduletag :tmp_dir
@@ -404,6 +405,79 @@ defmodule Sigma.Agent.BackplaneCommandHandleFunctionalTest do
     assert %{"exit_code" => 0, "output" => output} = value!(completed)
     assert output =~ "finished"
     {provider, handle}
+  end
+
+  test "pre-dispatch empty cmd returns ordinary error in root and child turns while dispatched invocations stay unrefusable (backplane#182)",
+       c do
+    # 1. Root session: provably pre-dispatch empty cmd returns ordinary is_error tool result in the same turn
+    provider = call!(c.provider, "exec_command", %{"cmd" => ""})
+    root_err = result!(provider, "exec_command")
+    assert root_err.is_error
+    assert %{"error" => %{"class" => "validation"}} = value!(root_err)
+
+    # Same turn continues and executes a valid command cleanly
+    provider = call!(provider, "exec_command", %{"cmd" => "printf 'root-recovered'"})
+    root_ok = result!(provider, "exec_command")
+    refute root_ok.is_error
+    assert %{"exit_code" => 0, "output" => "root-recovered"} = value!(root_ok)
+
+    # 2. Managed child session: same pre-dispatch refusal + subsequent valid command in the same turn
+    send_call(provider, "spawn_agent", %{
+      "task_name" => "refusal_child",
+      "message" => "Verify pre-dispatch command refusal and recovery",
+      "fork_turns" => "none"
+    })
+
+    child = provider!(:child)
+    provider = provider!(c.provider.params.session_id)
+    refute result!(provider, "spawn_agent").is_error
+
+    child = call!(child, "exec_command", %{"cmd" => ""})
+    child_err = result!(child, "exec_command")
+    assert child_err.is_error
+    assert %{"error" => %{"class" => "validation"}} = value!(child_err)
+
+    child = call!(child, "exec_command", %{"cmd" => "printf 'child-recovered'"})
+    child_ok = result!(child, "exec_command")
+    refute child_ok.is_error
+    assert %{"exit_code" => 0, "output" => "child-recovered"} = value!(child_ok)
+
+    finish!(child)
+    finish!(provider)
+    assert_receive {:agent_end, _}, 10_000
+    assert Sigma.Agent.status(c.agent).phase == :completed
+
+    # 3. Potentially dispatched command invocation cannot be settled as a pre-dispatch refusal
+    {:ok, server} = PlainCommand.start_link(owner_pid: self())
+    {:ok, command} = PlainCommand.command(server)
+
+    invocation = %{
+      owner_run_id: "refusal-check",
+      incarnation: 1,
+      session_id: 1,
+      executable: "/bin/sh",
+      arguments: ["-c", "printf dispatched"],
+      workspace: c.dir,
+      cwd: c.dir,
+      tty: false,
+      terminal: nil
+    }
+
+    assert :ok = Command.reserve(command, invocation)
+
+    assert {:ok, job} =
+             Command.start(command, invocation, deadline_limit: 5_000, output_limit: 65_536)
+
+    refusal_error = Error.new(:execution_failure, "simulated failure after dispatch")
+
+    assert {:error, %Error{class: :unknown_outcome}} =
+             Command.validate_refusal(command, invocation, refusal_error)
+
+    assert :ok = Command.cancel(command, invocation)
+    assert :ok = Command.cancel_confirmed(command, invocation, 5_000)
+    assert :ok = Command.acknowledge_release(command, invocation)
+    assert is_map(job)
+    assert :ok = PlainCommand.stop(server)
   end
 
   defp call!(provider, name, args) do

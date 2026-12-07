@@ -1,8 +1,6 @@
 defmodule Sigma.Web.Layouts do
   use Sigma.Web, :html
 
-  import Sigma.Web.Flash
-
   # Git metadata changes between commits; capture it without runtime config validation.
   @build_info :sigma_web
               |> Application.get_all_env()

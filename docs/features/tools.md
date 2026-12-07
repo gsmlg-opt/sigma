@@ -1,5 +1,52 @@
 # Tool availability
 
+## Current baseline (2026-12-07)
+
+`mix.lock` is authoritative and currently locks all five Backplane packages to
+**1.10.121**, `duskmoon_quickbeam` / `duskmoon_bundler` to **10.1.16**,
+`duskmoon_phoenix` to **2.5.2**, `samgita_protocol` / `samgita_protocol_websocket`
+to **0.5.2**, and `http_fetch` to **1.0.1**.
+
+- **Core native tool counts**: Under full custom tool format, when Writer,
+  transcript path, Goal, and collaboration board prerequisites are met,
+  writer-backed root sessions expose **44** core native tools (12 core + 1
+  `wait_for_environment` + 4 Skills including `skills::search` and
+  `skills::create` + 4 Memory + 4 History + 5 Notes + 2 Async user interaction +
+  3 Goal + 9 `collaboration::*` message board). Writerless roots expose **21**
+  core native tools.
+- **Dynamic and optional bindings**: V2 subagents (6 collaboration tools), MCP
+  resource tools (4) plus `tool_search`, and the 2 plugin installation tools
+  (`list_available_plugins_to_install`, `request_plugin_install`) are included
+  according to active host bindings.
+- **Code Mode (`exec` / `wait`)**: Uses Backplane's standalone **QuickBEAM**
+  runner (`mix backplane.code_mode.build`), replacing the historical Deno
+  executor referenced in dated 2026-10/11 acceptance entries below.
+- **Multi-marketplace plugins**: Ordinary sessions resolve enabled marketplaces
+  through `ConfigManager.enabled_plugin_marketplaces/1` (built-in Backplane
+  marketplace + legacy top-level `registryUrl` + `marketplaces` list; Settings
+  UI at `/settings/plugins`). Passing `native_plugins: nil` explicitly disables
+  plugins. Disabling all marketplaces leaves ordinary native sessions working
+  with plugin tools omitted. New `request_plugin_install` requests resolve and
+  pin a concrete `release_id` and normalized marketplace source.
+- **Pre-dispatch command refusals (`backplane#182`)**: Verified on locked
+  Backplane **1.10.121** — provably pre-dispatch invalid `exec_command` inputs
+  (e.g., empty `cmd`) return an ordinary `is_error: true` tool result in the
+  same turn for both root and managed-child sessions, allowing subsequent valid
+  commands to run, while already-dispatched invocations retain uncertain-outcome
+  handling (`Command.validate_refusal/3`).
+- **Deferred / out-of-scope items**: `web::run` and `image_gen::imagegen`
+  remain deferred (2026-10-27); History and Notes remain Sigma-local
+  (2026-11-20); security/permission/approval expansion remains out of scope.
+
+---
+
+## Historical acceptance log (Backplane 1.10.42–1.10.55, Deno era, 42/19 tool baseline)
+
+> The dated entries below are preserved as version-scoped historical evidence
+> for Backplane 1.10.42–1.10.55 (when Code Mode ran on Deno and the core tool
+> baseline was 42/19 prior to `skills::search`/`skills::create` and
+> multi-marketplace unification).
+
 The 2026-11-04 delivery integrates remote `7a2e480`, retaining its Provider
 stream repairs, ordered tool projection, 90% compaction policy and dependency
 updates. The current source locks all five Backplane packages to **1.10.55**

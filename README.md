@@ -24,9 +24,11 @@ The original TypeScript `pi` project is [earendil-works/pi](https://github.com/e
 - Append-only JSONL session journals with deterministic branch replay, compaction, serialized switch/fork operations, stable dump/export, and explicit relocation.
 - New sessions can run in the project directory, an existing git worktree, or a newly created worktree.
 - Context-file assembly from `AGENTS.md`/`CLAUDE.md`, ordered from filesystem root to the active workdir. `AGENTS.md` wins when both files exist in the same directory. Bounded imports, path scopes, sticky rules, provenance, diagnostics, preview traces, and explicit idle-only reload are supported by [Context Rules V2](docs/contracts/context-rules-v2.md).
-- Native Backplane V2 subagents and configured MCP tools. Legacy built-in coding tools have been retired; their Codex-aligned replacements are a separate development phase. See [tool availability](docs/features/tools.md).
+- Native Backplane Codex tools (44 writer-backed / 21 writerless core native tools under full custom tool format, plus V2 subagents, MCP resources, deferred `tool_search`, and multi-marketplace plugin installation tools). Code Mode (`exec` / `wait`) runs on Backplane's standalone QuickBEAM runner. Legacy built-in coding tools have been retired. See [tool availability](docs/features/tools.md).
+- Multi-marketplace plugin management at `/settings/plugins` (built-in Backplane marketplace + custom marketplaces, pinned-release requests, bulk activation, and plugin Skills / MCP / Hooks integration).
 - Global and project MCP server selection, plus hook discovery for Pi, Codex, and Claude-style hook files.
-- Skills from `~/.agents/skills` and `<repo>/.agents/skills`.
+- Skills from `~/.agents/skills`, `<repo>/.agents/skills`, remote skill sources, and enabled plugins.
+- Protocol V1 (`/agent/websocket`) and `samgita_protocol` 1.0 (`/app-server`) WebSocket endpoints for headless and external orchestrator clients.
 - DuskMoon UI components via `duskmoon_phoenix` and the matching [DuskMoon Web packages](https://github.com/duskmoon-dev/duskmoon-web).
 
 ## Requirements
@@ -49,8 +51,9 @@ mix phx.server
 
 `mix sigma.rel-run` builds the frontend assets, overwrites the `sigma` release for the current Mix environment, and runs it in the foreground.
 
-The QuickBEAM build hooks and macOS pipe broker use the published Runtime
-1.10.106 dependency selected by `mix.lock`.
+The QuickBEAM build hooks and macOS pipe broker use the published Backplane
+Runtime dependency locked in `mix.lock` (historically introduced at 1.10.106;
+currently locked at 1.10.121).
 
 Code Mode uses Backplane's standalone QuickBEAM runner. Setup builds it under
 `_build/<env>/backplane_code_mode_runner`; every `mix release sigma` builds a
@@ -159,9 +162,13 @@ The session input supports `/init`, which expands into the built-in setup prompt
 
 Headless clients use the same command boundary as LiveView. Protocol V1 supports
 direct Elixir integration through `Sigma.Agent.PublicRuntime`, JSON Lines through
-`Sigma.Agent.Stdio`, and Phoenix WebSockets at `/agent/websocket`. See the
-[Protocol V1 guide](docs/contracts/protocol-v1.md) for the envelope and adapter contracts.
-The WebSocket is disabled unless `SIGMA_PROTOCOL_TOKEN` is configured with a
+`Sigma.Agent.Stdio`, and Phoenix WebSockets at `/agent/websocket`. External
+orchestrators and CI scripts can also connect to `/app-server` using
+`samgita_protocol` 1.0 (`Authorization: Bearer <SIGMA_PROTOCOL_TOKEN>`). See the
+[Protocol V1 guide](docs/contracts/protocol-v1.md) and
+[PublicRuntime integration notes](docs/contracts/public-runtime-integration.md)
+for the envelope, `/app-server`, and adapter contracts.
+Both WebSockets are disabled unless `SIGMA_PROTOCOL_TOKEN` is configured with a
 capability token of at least 32 bytes.
 
 Repository routes use a Base64 URL-encoded absolute path without padding:
@@ -179,12 +186,23 @@ Global settings routes:
 
 ```text
 /settings
-/settings/providers
+/settings/appearance
 /settings/credentials
-/settings/mcp
 /settings/hooks
+/settings/mcp
+/settings/models
+/settings/plugins
+/settings/providers
+/settings/session-titles
 /settings/skills
 /settings/system_prompt
+```
+
+WebSocket API endpoints:
+
+```text
+/agent/websocket   (Protocol V1)
+/app-server        (samgita_protocol 1.0)
 ```
 
 Runtime state is stored locally in the pi-compatible agent directory:

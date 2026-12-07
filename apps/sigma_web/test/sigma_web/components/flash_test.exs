@@ -3,11 +3,11 @@ defmodule Sigma.Web.FlashTest do
 
   import Phoenix.LiveViewTest
 
-  alias Sigma.Web.Flash
+  alias DuskmoonPhoenix.Component.DataDisplay.Flash
 
-  test "flash body click does not clear the flash" do
+  test "dm_flash_group body click does not clear the flash" do
     html =
-      render_component(&Flash.sigma_flash_group/1,
+      render_component(&Flash.dm_flash_group/1,
         flash: %{"error" => "Could not load session"}
       )
 
