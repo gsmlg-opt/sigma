@@ -789,7 +789,12 @@ defmodule Sigma.Session.SessionFiles do
   end
 
   defp write_fork_metadata(metadata, target_meta_path, opts) do
-    data = Map.merge(metadata.data || %{}, fork_metadata_updates(opts))
+    base =
+      (metadata.data || %{})
+      |> Map.drop(["archived", "archived_at", "archive_record", "worktree_cleanup"])
+      |> normalize_fork_worktree_ownership(opts)
+
+    data = Map.merge(base, fork_metadata_updates(opts))
     title = data["title"]
 
     state =
@@ -805,6 +810,19 @@ defmodule Sigma.Session.SessionFiles do
       Formata.JSON.encode!(data, pretty: true),
       :before_meta_publish
     )
+  end
+
+  defp normalize_fork_worktree_ownership(data, opts) do
+    cond do
+      is_binary(Keyword.get(opts, :rewrite_cwd)) ->
+        Map.drop(data, ["worktree_origin", "worktree_target_branch"])
+
+      data["worktree_origin"] == "sigma_created" ->
+        Map.put(data, "worktree_origin", "inherited")
+
+      true ->
+        data
+    end
   end
 
   defp fork_metadata_updates(opts) do

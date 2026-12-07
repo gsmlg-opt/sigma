@@ -279,6 +279,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       render_click(view, "delete_session", %{"id" => "../outside"})
       refute render(view) =~ ~s(id="delete-session-modal")
@@ -311,6 +312,7 @@ defmodule Sigma.Web.RepositoryLiveTest do
 
       encoded_repository = Base.url_encode64(workdir, padding: false)
       {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}")
+      render_async(view)
 
       html = render_click(view, "confirm_delete")
       assert html =~ "This session identifier is invalid. No files were changed."

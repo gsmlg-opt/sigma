@@ -20,6 +20,7 @@ defmodule Sigma.Web.SessionCommandComponents do
   attr(:diff_summary, :map, default: nil)
   attr(:subagents, :map, default: %{})
   attr(:subagents_available, :boolean, default: false)
+  attr(:worktree_lifecycle, :map, default: nil)
   attr(:session_id, :string, required: true)
 
   def status_drawer(assigns) do
@@ -119,6 +120,72 @@ defmodule Sigma.Web.SessionCommandComponents do
               <dt class="text-on-surface-variant">MCP servers</dt>
               <dd id="status-mcp">{length(@mcp_server_ids)} configured</dd>
             </dl>
+          </section>
+
+          <section
+            :if={is_map(@worktree_lifecycle)}
+            id="status-worktree-lifecycle"
+            class="rounded-lg border border-outline-variant bg-surface-container-low p-3 space-y-2"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-[11px] font-bold uppercase tracking-wider text-on-surface-variant">
+                Worktree & Archive
+              </h3>
+              <.dm_badge :if={@worktree_lifecycle.archived?} variant="secondary" size="sm">
+                Archived
+              </.dm_badge>
+            </div>
+            <dl class="grid grid-cols-[8rem_minmax(0,1fr)] gap-y-1.5">
+              <dt class="text-on-surface-variant">Origin</dt>
+              <dd id="status-worktree-origin">{@worktree_lifecycle.origin_label}</dd>
+              <dt class="text-on-surface-variant">Working tree</dt>
+              <dd id="status-worktree-clean">
+                {cond do
+                  not @worktree_lifecycle.exists -> "Directory missing"
+                  @worktree_lifecycle.clean == true -> "Clean"
+                  @worktree_lifecycle.clean == false -> "Uncommitted changes"
+                  true -> "Unknown"
+                end}
+              </dd>
+              <dt :if={@worktree_lifecycle.upstream} class="text-on-surface-variant">Upstream</dt>
+              <dd :if={@worktree_lifecycle.upstream} id="status-worktree-upstream" class="font-mono">
+                ↑{@worktree_lifecycle.ahead || 0} ↓{@worktree_lifecycle.behind || 0} · {@worktree_lifecycle.upstream}
+              </dd>
+              <dt :if={is_map(@worktree_lifecycle.worktree_cleanup)} class="text-on-surface-variant">
+                Last cleanup
+              </dt>
+              <dd :if={is_map(@worktree_lifecycle.worktree_cleanup)} id="status-worktree-cleanup">
+                {@worktree_lifecycle.worktree_cleanup["status"]}
+                <span :if={@worktree_lifecycle.worktree_cleanup["message"]}>
+                  · {@worktree_lifecycle.worktree_cleanup["message"]}
+                </span>
+              </dd>
+            </dl>
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <.dm_btn
+                :if={not @worktree_lifecycle.archived?}
+                id="status-archive-session-btn"
+                type="button"
+                phx-click="archive_current_session"
+                variant="outline"
+                size="sm"
+              >
+                Archive session
+              </.dm_btn>
+              <.dm_btn
+                :if={
+                  @worktree_lifecycle.is_worktree and @worktree_lifecycle.exists and
+                    get_in(@worktree_lifecycle.worktree_cleanup || %{}, ["status"]) != "removed"
+                }
+                id="status-cleanup-worktree-btn"
+                type="button"
+                phx-click="cleanup_current_worktree"
+                variant="outline"
+                size="sm"
+              >
+                Clean up worktree
+              </.dm_btn>
+            </div>
           </section>
 
           <section class="rounded-lg border border-outline-variant bg-surface-container-low p-3">

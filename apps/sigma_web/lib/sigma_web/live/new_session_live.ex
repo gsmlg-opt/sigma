@@ -570,14 +570,23 @@ defmodule Sigma.Web.NewSessionLive do
          {:ok, _config} <- Models.resolve(model.provider_id, model.model_id),
          {:ok, limit} <-
            ContextPolicy.new_session_limit(model.metadata, socket.assigns.context_limit_input),
-         {:ok, cwd, is_worktree} <- session_workdir(socket, workdir, branch, mode) do
-      meta = %{
-        cwd: cwd,
-        branch: branch,
-        worktree: is_worktree,
-        mcp_server_ids: socket.assigns.selected_mcp_server_ids,
-        context_limit: limit
-      }
+         {:ok, cwd, is_worktree, worktree_meta} <- session_workdir(socket, workdir, branch, mode) do
+      meta =
+        %{
+          cwd: cwd,
+          branch: worktree_meta[:branch] || branch,
+          worktree: is_worktree,
+          worktree_origin: worktree_meta[:origin],
+          mcp_server_ids: socket.assigns.selected_mcp_server_ids,
+          context_limit: limit
+        }
+        |> then(fn base ->
+          if is_binary(worktree_meta[:target_branch]) and worktree_meta[:target_branch] != "" do
+            Map.put(base, :worktree_target_branch, worktree_meta[:target_branch])
+          else
+            base
+          end
+        end)
 
       case create_session_files(
              sessions_dir,
@@ -635,7 +644,10 @@ defmodule Sigma.Web.NewSessionLive do
          {:ok, worktree_path} <- resolve_worktree_path(workdir, dir_name),
          {:ok, worktree_path} <- reserve_worktree_path(worktree_path),
          {:ok, worktree_path} <- create_worktree(workdir, worktree_path, branch) do
-      {:ok, worktree_path, true}
+      target_branch = Sigma.Coding.GitWorktree.default_target_branch(workdir)
+
+      {:ok, worktree_path, true,
+       %{origin: "sigma_created", branch: branch, target_branch: target_branch}}
     else
       false -> {:error, "Invalid worktree name"}
       {:error, message} -> {:error, message}
@@ -644,12 +656,16 @@ defmodule Sigma.Web.NewSessionLive do
 
   defp session_workdir(socket, workdir, _branch, :existing_worktree) do
     case socket.assigns.selected_worktree do
-      %{path: path} -> {:ok, path, true}
-      _ -> {:ok, workdir, false}
+      %{path: path} = wt ->
+        {:ok, path, true, %{origin: "user_attached", branch: Map.get(wt, :branch)}}
+
+      _ ->
+        {:ok, workdir, false, %{origin: "none"}}
     end
   end
 
-  defp session_workdir(_socket, workdir, _branch, _mode), do: {:ok, workdir, false}
+  defp session_workdir(_socket, workdir, _branch, _mode),
+    do: {:ok, workdir, false, %{origin: "none"}}
 
   defp create_session_files(sessions_dir, meta, cwd, initial_model, attempts \\ 8)
 

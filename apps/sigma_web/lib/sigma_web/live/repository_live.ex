@@ -5,7 +5,7 @@ defmodule Sigma.Web.RepositoryLive do
 
   alias Phoenix.LiveView.AsyncResult
   alias Sigma.Session.{ConfigManager, Log, RepoManager, SessionFiles, Titles}
-  alias Sigma.Web.OperationError
+  alias Sigma.Web.{OperationError, WorktreeLifecycle}
 
   @impl true
   def mount(%{"repository" => encoded_repository}, _session, socket) do
@@ -23,6 +23,10 @@ defmodule Sigma.Web.RepositoryLive do
           |> assign(:deleting_session, nil)
           |> assign(:renaming_session, nil)
           |> assign(:renaming_title, nil)
+          |> assign(:cleanup_modal_session, nil)
+          |> assign(:cleanup_modal_status, nil)
+          |> assign(:cleanup_target_branch, "")
+          |> assign(:cleanup_error, nil)
 
         {:ok, refresh_sessions(socket)}
 
@@ -194,24 +198,121 @@ defmodule Sigma.Web.RepositoryLive do
                   </div>
                 </:title>
 
-                <div class="py-6 px-1">
+                <div class="py-4 px-1 space-y-3">
+                  <div :if={s.archived?} class="flex flex-wrap items-center gap-1.5">
+                    <.dm_badge id={"archived-badge-#{s.session_id}"} variant="secondary" size="sm">
+                      Archived
+                    </.dm_badge>
+                  </div>
+
                   <p class="text-on-surface-variant text-sm italic opacity-60">
                     {s.latest_user_preview || "Session log available"}
                   </p>
+
+                  <div
+                    :if={s.worktree_status}
+                    id={"session-worktree-status-#{s.session_id}"}
+                    class="rounded-xl border border-outline-variant bg-surface p-3 text-xs space-y-1.5"
+                  >
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <.dm_badge variant="secondary" size="sm">
+                        {s.worktree_status.origin_label}
+                      </.dm_badge>
+                      <.dm_badge
+                        :if={s.worktree_status.branch}
+                        variant="ghost"
+                        size="sm"
+                        class="font-mono"
+                      >
+                        {s.worktree_status.branch}
+                      </.dm_badge>
+                      <.dm_badge
+                        :if={s.worktree_status.exists and s.worktree_status.clean == true}
+                        variant="success"
+                        size="sm"
+                      >
+                        Clean
+                      </.dm_badge>
+                      <.dm_badge
+                        :if={s.worktree_status.exists and s.worktree_status.clean == false}
+                        variant="warning"
+                        size="sm"
+                      >
+                        Uncommitted changes
+                      </.dm_badge>
+                      <.dm_badge
+                        :if={s.worktree_status.upstream}
+                        id={"session-worktree-upstream-#{s.session_id}"}
+                        variant="info"
+                        size="sm"
+                        class="font-mono"
+                      >
+                        ↑{s.worktree_status.ahead || 0} ↓{s.worktree_status.behind || 0} · {s.worktree_status.upstream}
+                      </.dm_badge>
+                    </div>
+                    <p class="font-mono text-[11px] text-on-surface-variant break-all">
+                      {s.worktree_status.cwd}
+                    </p>
+                    <p
+                      :if={is_map(s.worktree_cleanup)}
+                      id={"session-worktree-cleanup-state-#{s.session_id}"}
+                      class="text-[11px] text-on-surface-variant"
+                    >
+                      Worktree cleanup: <span class="font-semibold">{s.worktree_cleanup["status"]}</span>
+                      <span :if={s.worktree_cleanup["message"]}> · {s.worktree_cleanup["message"]}</span>
+                    </p>
+                  </div>
+
                   <p :if={s.cwd_missing?} class="mt-2 text-xs text-warning">
                     Recorded working directory is missing; this session can be adopted.
                   </p>
-                  <.dm_btn
-                    :if={s.cwd_missing?}
-                    id={"adopt-session-#{s.session_id}"}
-                    phx-click="adopt_session"
-                    phx-value-id={s.session_id}
-                    variant="ghost"
-                    size="sm"
-                    class="mt-3"
-                  >
-                    Adopt into this repository
-                  </.dm_btn>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <.dm_btn
+                      :if={s.cwd_missing?}
+                      id={"adopt-session-#{s.session_id}"}
+                      phx-click="adopt_session"
+                      phx-value-id={s.session_id}
+                      variant="ghost"
+                      size="sm"
+                    >
+                      Adopt into this repository
+                    </.dm_btn>
+                    <.dm_btn
+                      :if={not s.archived?}
+                      id={"archive-session-#{s.session_id}"}
+                      phx-click="archive_session"
+                      phx-value-id={s.session_id}
+                      variant="ghost"
+                      size="sm"
+                    >
+                      Archive
+                    </.dm_btn>
+                    <.dm_btn
+                      :if={s.archived?}
+                      id={"unarchive-session-#{s.session_id}"}
+                      phx-click="unarchive_session"
+                      phx-value-id={s.session_id}
+                      variant="ghost"
+                      size="sm"
+                    >
+                      Restore
+                    </.dm_btn>
+                    <.dm_btn
+                      :if={
+                        s.worktree_status != nil and s.worktree_status.exists and
+                          get_in(s.worktree_cleanup || %{}, ["status"]) != "removed"
+                      }
+                      id={"cleanup-worktree-#{s.session_id}"}
+                      phx-click="open_cleanup_worktree"
+                      phx-value-id={s.session_id}
+                      variant="outline"
+                      size="sm"
+                    >
+                      {if get_in(s.worktree_cleanup || %{}, ["status"]) == "failed",
+                        do: "Retry Worktree Cleanup",
+                        else: "Clean Up Worktree"}
+                    </.dm_btn>
+                  </div>
                 </div>
 
                 <:action>
@@ -227,6 +328,96 @@ defmodule Sigma.Web.RepositoryLive do
           </.async_result>
         </div>
       </main>
+
+      <!-- Worktree Cleanup Confirmation Modal -->
+      <.dm_modal
+        :if={@cleanup_modal_session && @cleanup_modal_status}
+        id="cleanup-worktree-modal"
+        phx-hook="ModalHook"
+      >
+        <:title>
+          <div class="flex items-center gap-2 text-on-surface">
+            <.dm_mdi name="source-branch-remove" class="w-5 h-5 text-warning" />
+            <span>Clean Up Worktree</span>
+          </div>
+        </:title>
+        <:body>
+          <div class="space-y-3 text-xs text-on-surface">
+            <p class="text-on-surface-variant">
+              Worktree cleanup is separate from session archiving and runs standard
+              <code class="font-mono">git worktree remove</code> (never <code class="font-mono">--force</code>).
+            </p>
+            <dl class="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-y-1.5 rounded-lg border border-outline-variant bg-surface-container-low p-3">
+              <dt class="text-on-surface-variant">Directory</dt>
+              <dd class="break-all font-mono">{@cleanup_modal_status.cwd}</dd>
+              <dt class="text-on-surface-variant">Branch</dt>
+              <dd class="font-mono">{@cleanup_modal_status.branch || "Unknown"}</dd>
+              <dt class="text-on-surface-variant">Origin</dt>
+              <dd>{@cleanup_modal_status.origin_label}</dd>
+              <dt class="text-on-surface-variant">Working tree</dt>
+              <dd>{if @cleanup_modal_status.clean == true, do: "Clean", else: "Dirty / unconfirmed"}</dd>
+              <dt :if={@cleanup_modal_status.upstream} class="text-on-surface-variant">Upstream</dt>
+              <dd :if={@cleanup_modal_status.upstream} class="font-mono">
+                ↑{@cleanup_modal_status.ahead || 0} ↓{@cleanup_modal_status.behind || 0} · {@cleanup_modal_status.upstream}
+              </dd>
+              <dt class="text-on-surface-variant">Other sessions</dt>
+              <dd>{length(@cleanup_modal_status.other_referencing_sessions)}</dd>
+              <dt class="text-on-surface-variant">Active terminals</dt>
+              <dd>
+                {if @cleanup_modal_status.terminal_status_confirmed?,
+                  do: @cleanup_modal_status.active_terminals,
+                  else: "Unconfirmed"}
+              </dd>
+            </dl>
+
+            <form id="cleanup-target-branch-form" phx-change="update_cleanup_target_branch">
+              <label for="cleanup-target-branch-input" class="block text-xs font-medium text-on-surface-variant mb-1">
+                Target branch expected to contain HEAD
+              </label>
+              <input
+                id="cleanup-target-branch-input"
+                type="text"
+                name="target_branch"
+                value={@cleanup_target_branch}
+                placeholder="main"
+                class="w-full rounded-lg border border-outline-variant bg-surface px-2.5 py-1.5 font-mono text-xs text-on-surface"
+              />
+            </form>
+
+            <div
+              :if={@cleanup_modal_status.cleanup_blockers != []}
+              id="cleanup-worktree-blockers"
+              class="rounded-lg border border-warning/40 bg-warning/10 p-3 text-warning space-y-1"
+            >
+              <p class="font-semibold">Worktree will be kept until blockers are resolved:</p>
+              <ul class="list-disc pl-4 space-y-0.5">
+                <li :for={blocker <- @cleanup_modal_status.cleanup_blockers}>{blocker.message}</li>
+              </ul>
+            </div>
+
+            <div
+              :if={@cleanup_error}
+              id="cleanup-worktree-error"
+              role="alert"
+              class="rounded-lg border border-error/40 bg-error/10 p-3 text-error"
+            >
+              {@cleanup_error}
+            </div>
+          </div>
+        </:body>
+        <:footer>
+          <.dm_btn id="cancel-cleanup-worktree-btn" phx-click="cancel_cleanup_worktree" variant="ghost">
+            Close
+          </.dm_btn>
+          <.dm_btn
+            id="confirm-cleanup-worktree-btn"
+            phx-click="confirm_cleanup_worktree"
+            variant="warning"
+          >
+            Remove Worktree
+          </.dm_btn>
+        </:footer>
+      </.dm_modal>
 
       <!-- Delete Confirmation Modal -->
       <.dm_modal :if={@deleting_session} id="delete-session-modal" phx-hook="ModalHook">
@@ -425,6 +616,147 @@ defmodule Sigma.Web.RepositoryLive do
   end
 
   @impl true
+  def handle_event("archive_session", %{"id" => session_id}, socket) do
+    case WorktreeLifecycle.archive_session(
+           socket.assigns.workdir,
+           session_id,
+           socket.assigns.sessions_dir
+         ) do
+      {:ok, _result} ->
+        {:noreply,
+         socket
+         |> refresh_sessions()
+         |> put_flash(:info, "Session archived. Worktree directory was kept.")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, OperationError.message(reason))}
+    end
+  end
+
+  @impl true
+  def handle_event("unarchive_session", %{"id" => session_id}, socket) do
+    case WorktreeLifecycle.unarchive_session(
+           socket.assigns.workdir,
+           session_id,
+           socket.assigns.sessions_dir
+         ) do
+      {:ok, _result} ->
+        {:noreply,
+         socket
+         |> refresh_sessions()
+         |> put_flash(:info, "Session restored from archive.")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, OperationError.message(reason))}
+    end
+  end
+
+  @impl true
+  def handle_event("open_cleanup_worktree", %{"id" => session_id}, socket) do
+    case WorktreeLifecycle.status(
+           socket.assigns.workdir,
+           session_id,
+           socket.assigns.sessions_dir
+         ) do
+      {:ok, status} ->
+        {:noreply,
+         socket
+         |> assign(:cleanup_modal_session, session_id)
+         |> assign(:cleanup_modal_status, status)
+         |> assign(:cleanup_target_branch, status.target_branch || "")
+         |> assign(:cleanup_error, nil)}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, OperationError.message(reason))}
+    end
+  end
+
+  @impl true
+  def handle_event("cancel_cleanup_worktree", _, socket) do
+    {:noreply,
+     socket
+     |> assign(:cleanup_modal_session, nil)
+     |> assign(:cleanup_modal_status, nil)
+     |> assign(:cleanup_target_branch, "")
+     |> assign(:cleanup_error, nil)}
+  end
+
+  @impl true
+  def handle_event("update_cleanup_target_branch", %{"target_branch" => target_branch}, socket) do
+    trimmed = String.trim(target_branch)
+
+    status =
+      case socket.assigns.cleanup_modal_session do
+        session_id when is_binary(session_id) ->
+          case WorktreeLifecycle.status(
+                 socket.assigns.workdir,
+                 session_id,
+                 socket.assigns.sessions_dir,
+                 target_branch: trimmed
+               ) do
+            {:ok, fresh} -> fresh
+            _ -> socket.assigns.cleanup_modal_status
+          end
+
+        _ ->
+          socket.assigns.cleanup_modal_status
+      end
+
+    {:noreply,
+     socket
+     |> assign(:cleanup_target_branch, target_branch)
+     |> assign(:cleanup_modal_status, status)
+     |> assign(:cleanup_error, nil)}
+  end
+
+  @impl true
+  def handle_event("confirm_cleanup_worktree", _, socket) do
+    session_id = socket.assigns.cleanup_modal_session
+    target_branch = String.trim(socket.assigns.cleanup_target_branch || "")
+    opts = if target_branch != "", do: [target_branch: target_branch], else: []
+
+    case WorktreeLifecycle.cleanup_worktree(
+           socket.assigns.workdir,
+           session_id,
+           socket.assigns.sessions_dir,
+           opts
+         ) do
+      {:ok, _result} ->
+        {:noreply,
+         socket
+         |> assign(:cleanup_modal_session, nil)
+         |> assign(:cleanup_modal_status, nil)
+         |> assign(:cleanup_target_branch, "")
+         |> assign(:cleanup_error, nil)
+         |> refresh_sessions()
+         |> put_flash(:info, "Worktree removed safely.")}
+
+      {:error, %{message: message}} ->
+        fresh_status =
+          case WorktreeLifecycle.status(
+                 socket.assigns.workdir,
+                 session_id,
+                 socket.assigns.sessions_dir,
+                 opts
+               ) do
+            {:ok, st} -> st
+            _ -> socket.assigns.cleanup_modal_status
+          end
+
+        {:noreply,
+         socket
+         |> assign(:cleanup_modal_status, fresh_status)
+         |> assign(:cleanup_error, message)
+         |> refresh_sessions()}
+
+      {:error, reason} ->
+        {:noreply,
+         socket
+         |> assign(:cleanup_error, OperationError.message(reason))}
+    end
+  end
+
+  @impl true
   def handle_event("open_session", %{"id" => id}, socket) do
     {:noreply,
      push_navigate(socket,
@@ -438,9 +770,29 @@ defmodule Sigma.Web.RepositoryLive do
     socket
     |> cancel_async(:sessions)
     |> assign_async(:sessions, fn ->
-      with {:ok, sessions} <-
-             workdir |> ConfigManager.ensure_sessions_dir() |> Log.list_session_summaries() do
-        {:ok, %{sessions: sessions}}
+      sessions_dir = ConfigManager.ensure_sessions_dir(workdir)
+
+      with {:ok, sessions} <- Log.list_session_summaries(sessions_dir) do
+        enriched =
+          Enum.map(sessions, fn session ->
+            show_worktree? =
+              session.worktree? or
+                session.worktree_origin in ["sigma_created", "user_attached", "inherited"]
+
+            wt_status =
+              if show_worktree? do
+                case WorktreeLifecycle.status(workdir, session.session_id, sessions_dir) do
+                  {:ok, status} -> status
+                  _ -> nil
+                end
+              else
+                nil
+              end
+
+            Map.put(session, :worktree_status, wt_status)
+          end)
+
+        {:ok, %{sessions: enriched}}
       end
     end)
   end

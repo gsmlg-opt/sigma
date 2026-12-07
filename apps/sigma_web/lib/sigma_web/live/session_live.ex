@@ -1375,6 +1375,7 @@ defmodule Sigma.Web.SessionLive do
         diff_summary={@diff_summary}
         subagents={@subagents}
         subagents_available={@subagents_available}
+        worktree_lifecycle={@worktree_lifecycle}
         session_id={@session_id}
       />
 
@@ -3344,7 +3345,26 @@ defmodule Sigma.Web.SessionLive do
         prepare_fork(socket, s, :all)
 
       "archive" ->
-        {:noreply, put_flash(socket, :info, "Archive not yet implemented")}
+        case Sigma.Web.WorktreeLifecycle.archive_session(
+               socket.assigns.workdir,
+               s,
+               socket.assigns.sessions_dir
+             ) do
+          {:ok, _result} ->
+            {:ok, sessions} =
+              Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
+
+            socket =
+              socket
+              |> assign(:sessions, sessions)
+              |> maybe_refresh_worktree_lifecycle(s)
+              |> put_flash(:info, "Session archived. Worktree directory was kept.")
+
+            {:noreply, socket}
+
+          {:error, reason} ->
+            {:noreply, put_flash(socket, :error, Sigma.Web.OperationError.message(reason))}
+        end
 
       "delete" ->
         case Sigma.Agent.Runtime.delete_session(
@@ -3371,6 +3391,52 @@ defmodule Sigma.Web.SessionLive do
 
       _ ->
         {:noreply, socket}
+    end
+  end
+
+  @impl true
+  def handle_event("archive_current_session", _params, socket) do
+    case Sigma.Web.WorktreeLifecycle.archive_session(
+           socket.assigns.workdir,
+           socket.assigns.session_id,
+           socket.assigns.sessions_dir
+         ) do
+      {:ok, _result} ->
+        {:ok, sessions} =
+          Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
+
+        {:noreply,
+         socket
+         |> assign(:sessions, sessions)
+         |> assign(:worktree_lifecycle, load_worktree_lifecycle(socket))
+         |> put_flash(:info, "Session archived. Worktree directory was kept.")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, Sigma.Web.OperationError.message(reason))}
+    end
+  end
+
+  @impl true
+  def handle_event("cleanup_current_worktree", _params, socket) do
+    case Sigma.Web.WorktreeLifecycle.cleanup_worktree(
+           socket.assigns.workdir,
+           socket.assigns.session_id,
+           socket.assigns.sessions_dir
+         ) do
+      {:ok, _result} ->
+        {:noreply,
+         socket
+         |> assign(:worktree_lifecycle, load_worktree_lifecycle(socket))
+         |> put_flash(:info, "Worktree removed safely.")}
+
+      {:error, %{message: message}} ->
+        {:noreply,
+         socket
+         |> assign(:worktree_lifecycle, load_worktree_lifecycle(socket))
+         |> put_flash(:error, message)}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, Sigma.Web.OperationError.message(reason))}
     end
   end
 
@@ -4589,11 +4655,33 @@ defmodule Sigma.Web.SessionLive do
         _ -> 0
       end
 
+    wt_lifecycle = load_worktree_lifecycle(socket)
+
     socket
     |> close_command_overlays()
     |> assign(:status_drawer_open, true)
     |> assign(:status_plugin_count, plugin_count)
+    |> assign(:worktree_lifecycle, wt_lifecycle)
     |> refresh_workspace_diff_summary()
+  end
+
+  defp load_worktree_lifecycle(socket) do
+    case Sigma.Web.WorktreeLifecycle.status(
+           socket.assigns.workdir,
+           socket.assigns.session_id,
+           socket.assigns.sessions_dir
+         ) do
+      {:ok, status} -> status
+      _ -> nil
+    end
+  end
+
+  defp maybe_refresh_worktree_lifecycle(socket, session_id) do
+    if session_id == socket.assigns.session_id do
+      assign(socket, :worktree_lifecycle, load_worktree_lifecycle(socket))
+    else
+      socket
+    end
   end
 
   defp open_ps_drawer(socket) do
@@ -4622,7 +4710,6 @@ defmodule Sigma.Web.SessionLive do
             "cwd",
             "branch",
             "worktree",
-            "worktree_origin",
             "provider_id",
             "model_id",
             "mcp_server_ids",
@@ -4630,6 +4717,13 @@ defmodule Sigma.Web.SessionLive do
           ])
           |> Map.put("cwd", socket.assigns.effective_cwd)
           |> Map.put("session_start_source", "clear")
+          |> then(fn meta ->
+            if old_meta["worktree"] == true or old_meta["worktree_origin"] == "sigma_created" do
+              Map.put(meta, "worktree_origin", "inherited")
+            else
+              meta
+            end
+          end)
 
         case SessionFiles.create(
                socket.assigns.sessions_dir,
@@ -6362,6 +6456,7 @@ defmodule Sigma.Web.SessionLive do
     })
     |> assign(:status_drawer_open, false)
     |> assign(:status_plugin_count, 0)
+    |> assign(:worktree_lifecycle, nil)
     |> assign(:ps_drawer_open, false)
     |> assign(:model_picker_open, false)
     |> assign(:effort_picker_open, false)
