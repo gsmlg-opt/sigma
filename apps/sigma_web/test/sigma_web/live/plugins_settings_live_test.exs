@@ -288,7 +288,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert length(installation_requests(c)) == 2
   end
 
-  test "plugin checkboxes select filtered matches across pages and persist bulk activation", c do
+  test "plugin header checkbox selects only current page rows, resets on filter change, and persists bulk activation",
+       c do
     configure!(c)
     team_one = c.base_url <> "/marketplaces/team-one"
     team_two = c.base_url <> "/marketplaces/team-two"
@@ -308,8 +309,13 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert Enum.map(grid_rows(view, "marketplace-plugins"), & &1["selected"]) ==
              [false, true, false]
 
+    assert has_element?(view, "#plugins-selection-count", "1 selected")
+    assert has_element?(view, "#plugins-enable-selected", "Enable selected (1)")
+    assert has_element?(view, "#plugins-disable-selected", "Disable selected (1)")
+    assert has_element?(view, "#plugins-clear-selection", "Clear (1)")
     assert %{"checked" => false, "indeterminate" => true} = plugin_selection_header(view)
     view |> element("#plugins-clear-selection") |> render_click()
+    assert has_element?(view, "#plugins-selection-count", "0 selected")
     assert Enum.all?(grid_rows(view, "marketplace-plugins"), &(&1["selected"] == false))
 
     grid_query(view, "marketplace-plugins", %{
@@ -317,13 +323,56 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
       "pageSize" => 1
     })
 
+    assert grid_snapshot(view, "marketplace-plugins")["rowCount"] == 2
+    assert grid_snapshot(view, "marketplace-plugins")["query"]["pageIndex"] == 0
+
+    # Header select-all on page 0 must select only the visible row on page 0, never page 1.
     select_matching_plugins(view)
     assert %{"checked" => true, "indeterminate" => false} = plugin_selection_header(view)
+    assert has_element?(view, "#plugins-selection-count", "1 selected")
+    assert has_element?(view, "#plugins-enable-selected", "Enable selected (1)")
+    assert has_element?(view, "#plugins-clear-selection", "Clear (1)")
     assert [%{"id" => first_id, "selected" => true}] = grid_rows(view, "marketplace-plugins")
     assert first_id == first["id"]
+
     grid_query(view, "marketplace-plugins", %{"pageIndex" => 1})
-    assert [%{"id" => second_id, "selected" => true}] = grid_rows(view, "marketplace-plugins")
+    assert [%{"id" => second_id, "selected" => false}] = grid_rows(view, "marketplace-plugins")
     assert second_id == second["id"]
+    assert %{"checked" => false, "indeterminate" => false} = plugin_selection_header(view)
+    assert has_element?(view, "#plugins-selection-count", "1 selected")
+
+    # Changing the filter clears previous selection, resets pageIndex to 0, and updates rowCount.
+    grid_query(view, "marketplace-plugins", %{
+      "filters" => [%{"columnId" => "marketplace", "operator" => "contains", "value" => "team-two"}],
+      "pageIndex" => 1
+    })
+
+    snapshot = grid_snapshot(view, "marketplace-plugins")
+    assert snapshot["rowCount"] == 1
+    assert snapshot["query"]["pageIndex"] == 0
+    assert [%{"id" => ^second_id, "selected" => false}] = snapshot["rows"]
+    assert has_element?(view, "#plugins-selection-count", "0 selected")
+    assert has_element?(view, "#plugins-enable-selected[disabled]")
+
+    # Sorting changes which row is on page 0; header select-all follows the sorted visible page.
+    grid_query(view, "marketplace-plugins", %{
+      "filters" => [%{"columnId" => "marketplace", "operator" => "contains", "value" => "team-"}],
+      "sorting" => [%{"columnId" => "marketplace", "direction" => "desc"}],
+      "pageSize" => 1
+    })
+
+    assert grid_snapshot(view, "marketplace-plugins")["rowCount"] == 2
+    assert [%{"id" => ^second_id, "selected" => false}] = grid_rows(view, "marketplace-plugins")
+    select_matching_plugins(view)
+    assert [%{"id" => ^second_id, "selected" => true}] = grid_rows(view, "marketplace-plugins")
+    assert has_element?(view, "#plugins-selection-count", "1 selected")
+
+    grid_query(view, "marketplace-plugins", %{"pageIndex" => 1})
+    assert [%{"id" => ^first_id, "selected" => false}] = grid_rows(view, "marketplace-plugins")
+    select_matching_plugins(view)
+    assert [%{"id" => ^first_id, "selected" => true}] = grid_rows(view, "marketplace-plugins")
+    assert has_element?(view, "#plugins-selection-count", "2 selected")
+    assert has_element?(view, "#plugins-enable-selected", "Enable selected (2)")
     assert installation_requests(c) == []
 
     view |> element("#plugins-enable-selected") |> render_click()
@@ -344,6 +393,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     [primary, first, _second] = rows
     select_plugin(reopened, primary)
     select_plugin(reopened, first)
+    assert has_element?(reopened, "#plugins-disable-selected", "Disable selected (2)")
     reopened |> element("#plugins-disable-selected") |> render_click()
     render_async(reopened, 5_000)
     assert {:ok, [%{"registry_url" => ^team_two}]} = enabled_plugins()
@@ -362,8 +412,14 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
     select_matching_plugins(view)
     view |> element("#plugins-enable-selected") |> render_click()
-    render_async(view, 5_000)
-    assert has_element?(view, "#plugin-activation-error")
+    settle_async(view)
+    assert has_element?(view, "#plugin-activation-error", failed)
+    assert has_element?(view, "#plugin-activation-error", "no longer available")
+
+    # Manual catalog refresh must keep the activation error visible.
+    view |> element("#refresh-plugin-catalogs") |> render_click()
+    settle_async(view)
+    assert has_element?(view, "#plugin-activation-error", failed)
 
     assert [
              %{"selected" => false, "enabled" => "Enabled"},
@@ -372,12 +428,98 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
     File.rm!(Path.join(c.dir, "withdraw-release"))
     view |> element("#plugins-enable-selected") |> render_click()
-    render_async(view, 5_000)
+    settle_async(view)
     refute has_element?(view, "#plugin-activation-error")
     assert {:ok, records} = enabled_plugins()
     assert Enum.sort(Enum.map(records, & &1["registry_url"])) == [c.base_url, failed]
     assert Enum.all?(grid_rows(view, "marketplace-plugins"), &(&1["selected"] == false))
     assert Enum.count(installation_requests(c), &String.contains?(&1, "/artifacts/")) == 2
+  end
+
+  test "bulk activation error persists whether catalog refresh finishes before or after activation",
+       c do
+    configure!(c)
+    failed = c.base_url <> "/withdrawn"
+    assert :ok = ConfigManager.add_plugin_marketplace(failed, "")
+    File.touch!(Path.join(c.dir, "withdraw-release"))
+
+    # Case 1: Refresh finishes BEFORE activation completes (gate the failing /resolve).
+    {:ok, view_refresh_first, _} = live(c.conn, "/settings/plugins")
+    settle_async(view_refresh_first)
+    catalogs_before = catalog_request_count(c)
+
+    File.touch!(Path.join(c.dir, "gate-withdrawn"))
+    select_matching_plugins(view_refresh_first)
+    view_refresh_first |> element("#plugins-enable-selected") |> render_click()
+
+    assert eventually(fn -> File.exists?(Path.join(c.dir, "withdrawn-hit")) end)
+    # Wait for the config-triggered catalog refresh to complete while activation is still gated.
+    assert eventually(fn -> catalog_request_count(c) >= catalogs_before + 2 end)
+    File.touch!(Path.join(c.dir, "release-withdrawn"))
+
+    settle_async(view_refresh_first)
+    assert has_element?(view_refresh_first, "#plugin-activation-error", failed)
+    assert has_element?(view_refresh_first, "#plugin-activation-error", "no longer available")
+
+    assert [
+             %{"selected" => false, "enabled" => "Enabled"},
+             %{"selected" => true, "enabled" => "Disabled", "marketplace" => ^failed}
+           ] = grid_rows(view_refresh_first, "marketplace-plugins")
+
+    assert Enum.count(installation_requests(c), &String.contains?(&1, "/artifacts/")) == 1
+
+    # Clean up state for Case 2.
+    for file <- ["gate-withdrawn", "withdrawn-hit", "release-withdrawn"] do
+      File.rm(Path.join(c.dir, file))
+    end
+
+    assert {:ok, nil} = PluginInstallations.set_enabled(c.base_url, "plugin-example", nil, false)
+    File.rm(Path.join(c.root, "installations.json"))
+
+    # Case 2: Activation finishes BEFORE catalog refresh completes (gate /catalog).
+    {:ok, view_activation_first, _} = live(c.conn, "/settings/plugins")
+    settle_async(view_activation_first)
+
+    File.touch!(Path.join(c.dir, "gate-catalog"))
+    select_matching_plugins(view_activation_first)
+    view_activation_first |> element("#plugins-enable-selected") |> render_click()
+
+    # Wait until the activation failure is recorded AND the refresh hit the catalog gate.
+    assert eventually(fn ->
+             has_element?(view_activation_first, "#plugin-activation-error") and
+               File.exists?(Path.join(c.dir, "catalog-hit"))
+           end)
+
+    # Now release the catalog refresh so it completes AFTER activation finished.
+    File.touch!(Path.join(c.dir, "release-catalog"))
+    settle_async(view_activation_first)
+
+    # Error and failure selection must survive the late catalog refresh completion.
+    assert has_element?(view_activation_first, "#plugin-activation-error", failed)
+    assert has_element?(view_activation_first, "#plugin-activation-error", "no longer available")
+
+    assert [
+             %{"selected" => false, "enabled" => "Enabled"},
+             %{"selected" => true, "enabled" => "Disabled", "marketplace" => ^failed}
+           ] = grid_rows(view_activation_first, "marketplace-plugins")
+
+    # Retrying installs only the failed plugin and clears the error.
+    for file <- ["gate-catalog", "catalog-hit", "release-catalog", "withdraw-release"] do
+      File.rm(Path.join(c.dir, file))
+    end
+
+    artifacts_before_retry =
+      Enum.count(installation_requests(c), &String.contains?(&1, "/artifacts/"))
+
+    view_activation_first |> element("#plugins-enable-selected") |> render_click()
+    settle_async(view_activation_first)
+    refute has_element?(view_activation_first, "#plugin-activation-error")
+
+    assert Enum.count(installation_requests(c), &String.contains?(&1, "/artifacts/")) ==
+             artifacts_before_retry + 1
+
+    assert {:ok, records} = enabled_plugins()
+    assert Enum.sort(Enum.map(records, & &1["registry_url"])) == [c.base_url, failed]
   end
 
   test "invalid URL values leave the existing marketplace intact", c do
@@ -728,6 +870,39 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     |> Enum.reject(&String.contains?(&1, "/catalog"))
   end
 
+  defp catalog_request_count(c) do
+    c.log
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.count(&String.contains?(&1, "/catalog"))
+  end
+
+  defp eventually(fun, attempts \\ 300)
+  defp eventually(fun, 0), do: fun.()
+
+  defp eventually(fun, attempts) do
+    if fun.() do
+      true
+    else
+      Process.sleep(10)
+      eventually(fun, attempts - 1)
+    end
+  end
+
+  defp settle_async(view, passes \\ 10)
+  defp settle_async(view, 0), do: render_async(view, 5_000)
+
+  defp settle_async(view, passes) do
+    html = render_async(view, 5_000)
+
+    if html =~ "Loading plugins…" or html =~ "Loading plugin requests…" or
+         html =~ "Saving plugin status…" do
+      settle_async(view, passes - 1)
+    else
+      html
+    end
+  end
+
   defp toggle_plugin(view, row) do
     view
     |> with_target(to_string(row["target"]))
@@ -762,7 +937,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
   defp registry do
     """
-    import http.server,json,pathlib,sys,threading,urllib.parse
+    import http.server,json,pathlib,sys,threading,time,urllib.parse
     directory,root,log_path=map(pathlib.Path,sys.argv[1:])
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args): pass
@@ -772,8 +947,18 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
             if path.startswith('/unavailable/'):
                 self.send_error(503)
                 return
+            if path.endswith('/catalog') and (directory/'gate-catalog').exists():
+                (directory/'catalog-hit').write_text('1')
+                deadline=time.monotonic()+10.0
+                while not (directory/'release-catalog').exists() and time.monotonic()<deadline:
+                    time.sleep(0.01)
             failure=(directory/'install-error')
             if path.startswith('/withdrawn/') and path.endswith('/resolve') and (directory/'withdraw-release').exists():
+                if (directory/'gate-withdrawn').exists():
+                    (directory/'withdrawn-hit').write_text('1')
+                    deadline=time.monotonic()+10.0
+                    while not (directory/'release-withdrawn').exists() and time.monotonic()<deadline:
+                        time.sleep(0.01)
                 self.send_error(404)
                 return
             if path.endswith('/resolve') and failure.exists() and failure.read_text().isdigit():

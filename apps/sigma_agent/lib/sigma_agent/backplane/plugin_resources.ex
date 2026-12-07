@@ -163,11 +163,22 @@ defmodule Sigma.Agent.Backplane.PluginResources do
   end
 
   def install_marketplace(host, plugin_id, release_id) do
-    GenServer.call(
-      host.writer,
-      {:install_marketplace, host.client, plugin_id, release_id},
-      :infinity
-    )
+    with {:ok, items} <- installed(host) do
+      current = Enum.find(items, &(&1["plugin_id"] == plugin_id))
+
+      if current && current["release_id"] == release_id do
+        {:ok, current}
+      else
+        with {:ok, prepared} <-
+               PluginPackages.fetch_marketplace(host.client, plugin_id, release_id) do
+          GenServer.call(
+            host.writer,
+            {:commit_marketplace, host.registry_url, plugin_id, release_id, prepared},
+            :infinity
+          )
+        end
+      end
+    end
   catch
     :exit, cause -> error(:unknown_outcome, "plugin installation did not acknowledge", cause)
   end
@@ -294,6 +305,16 @@ defmodule Sigma.Agent.Backplane.PluginResources do
 
   def handle_call({:install_marketplace, client, plugin_id, release_id}, _from, state) do
     {:reply, PluginPackages.install_marketplace(state.root, client, plugin_id, release_id), state}
+  end
+
+  def handle_call(
+        {:commit_marketplace, registry_url, plugin_id, release_id, prepared},
+        _from,
+        state
+      ) do
+    {:reply,
+     PluginPackages.commit_marketplace(state.root, registry_url, plugin_id, release_id, prepared),
+     state}
   end
 
   def handle_call({:requests, registry}, _from, state) do

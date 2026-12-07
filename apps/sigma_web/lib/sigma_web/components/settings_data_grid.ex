@@ -39,21 +39,24 @@ defmodule Sigma.Web.SettingsDataGrid do
   def search(query), do: Map.take(query, ["keyword", "filters"])
 
   def selection_column(id) do
-    selection_column(id, "skillSelection", "toggle_visible_skill_selection")
+    selection_column(id, "skillSelection", "toggle_visible_skill_selection", [])
   end
 
   def plugin_selection_column(id) do
-    selection_column(id, "pluginSelection", "toggle_matching_selection")
+    selection_column(id, "pluginSelection", "toggle_page_selection",
+      scope: :page,
+      label: "Select all on this page"
+    )
   end
 
-  defp selection_column(id, renderer, event) do
+  defp selection_column(id, renderer, event, header_opts) do
     column(:selected, "Select",
       width: 68,
       searchable: false,
       hideable: false,
       movable: false,
       renderer: renderer,
-      selectionHeader: %{id: id, event: event}
+      selectionHeader: Map.merge(%{id: id, event: event}, Map.new(header_opts))
     )
   end
 
@@ -123,9 +126,20 @@ defmodule Sigma.Web.SettingsDataGrid do
 
     case validate_query(proposed, socket.assigns.columns) do
       {:ok, query} ->
-        if socket.assigns.track_search && search(previous) != search(query) do
+        search_changed? = type != "sync" and search(previous) != search(query)
+        query = if search_changed?, do: %{query | "pageIndex" => 0}, else: query
+
+        if socket.assigns.track_search && search_changed? do
           send(self(), {:settings_grid_search, id, socket.assigns.reset_key, search(query)})
         end
+
+        socket =
+          if search_changed? and match?(%Phoenix.LiveComponent.CID{}, socket.assigns.selection_target) do
+            send_update(socket.assigns.selection_target, clear_selection: true)
+            update(socket, :rows, fn rows -> Enum.map(rows, &Map.put(&1, :selected, false)) end)
+          else
+            socket
+          end
 
         {:noreply, socket |> assign(:query, query) |> refresh()}
 
@@ -137,35 +151,39 @@ defmodule Sigma.Web.SettingsDataGrid do
   def handle_event("data_grid.event", _params, socket), do: {:noreply, socket}
 
   def handle_event(
-        "toggle_matching_selection",
+        event,
         %{"selected" => selected},
         %{assigns: %{selection_target: %Phoenix.LiveComponent.CID{} = target} = assigns} = socket
       )
-      when selected in ["true", "false"] do
-    matches = matching_rows(assigns.rows, assigns.columns, assigns.query)
-    ids = for row <- matches, row.selectable, do: row.id
-    send_update(target, matching_selection: {ids, selected == "true"})
+      when event in ["toggle_page_selection", "toggle_matching_selection"] and
+             selected in ["true", "false"] do
+    ids = for row <- assigns.page_rows, row.selectable, do: row.id
+    send_update(target, page_selection: {ids, selected == "true"})
     {:noreply, socket}
   end
 
-  def handle_event("toggle_matching_selection", _params, socket), do: {:noreply, socket}
+  def handle_event(event, _params, socket)
+      when event in ["toggle_page_selection", "toggle_matching_selection"],
+      do: {:noreply, socket}
 
   defp validate_query(
          %{
            "keyword" => keyword,
            "filters" => filters,
-           "sorting" => [],
+           "sorting" => sorting,
            "pageIndex" => page,
            "pageSize" => size
          } = query,
          columns
        )
        when is_binary(keyword) and byte_size(keyword) <= 4096 and is_list(filters) and
-              length(filters) <= 32 and is_integer(page) and page >= 0 and
-              is_integer(size) and size in 1..100 do
-    allowed = filter_columns(columns)
+              length(filters) <= 32 and is_list(sorting) and length(sorting) <= 8 and
+              is_integer(page) and page >= 0 and is_integer(size) and size in 1..100 do
+    allowed_filters = filter_columns(columns)
+    allowed_sorts = sort_columns(columns)
 
-    if Enum.all?(filters, &valid_filter?(&1, allowed)) do
+    if Enum.all?(filters, &valid_filter?(&1, allowed_filters)) and
+         valid_sorting?(sorting, allowed_sorts) do
       {:ok, %{Map.take(query, Map.keys(@default_query)) | "keyword" => String.trim(keyword)}}
     else
       :error
@@ -173,6 +191,34 @@ defmodule Sigma.Web.SettingsDataGrid do
   end
 
   defp validate_query(_, _), do: :error
+
+  defp valid_sorting?(sorting, allowed) do
+    Enum.all?(sorting, fn
+      %{"columnId" => id, "direction" => direction} ->
+        case Map.get(allowed, id) do
+          %{directions: directions} -> direction in directions
+          nil -> false
+        end
+
+      _ ->
+        false
+    end) and length(Enum.uniq_by(sorting, & &1["columnId"])) == length(sorting)
+  end
+
+  defp sort_columns(columns) do
+    columns
+    |> Enum.filter(&Map.get(&1, :sort))
+    |> Map.new(fn column ->
+      directions =
+        case column.sort do
+          %{directions: dirs} when is_list(dirs) -> dirs
+          true -> ["asc", "desc"]
+          _ -> []
+        end
+
+      {to_string(column.id), %{field: column.field, directions: directions}}
+    end)
+  end
 
   defp valid_filter?(%{"columnId" => id, "operator" => operator, "value" => value}, allowed)
        when is_binary(value) and byte_size(value) <= 4096 do
@@ -233,27 +279,73 @@ defmodule Sigma.Web.SettingsDataGrid do
 
   defp matches_filter?(row, {field, "enum", "eq", value}), do: Map.get(row, field) == value
 
+  defp sort_rows(rows, _columns, %{"sorting" => []}), do: rows
+
+  defp sort_rows(rows, columns, %{"sorting" => sorting}) when is_list(sorting) do
+    allowed = sort_columns(columns)
+
+    rules =
+      for %{"columnId" => id, "direction" => direction} <- sorting,
+          %{field: field} <- [Map.get(allowed, id)] do
+        {field, direction}
+      end
+
+    if rules == [] do
+      rows
+    else
+      rows
+      |> Enum.with_index()
+      |> Enum.sort(fn {left, left_index}, {right, right_index} ->
+        compare_rows(left, right, rules, left_index, right_index)
+      end)
+      |> Enum.map(&elem(&1, 0))
+    end
+  end
+
+  defp sort_rows(rows, _columns, _query), do: rows
+
+  defp compare_rows(_left, _right, [], left_index, right_index), do: left_index <= right_index
+
+  defp compare_rows(left, right, [{field, direction} | rest], left_index, right_index) do
+    l = sort_key(Map.get(left, field))
+    r = sort_key(Map.get(right, field))
+
+    cond do
+      l == r -> compare_rows(left, right, rest, left_index, right_index)
+      direction == "desc" -> l > r
+      true -> l < r
+    end
+  end
+
+  defp sort_key(value) when is_binary(value), do: {0, normalize(value)}
+  defp sort_key(value) when is_number(value), do: {0, value}
+  defp sort_key(nil), do: {1, ""}
+  defp sort_key(value), do: {0, to_string(value)}
+
   defp refresh(%{assigns: %{rows: rows, columns: columns, query: query}} = socket) do
-    results = matching_rows(rows, columns, query)
+    results = rows |> matching_rows(columns, query) |> sort_rows(columns, query)
     count = length(results)
     size = query["pageSize"]
     page = min(query["pageIndex"], div(max(count - 1, 0), size))
 
+    page_rows =
+      results |> Enum.slice(page * size, size) |> Enum.map(&Map.delete(&1, :search_text))
+
     socket
     |> assign(
       query: %{query | "pageIndex" => page},
-      page_columns: selection_headers(columns, results, socket.assigns),
-      page_rows:
-        results |> Enum.slice(page * size, size) |> Enum.map(&Map.delete(&1, :search_text)),
+      page_columns: selection_headers(columns, page_rows, results, socket.assigns),
+      page_rows: page_rows,
       row_count: count
     )
     |> push_snapshot(%{error: nil})
   end
 
-  defp selection_headers(columns, rows, assigns) do
+  defp selection_headers(columns, page_rows, all_rows, assigns) do
     Enum.map(columns, fn
       %{selectionHeader: header} = column ->
-        selectable = Enum.filter(rows, & &1.selectable)
+        scoped_rows = if header[:scope] == :page, do: page_rows, else: all_rows
+        selectable = Enum.filter(scoped_rows, & &1.selectable)
         count = Enum.count(selectable, & &1.selected)
         checked? = selectable != [] and count == length(selectable)
 

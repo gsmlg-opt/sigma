@@ -67,7 +67,7 @@ function pluginSelection(selected, row) {
   })
 }
 
-function selectMatchingRows({ id, event, target, checked, disabled, indeterminate }) {
+function selectMatchingRows({ id, event, target, checked, disabled, indeterminate, label }) {
   return h("input", {
     id,
     type: "checkbox",
@@ -76,7 +76,7 @@ function selectMatchingRows({ id, event, target, checked, disabled, indeterminat
     disabled,
     readOnly: true,
     ref: (input) => { if (input) input.indeterminate = indeterminate },
-    "aria-label": "Select all matches",
+    "aria-label": label || "Select all matches",
     "phx-click": event,
     "phx-target": target == null ? undefined : String(target),
     "phx-value-selected": String(!checked),

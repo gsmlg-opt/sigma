@@ -14,18 +14,65 @@ defmodule Sigma.Agent.Backplane.PluginPackages do
       if current && current["release_id"] == release_id do
         {:ok, current}
       else
-        identity = [client.base_url, plugin_id, release_id, current && current["request_id"]]
+        with {:ok, prepared} <- fetch_marketplace(client, plugin_id, release_id) do
+          commit_marketplace(root, client.base_url, plugin_id, release_id, prepared)
+        end
+      end
+    end
+  end
 
-        install(root, client, %{
-          "id" => "marketplace-" <> Archive.digest(Formata.JSON.encode!(identity)),
-          "release_id" => release_id,
-          "registry_url" => client.base_url,
-          "arguments" => %{
-            "tool_type" => "plugin",
-            "action_type" => "install",
-            "tool_id" => plugin_id
-          }
-        })
+  def fetch_marketplace(client, plugin_id, release_id) do
+    with {:ok, descriptor} <- Client.resolve(client, plugin_id: plugin_id, release_id: release_id),
+         %{"plugin_id" => ^plugin_id, "release_id" => release, "artifact_digest" => digest} <-
+           descriptor,
+         true <- is_binary(release) and release != "",
+         true <- is_nil(release_id) or release == release_id,
+         {:ok, package} <- Client.download(client, digest),
+         {:ok, canonical} <- Archive.pack(package.files, modes: package.modes) do
+      {:ok,
+       %{
+         release_id: release,
+         artifact_digest: digest,
+         content_digest: Archive.digest(canonical),
+         package: package
+       }}
+    else
+      {:error, cause} -> error(:execution_failure, "plugin package preparation failed", cause)
+      other -> error(:validation, "plugin request or resolved release is invalid", other)
+    end
+  end
+
+  def commit_marketplace(root, registry_url, plugin_id, release_id, prepared) do
+    with {:ok, items} <- installed(root, registry_url) do
+      current = Enum.find(items, &(&1["plugin_id"] == plugin_id))
+
+      if current && current["release_id"] == prepared.release_id do
+        {:ok, current}
+      else
+        with {:ok, records} <- load(root) do
+          identity = [
+            registry_url,
+            plugin_id,
+            release_id || prepared.release_id,
+            current && current["request_id"]
+          ]
+
+          request_id = "marketplace-" <> Archive.digest(Formata.JSON.encode!(identity))
+
+          case Enum.find(records, &(&1["request_id"] == request_id)) do
+            nil ->
+              commit_prepared(root, records, request_id, registry_url, plugin_id, prepared)
+
+            %{"status" => "installed"} = record ->
+              {:ok, record}
+
+            %{"status" => "installing"} = record ->
+              reconcile(root, record, records)
+
+            record ->
+              error(:execution_failure, "plugin installation previously failed", record)
+          end
+        end
       end
     end
   end
@@ -82,33 +129,42 @@ defmodule Sigma.Agent.Backplane.PluginPackages do
          true <- is_nil(selected) or release == selected,
          {:ok, package} <- Client.download(client, digest),
          {:ok, canonical} <- Archive.pack(package.files, modes: package.modes) do
-      record = %{
-        "request_id" => request["id"],
-        "registry_url" => request["registry_url"],
-        "plugin_id" => id,
-        "release_id" => release,
-        "artifact_digest" => digest,
-        "content_digest" => Archive.digest(canonical),
-        "root" => Path.join([root, "packages", digest]),
-        "data_dir" =>
-          Path.join([
-            root,
-            "data",
-            Archive.digest(Formata.JSON.encode!([request["registry_url"], id]))
-          ]),
-        "status" => "installing",
-        "started_at" => System.system_time(:microsecond)
-      }
-
-      with :ok <- save(root, records ++ [record]) do
-        case materialize(record, package) do
-          :ok -> complete(root, record, records ++ [record])
-          {:error, cause} -> fail(root, record, records ++ [record], cause)
-        end
-      end
+      commit_prepared(root, records, request["id"], request["registry_url"], id, %{
+        release_id: release,
+        artifact_digest: digest,
+        content_digest: Archive.digest(canonical),
+        package: package
+      })
     else
       {:error, cause} -> error(:execution_failure, "plugin package preparation failed", cause)
       other -> error(:validation, "plugin request or resolved release is invalid", other)
+    end
+  end
+
+  defp commit_prepared(root, records, request_id, registry_url, id, prepared) do
+    record = %{
+      "request_id" => request_id,
+      "registry_url" => registry_url,
+      "plugin_id" => id,
+      "release_id" => prepared.release_id,
+      "artifact_digest" => prepared.artifact_digest,
+      "content_digest" => prepared.content_digest,
+      "root" => Path.join([root, "packages", prepared.artifact_digest]),
+      "data_dir" =>
+        Path.join([
+          root,
+          "data",
+          Archive.digest(Formata.JSON.encode!([registry_url, id]))
+        ]),
+      "status" => "installing",
+      "started_at" => System.system_time(:microsecond)
+    }
+
+    with :ok <- save(root, records ++ [record]) do
+      case materialize(record, prepared.package) do
+        :ok -> complete(root, record, records ++ [record])
+        {:error, cause} -> fail(root, record, records ++ [record], cause)
+      end
     end
   end
 

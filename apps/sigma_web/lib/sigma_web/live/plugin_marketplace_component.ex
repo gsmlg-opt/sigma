@@ -17,13 +17,21 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
        loading: false,
        busy: nil,
        error: nil,
+       activation_error: nil,
+       catalog_error: nil,
        form: to_form(%{}, as: :marketplace)
      )}
   end
 
   @impl true
+  def update(%{page_selection: {ids, selected?}}, socket),
+    do: {:ok, select_plugins(socket, ids, selected?)}
+
   def update(%{matching_selection: {ids, selected?}}, socket),
     do: {:ok, select_plugins(socket, ids, selected?)}
+
+  def update(%{clear_selection: true}, socket),
+    do: {:ok, assign(socket, :selected, MapSet.new())}
 
   def update(assigns, socket) do
     config = ConfigManager.get_plugin_config()
@@ -114,16 +122,27 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
         selection_count: MapSet.size(assigns.selected),
         columns: [
           SettingsDataGrid.plugin_selection_column("plugins-select-all"),
-          SettingsDataGrid.column(:name, "Plugin", minWidth: 180),
-          SettingsDataGrid.column(:marketplace, "Marketplace", minWidth: 220, renderer: "code"),
-          SettingsDataGrid.column(:version, "Version", width: 140),
+          SettingsDataGrid.column(:name, "Plugin",
+            minWidth: 180,
+            sort: %{directions: ["asc", "desc"]}
+          ),
+          SettingsDataGrid.column(:marketplace, "Marketplace",
+            minWidth: 220,
+            renderer: "code",
+            sort: %{directions: ["asc", "desc"]}
+          ),
+          SettingsDataGrid.column(:version, "Version",
+            width: 140,
+            sort: %{directions: ["asc", "desc"]}
+          ),
           SettingsDataGrid.column(:description, "Description",
             minWidth: 200,
             renderer: "skillDescription"
           ),
           SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled"],
             width: 104,
-            renderer: "pluginEnabled"
+            renderer: "pluginEnabled",
+            sort: %{directions: ["asc", "desc"]}
           ),
           SettingsDataGrid.column(:actions, "Actions",
             width: 86,
@@ -138,10 +157,10 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       <svg class="hidden" aria-hidden="true"><.dm_mdi id="plugin-download-icon" name="download" width="24" height="24" /></svg>
       <div class="flex flex-wrap items-center gap-2">
         <%= if @rows != [] do %>
-          <span class="text-xs font-medium text-on-surface-variant" role="status">{@selection_count} selected</span>
-          <.dm_btn id="plugins-enable-selected" type="button" variant="outline" size="sm" phx-click="set_selected_plugins_enabled" phx-value-enabled="true" phx-target={@myself} disabled={@selection_count == 0 or @loading or @busy != nil}>Enable selected</.dm_btn>
-          <.dm_btn id="plugins-disable-selected" type="button" variant="outline" size="sm" phx-click="set_selected_plugins_enabled" phx-value-enabled="false" phx-target={@myself} disabled={@selection_count == 0 or @loading or @busy != nil}>Disable selected</.dm_btn>
-          <.dm_btn id="plugins-clear-selection" type="button" variant="ghost" size="sm" phx-click="clear_plugin_selection" phx-target={@myself} disabled={@selection_count == 0 or @busy != nil}>Clear</.dm_btn>
+          <span id="plugins-selection-count" class="text-xs font-medium text-on-surface-variant" role="status">{@selection_count} selected</span>
+          <.dm_btn id="plugins-enable-selected" type="button" variant="outline" size="sm" phx-click="set_selected_plugins_enabled" phx-value-enabled="true" phx-target={@myself} disabled={@selection_count == 0 or @loading or @busy != nil}>Enable selected<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
+          <.dm_btn id="plugins-disable-selected" type="button" variant="outline" size="sm" phx-click="set_selected_plugins_enabled" phx-value-enabled="false" phx-target={@myself} disabled={@selection_count == 0 or @loading or @busy != nil}>Disable selected<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
+          <.dm_btn id="plugins-clear-selection" type="button" variant="ghost" size="sm" phx-click="clear_plugin_selection" phx-target={@myself} disabled={@selection_count == 0 or @busy != nil}>Clear<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
         <% end %>
         <.dm_btn id="refresh-plugin-catalogs" type="button" variant="ghost" shape="circle" class="ml-auto p-0" phx-click="refresh_catalogs" phx-target={@myself} disabled={@loading or @busy != nil} aria-label="Refresh plugin catalogs" title="Refresh plugin catalogs">
           <.dm_mdi name="refresh" width="20" height="20" />
@@ -149,7 +168,8 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       </div>
       <p :if={@loading} role="status">Loading plugins…</p>
       <p :if={@busy} role="status">Saving plugin status…</p>
-      <p :if={@error} id="plugin-activation-error" role="alert" class="whitespace-pre-line break-words text-error">{@error}</p>
+      <p :if={@activation_error} id="plugin-activation-error" role="alert" class="whitespace-pre-line break-words text-error">{@activation_error}</p>
+      <p :if={@catalog_error} id="plugin-catalog-error" role="alert" class="whitespace-pre-line break-words text-error">{@catalog_error}</p>
       <p :for={{url, _entries, error} <- @catalogs} :if={error} role="alert" class="break-all text-error">
         {url} · {catalog_error(error)}
       </p>
@@ -291,7 +311,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
   defp run_plugin_actions(socket, rows, mode, action) do
     {:noreply,
      socket
-     |> assign(busy: mode, error: nil)
+     |> assign(busy: mode, activation_error: nil)
      |> start_async(:activation, fn -> Enum.map(rows, &{&1, action.(&1)}) end)}
   end
 
@@ -300,7 +320,9 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
     do: {:noreply, put_catalogs(socket, catalogs)}
 
   def handle_async(:catalogs, {:exit, _}, socket),
-    do: {:noreply, assign(socket, loading: false, error: "Plugin catalogs could not be loaded.")}
+    do:
+      {:noreply,
+       assign(socket, loading: false, catalog_error: "Plugin catalogs could not be loaded.")}
 
   def handle_async(:activation, {:ok, results}, socket) do
     releases =
@@ -339,23 +361,31 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
        busy: nil,
        catalogs: catalogs,
        config: ConfigManager.get_plugin_config(),
-       error: if(failures != [], do: Enum.join(failures, "\n"))
+       activation_error: if(failures != [], do: Enum.join(failures, "\n"))
      )}
   end
 
   def handle_async(:activation, {:exit, _reason}, socket) do
     {:noreply,
      socket
-     |> assign(busy: nil, config: ConfigManager.get_plugin_config())
-     |> load_catalogs()
      |> assign(
-       :error,
-       "Saving was interrupted. Check the refreshed plugin status before retrying."
-     )}
+       busy: nil,
+       config: ConfigManager.get_plugin_config(),
+       activation_error:
+         "Saving was interrupted. Check the refreshed plugin status before retrying."
+     )
+     |> load_catalogs()}
   end
 
   defp put_catalogs(socket, catalogs) do
-    socket = assign(socket, catalogs: catalogs, loading: false)
+    socket =
+      assign(socket,
+        catalogs: catalogs,
+        loading: false,
+        catalog_error: nil,
+        config: ConfigManager.get_plugin_config()
+      )
+
     ids = MapSet.new(plugin_rows(socket.assigns), & &1.id)
     update(socket, :selected, &MapSet.intersection(&1, ids))
   end
@@ -364,10 +394,10 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
     sources = socket.assigns.enabled_sources || []
 
     if sources == [] do
-      socket |> put_catalogs([]) |> assign(:error, nil)
+      socket |> put_catalogs([]) |> assign(:catalog_error, nil)
     else
       socket
-      |> assign(loading: true, error: nil)
+      |> assign(loading: true, catalog_error: nil)
       |> start_async(:catalogs, fn ->
         sources
         |> Task.async_stream(&PluginInstallations.marketplace/1,
