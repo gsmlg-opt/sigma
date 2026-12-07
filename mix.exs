@@ -4,7 +4,7 @@ defmodule Sigma.MixProject do
   def project do
     [
       apps_path: "apps",
-      version: "0.7.6",
+      version: "0.8.0",
       # On Elixir 1.18 Phoenix purges consolidated protocols during dev reloads,
       # including Inspect while session workers may still be using it.
       consolidate_protocols: Mix.env() != :dev or System.get_env("SIGMA_RELEASE") == "true",
