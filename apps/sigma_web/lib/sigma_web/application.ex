@@ -9,6 +9,7 @@ defmodule Sigma.Web.Application do
       {Phoenix.PubSub, name: Sigma.Web.PubSub},
       Sigma.Web.SamgitaHost.Commands,
       Sigma.Web.SamgitaHost.EventInbox,
+      Sigma.Web.SamgitaConnector,
       {Registry, keys: :unique, name: Sigma.Web.SamgitaHost.Registry},
       {DynamicSupervisor, strategy: :one_for_one, name: Sigma.Web.SamgitaHost.ThreadStreams},
       Sigma.Web.SkillInventory.supervisor_spec(),

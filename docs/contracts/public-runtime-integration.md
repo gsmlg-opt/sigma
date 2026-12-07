@@ -244,6 +244,11 @@ Sigma 在现有 Phoenix endpoint 上以 samgita_protocol 1.0 暴露会话面，�
 - **独立持久化关联**：在 `<agent_dir>/samgita/project_events/` 下按 `receipts/`、`decisions/`、`admissions/`、`reports/` 分别通过临时文件 + `fsync` + 原子重命名落盘；仅在 receipt 落盘提交后才返回 `acceptance: "durable"`。每次投递的 `delivery_attempt_id` 单独记录；同 `event_id` 内容不同返回 `conflict`（`event_payload_conflict`）。
 - **崩溃窗口核对**：触发 turn 前先落盘 `admissions` 的 `admitting` 意图并通过 `prompt.submit` 写入持久 `correlation_key`；若 turn 已接纳但回写前崩溃或内存 `Commands` 表因重启丢失，只读核对目标会话 JSONL 中的 `correlation_key` 恢复 `turn_id`（绝不启动第二个 turn），证据不足时保持 `admission_state: "pending_reconciliation"`。
 
+**出站管理连接器（`Sigma.Web.SamgitaConnector`）**：
+- **主动 WebSocket 主模式（`mode: "websocket"`）**：面向内网节点，主动连接上游 `/app-server`，使用本地持久化（`0600`）32 字节 base64url `device_token` 发送 `agent/connect` 引导帧，处理 `agent/pending` 与 `agent/connected` 后复用返回的 `connection.id`（`x-agent-connection`）与现有 `device_token`（`Authorization: Bearer`）执行管理 REST 回调，并在同一 WebSocket 上协商原生 `project_events.v1` 接收上游事件投递。同一 WebSocket 连接**绝不再调用** REST `POST /api/agent/connect` 创建另一代连接。
+- **预配置 REST-only 独立模式（`mode: "rest_only"`）**：仅通过 `Sigma.Ai.HTTP` 调用 `POST /api/agent/connect` 与后续管理回调，不建立 WebSocket 连接。
+- **Attempt 持久账本、租约续期、Rebind 与幂等回报**：所有 claim/start/renew/rebind/report 写请求携带稳定 UUID `command_id`、适用 `expected_version` 与所有权 `proof`（单独存 `0600` 租约文件且在 `format_status/1` 中脱敏，绝不写入事件或日志）。断线重连或进程重启后先只读核对本地会话 JSONL，再按协议调用 `POST .../rebind` 绑定到新连接并沿用原 `report_command_id` 恢复回报，同一 `attempt_id` 绝不启动第二份本地任务。遇到 `lease_expired` 停止当前所有者续期/盲目回报；遇到 `stale_connection` 保留 `completed_unreported` 状态待重连 rebind 后恢复。
+
 **thread_id**：`<base64url-无填充(已注册仓库绝对路径)>.<session_id>`，与路由 `:repository` 同一编码；
 UI / Protocol V1 创建的会话可直接拼出。解析失败、仓库未注册、会话 journal 不存在 → `not_found`。
 
