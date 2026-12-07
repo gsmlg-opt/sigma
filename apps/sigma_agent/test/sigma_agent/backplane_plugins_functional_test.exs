@@ -482,7 +482,9 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       assert Map.new(runtime_before, fn {path, _} -> {path, file_state(path)} end) ==
                runtime_before
 
-      assert length(http_requests(c)) == 2
+      requests_after_install = length(http_requests(c))
+      assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
+      assert requests_after_install == 3
       refute File.exists?(package.mcp_log)
       refute_receive {:plugins_provider, _, _}, 50
 
@@ -496,7 +498,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       assert started["event"] == "started"
       {root, _function} = plugin_function!(root)
       finish!(root, agent, c)
-      assert length(http_requests(c)) == 2
+      assert length(http_requests(c)) == requests_after_install
       assert file_state(c.requests) == request_before
       assert {:ok, %{status: :confirmed}} = Sigma.Agent.retire_host(agent)
       assert eventually(fn -> not os_process?(started) end)
@@ -537,7 +539,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       assert eventually(fn -> File.exists?(c.requests) end)
       assert [request] = saved!(c)
       assert request["invocation"]["run_id"] == first_run
-      assert http_requests(c) == []
+      assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 0
       refute File.exists?(package.mcp_log)
       refute_receive {:plugins_provider, _, _}, 50
 
@@ -576,7 +578,9 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
       refute File.exists?(package.mcp_log)
       refute_receive {:plugins_provider, _, _}, 50
-      assert length(http_requests(c)) == 2
+      requests_after_install = length(http_requests(c))
+      assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
+      assert requests_after_install == 3
 
       root = call!(root, @list, %{})
       assert data!(root, @list) == expected_catalog(c)
@@ -614,7 +618,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
       assert String.starts_with?(File.read!(metadata.transcript_path), child_bytes)
       assert file_state(c.requests) == request_before
       assert length(saved!(c)) == 1
-      assert length(http_requests(c)) == 3
+      assert length(http_requests(c)) == requests_after_install + 1
       assert {:ok, %{status: :confirmed}} = Sigma.Agent.retire_host(agent)
       assert eventually(fn -> Enum.all?(plugin_starts(package), &(not os_process?(&1))) end)
     end
@@ -717,6 +721,9 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     package = package!(c)
     request = request!(c)
     assert {:ok, installed} = PluginResources.install(c.host, request["id"])
+    requests_after_install = length(http_requests(c))
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
+    assert requests_after_install == 3
     before = package_state(c, installed)
     GenServer.stop(c.host.writer, :normal)
     assert {:ok, host} = PluginResources.open(c.config)
@@ -728,7 +735,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
     assert results == List.duplicate({:ok, {:ok, installed}}, 6)
     assert package_state(c, installed) == before
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == requests_after_install
     refute File.exists?(package.mcp_log)
 
     assert {:ok, plugin} = PluginResources.activate(host, request["id"], "replacement-run")
@@ -883,6 +890,10 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert {:ok, %{"status" => "installed"}} =
              PluginInstallations.install(c.host, request["id"])
 
+    requests_after_install = length(http_requests(c))
+    assert Enum.count(http_requests(c), &String.contains?(&1["path"], "/artifacts/")) == 1
+    assert requests_after_install == 3
+
     assert {:ok, [installed]} = PluginResources.installed(c.host)
 
     {root, []} = plugin_skills!(root)
@@ -1015,7 +1026,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     finish!(root, agent, c)
 
     assert package_state(c, installed) == before
-    assert length(http_requests(c)) == 2
+    assert length(http_requests(c)) == requests_after_install
     assert length(plugin_starts(package)) == 5
     assert Enum.filter(plugin_events(package), &(&1["method"] == "tools/call")) == calls
   end

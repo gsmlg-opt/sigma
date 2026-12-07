@@ -341,6 +341,7 @@ defmodule Sigma.Web.SessionLiveTest do
             Sigma.Agent.Backplane.NativeTools.names() ++
               Sigma.Agent.Backplane.NativeTools.environment_names() ++
               Sigma.Agent.Backplane.NativeTools.async_names() ++
+              Sigma.Agent.Backplane.NativeTools.plugin_names() ++
               Sigma.Agent.Backplane.NativeTools.skill_names() ++
               Sigma.Agent.Backplane.NativeTools.memory_names() ++
               Sigma.Agent.Backplane.NativeTools.archive_names() ++
@@ -3317,8 +3318,8 @@ defmodule Sigma.Web.SessionLiveTest do
     Phoenix.PubSub.subscribe(Sigma.Web.PubSub, session_topic(@workdir, session_id))
     {:ok, view, _html} = live_loaded(conn, session_path(session_id))
 
-    assert render_submit(view, "send_prompt", %{"value" => "/compact"}) =~
-             "Unknown slash command: /compact"
+    assert render_submit(view, "send_prompt", %{"value" => "/unknown_cmd"}) =~
+             "Unknown slash command: /unknown_cmd"
 
     refute_receive {:agent_start, _}, 200
   end
@@ -5307,12 +5308,43 @@ defmodule Sigma.Web.SessionLiveTest do
         context_window: nil,
         context_limit: 256_000,
         context_policy: %{context_limit: 256_000},
+        current_model: nil,
         current_model_value: nil,
+        diff_drawer_open: false,
+        diff_mode: "workspace",
+        diff_scope: "all",
+        diff_summary: nil,
+        diff_summary_loading: false,
+        diff_selected_file: nil,
+        diff_patch: nil,
+        diff_patch_loading: false,
+        diff_request_seq: 0,
+        turn_diffs: [],
+        selected_turn_diff_id: nil,
+        review_drawer_open: false,
+        reviews: [],
+        selected_review_id: nil,
+        review_branches: [],
+        review_form: %{
+          "target_type" => "uncommitted",
+          "branch" => "main",
+          "sha" => "HEAD",
+          "custom_scope" => "uncommitted",
+          "instructions" => ""
+        },
+        status_drawer_open: false,
+        status_plugin_count: 0,
+        worktree_lifecycle: nil,
+        ps_drawer_open: false,
+        model_picker_open: false,
+        effort_picker_open: false,
+        effort_setting: nil,
         effective_cwd: @workdir,
         encoded_repository: @encoded_workdir,
         log_entries: [],
         log_filter: nil,
         log_search: "",
+        mcp_server_ids: [],
         model_options: [],
         model_unavailable: false,
         native_plan: nil,
