@@ -1,0 +1,1627 @@
+defmodule Sigma.Coding.GitWorkspace do
+  @moduledoc """
+  Bounded, read-only Git workspace inspection for Sigma sessions.
+
+  All Git invocations run against the session's bound `cwd` with
+  `GIT_OPTIONAL_LOCKS=0` and `core.quotepath=false` so status and diff queries
+  never mutate repository locks, escape Unicode paths, or block indefinitely.
+  """
+
+  @default_timeout_ms 10_000
+  @default_max_files 200
+  @default_max_patch_bytes 64_000
+  @default_max_patch_lines 800
+  @default_max_file_bytes 512_000
+  @default_max_list_files 5_000
+  @binary_probe_bytes 8_192
+
+  @type scope :: :staged | :unstaged | :untracked
+
+  @type file_entry :: %{
+          scope: scope(),
+          path: String.t(),
+          old_path: String.t() | nil,
+          status_code: String.t(),
+          status_label: String.t(),
+          additions: non_neg_integer() | nil,
+          deletions: non_neg_integer() | nil,
+          binary: boolean(),
+          large: boolean(),
+          byte_size: non_neg_integer() | nil
+        }
+
+  @type diff_line :: %{
+          type: :meta | :hunk | :add | :del | :context,
+          old_line: pos_integer() | nil,
+          new_line: pos_integer() | nil,
+          text: String.t()
+        }
+
+  @type summary :: %{
+          status: :ok | :not_git_repo | :missing_directory | :error,
+          cwd: String.t(),
+          repo_root: String.t() | nil,
+          branch: String.t() | nil,
+          head_sha: String.t() | nil,
+          empty_repo: boolean(),
+          is_worktree: boolean(),
+          staged: [file_entry()],
+          unstaged: [file_entry()],
+          untracked: [file_entry()],
+          counts: %{
+            staged: non_neg_integer(),
+            unstaged: non_neg_integer(),
+            untracked: non_neg_integer(),
+            total_entries: non_neg_integer(),
+            unique_files: non_neg_integer()
+          },
+          total_additions: non_neg_integer(),
+          total_deletions: non_neg_integer(),
+          truncated_files: boolean(),
+          omitted_files: non_neg_integer(),
+          fingerprint: String.t() | nil,
+          error: String.t() | nil
+        }
+
+  @type patch_result :: %{
+          status:
+            :ok | :binary | :large | :truncated | :empty | :missing | :not_git_repo | :error,
+          scope: scope(),
+          path: String.t(),
+          old_path: String.t() | nil,
+          patch: String.t(),
+          lines: [diff_line()],
+          additions: non_neg_integer(),
+          deletions: non_neg_integer(),
+          truncated: boolean(),
+          binary: boolean(),
+          large: boolean(),
+          byte_size: non_neg_integer() | nil,
+          message: String.t() | nil
+        }
+
+  @doc """
+  Returns a bounded Git workspace summary for `cwd`.
+
+  Files with both staged and unstaged changes appear in both `:staged` and
+  `:unstaged`. Patches are not loaded here; call `file_patch/4` on demand.
+  """
+  @spec summary(String.t(), keyword()) :: {:ok, summary()}
+  def summary(cwd, opts \\ []) when is_binary(cwd) do
+    expanded_cwd = Path.expand(cwd)
+    max_files = Keyword.get(opts, :max_files, @default_max_files)
+    max_file_bytes = Keyword.get(opts, :max_file_bytes, @default_max_file_bytes)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    if not File.dir?(expanded_cwd) do
+      {:ok,
+       empty_summary(:missing_directory, expanded_cwd, "Workspace directory does not exist.")}
+    else
+      case inspect_repo(expanded_cwd, timeout_ms) do
+        {:ok, repo} ->
+          build_summary(expanded_cwd, repo, max_files, max_file_bytes, timeout_ms)
+
+        {:error, :not_git_repo} ->
+          {:ok, empty_summary(:not_git_repo, expanded_cwd, nil)}
+
+        {:error, reason} ->
+          {:ok, empty_summary(:error, expanded_cwd, format_error(reason))}
+      end
+    end
+  end
+
+  @doc """
+  Reads a bounded unified diff for one file in `:staged`, `:unstaged`, or `:untracked`.
+  """
+  @spec file_patch(String.t(), scope() | String.t(), String.t(), keyword()) ::
+          {:ok, patch_result()}
+  def file_patch(cwd, scope, path, opts \\ []) when is_binary(cwd) and is_binary(path) do
+    expanded_cwd = Path.expand(cwd)
+    scope = normalize_scope(scope)
+    old_path = Keyword.get(opts, :old_path)
+    max_bytes = Keyword.get(opts, :max_bytes, @default_max_patch_bytes)
+    max_lines = Keyword.get(opts, :max_lines, @default_max_patch_lines)
+    max_file_bytes = Keyword.get(opts, :max_file_bytes, @default_max_file_bytes)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    cond do
+      is_nil(scope) ->
+        {:ok, error_patch(:unstaged, path, old_path, "Unsupported diff scope.")}
+
+      not File.dir?(expanded_cwd) ->
+        {:ok, error_patch(scope, path, old_path, "Workspace directory does not exist.")}
+
+      not safe_relative_path?(path) or (is_binary(old_path) and not safe_relative_path?(old_path)) ->
+        {:ok, error_patch(scope, path, old_path, "Invalid file path.")}
+
+      true ->
+        case inspect_repo(expanded_cwd, timeout_ms) do
+          {:ok, repo} ->
+            {:ok,
+             read_file_patch(
+               repo,
+               scope,
+               path,
+               old_path,
+               max_bytes,
+               max_lines,
+               max_file_bytes,
+               timeout_ms
+             )}
+
+          {:error, :not_git_repo} ->
+            {:ok,
+             %{
+               status: :not_git_repo,
+               scope: scope,
+               path: path,
+               old_path: old_path,
+               patch: "",
+               lines: [],
+               additions: 0,
+               deletions: 0,
+               truncated: false,
+               binary: false,
+               large: false,
+               byte_size: nil,
+               message: "Not a Git repository."
+             }}
+
+          {:error, reason} ->
+            {:ok, error_patch(scope, path, old_path, format_error(reason))}
+        end
+    end
+  end
+
+  @doc """
+  Resolves a Git ref (branch, tag, commit, HEAD) to a full 40-character SHA.
+  """
+  @spec resolve_ref(String.t(), String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def resolve_ref(cwd, ref, opts \\ []) when is_binary(cwd) and is_binary(ref) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    case run_git(
+           Path.expand(cwd),
+           ["rev-parse", "--verify", "--end-of-options", "#{ref}^{commit}"],
+           timeout_ms: timeout_ms
+         ) do
+      {:ok, output, 0} -> {:ok, String.trim(output)}
+      {:ok, output, _code} -> {:error, {:invalid_ref, ref, String.trim(output)}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Computes the merge-base SHA between `base_ref` and `head_ref` (defaults to `"HEAD"`).
+  """
+  @spec merge_base(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, String.t()} | {:error, term()}
+  def merge_base(cwd, base_ref, head_ref \\ "HEAD", opts \\ [])
+      when is_binary(cwd) and is_binary(base_ref) and is_binary(head_ref) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    case run_git(Path.expand(cwd), ["merge-base", base_ref, head_ref], timeout_ms: timeout_ms) do
+      {:ok, output, 0} -> {:ok, String.trim(output)}
+      {:ok, output, _code} -> {:error, {:merge_base_failed, base_ref, String.trim(output)}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Lists tracked and unignored workspace files relative to `cwd`.
+
+  Falls back to a bounded filesystem walk when `cwd` is not a Git repository.
+  """
+  @spec list_files(String.t(), keyword()) ::
+          {:ok, %{files: [String.t()], truncated: boolean(), source: :git | :walk}}
+          | {:error, term()}
+  def list_files(cwd, opts \\ []) when is_binary(cwd) do
+    expanded_cwd = Path.expand(cwd)
+    max_files = Keyword.get(opts, :max_files, @default_max_list_files)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    if not File.dir?(expanded_cwd) do
+      {:error, :missing_directory}
+    else
+      case run_git(
+             expanded_cwd,
+             [
+               "-c",
+               "core.quotepath=false",
+               "ls-files",
+               "--cached",
+               "--others",
+               "--exclude-standard",
+               "-z"
+             ],
+             timeout_ms: timeout_ms,
+             max_bytes: 4_000_000
+           ) do
+        {:ok, output, 0} ->
+          all =
+            output
+            |> String.split(<<0>>, trim: true)
+            |> Enum.uniq()
+
+          {:ok,
+           %{
+             files: Enum.take(all, max_files),
+             truncated: length(all) > max_files,
+             source: :git
+           }}
+
+        {:truncated, output} ->
+          all =
+            output
+            |> String.split(<<0>>, trim: true)
+            |> Enum.drop(-1)
+            |> Enum.uniq()
+
+          {:ok, %{files: Enum.take(all, max_files), truncated: true, source: :git}}
+
+        _ ->
+          {files, truncated} = bounded_walk(expanded_cwd, max_files)
+          {:ok, %{files: files, truncated: truncated, source: :walk}}
+      end
+    end
+  end
+
+  @doc """
+  Returns read-only Git worktree and upstream status for `cwd`.
+  """
+  @spec worktree_status(String.t(), keyword()) :: {:ok, map()}
+  def worktree_status(cwd, opts \\ []) when is_binary(cwd) do
+    expanded_cwd = Path.expand(cwd)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    if not File.dir?(expanded_cwd) do
+      {:ok, %{status: :missing_directory, cwd: expanded_cwd, exists: false}}
+    else
+      case inspect_repo(expanded_cwd, timeout_ms) do
+        {:ok, repo} ->
+          clean? =
+            case run_git(
+                   repo.repo_root,
+                   ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "-uall"],
+                   timeout_ms: timeout_ms,
+                   max_bytes: 512_000
+                 ) do
+              {:ok, "", 0} -> true
+              {:ok, _, 0} -> false
+              _ -> nil
+            end
+
+          upstream = upstream_ahead_behind(repo.repo_root, timeout_ms)
+
+          {:ok,
+           %{
+             status: :ok,
+             exists: true,
+             cwd: expanded_cwd,
+             repo_root: repo.repo_root,
+             git_dir: repo.git_dir,
+             git_common_dir: repo.git_common_dir,
+             is_worktree: repo.is_worktree,
+             branch: repo.branch,
+             detached: repo.detached,
+             head_sha: repo.head_sha,
+             empty_repo: repo.empty_repo,
+             clean: clean?,
+             upstream: upstream[:upstream],
+             ahead: upstream[:ahead],
+             behind: upstream[:behind]
+           }}
+
+        {:error, :not_git_repo} ->
+          {:ok, %{status: :not_git_repo, cwd: expanded_cwd, exists: true}}
+
+        {:error, reason} ->
+          {:ok, %{status: :error, cwd: expanded_cwd, exists: true, error: format_error(reason)}}
+      end
+    end
+  end
+
+  @doc """
+  Parses unified diff text into structured lines with old/new line numbers.
+  """
+  @spec parse_unified_diff(String.t()) ::
+          {[diff_line()], non_neg_integer(), non_neg_integer()}
+  def parse_unified_diff(text) when is_binary(text) do
+    raw_lines = String.split(text, "\n")
+
+    raw_lines =
+      case List.last(raw_lines) do
+        "" -> Enum.drop(raw_lines, -1)
+        _ -> raw_lines
+      end
+
+    {rev_lines, _old_ln, _new_ln, adds, dels} =
+      Enum.reduce(raw_lines, {[], nil, nil, 0, 0}, fn line, {acc, old_ln, new_ln, adds, dels} ->
+        cond do
+          String.starts_with?(line, "@@ ") ->
+            {o, n} = parse_hunk_header(line)
+            item = %{type: :hunk, old_line: nil, new_line: nil, text: line}
+            {[item | acc], o, n, adds, dels}
+
+          meta_line?(line, old_ln) ->
+            item = %{type: :meta, old_line: nil, new_line: nil, text: line}
+            {[item | acc], old_ln, new_ln, adds, dels}
+
+          String.starts_with?(line, "+") ->
+            item = %{type: :add, old_line: nil, new_line: new_ln, text: line}
+            {[item | acc], old_ln, inc(new_ln), adds + 1, dels}
+
+          String.starts_with?(line, "-") ->
+            item = %{type: :del, old_line: old_ln, new_line: nil, text: line}
+            {[item | acc], inc(old_ln), new_ln, adds, dels + 1}
+
+          true ->
+            item = %{type: :context, old_line: old_ln, new_line: new_ln, text: line}
+            {[item | acc], inc(old_ln), inc(new_ln), adds, dels}
+        end
+      end)
+
+    {Enum.reverse(rev_lines), adds, dels}
+  end
+
+  @doc """
+  Parses a Codex `apply_patch` freeform payload into structured file previews.
+  """
+  @spec parse_apply_patch(String.t() | nil) :: [map()]
+  def parse_apply_patch(patch) when is_binary(patch) do
+    lines =
+      patch
+      |> String.split("\n")
+      |> Enum.reject(&(&1 in ["*** Begin Patch", "*** End Patch"]))
+
+    parse_apply_patch_ops(lines, [])
+  end
+
+  def parse_apply_patch(_), do: []
+
+  defp parse_apply_patch_ops([], acc), do: Enum.reverse(acc)
+
+  defp parse_apply_patch_ops(["*** Add File: " <> path | rest], acc) do
+    {body, tail} = take_patch_body(rest, [])
+
+    lines =
+      Enum.map(body, fn line ->
+        %{kind: "add", text: line}
+      end)
+
+    entry = %{
+      action: "add",
+      path: String.trim(path),
+      moveTo: nil,
+      additions: length(lines),
+      deletions: 0,
+      lines: lines
+    }
+
+    parse_apply_patch_ops(tail, [entry | acc])
+  end
+
+  defp parse_apply_patch_ops(["*** Delete File: " <> path | rest], acc) do
+    {_body, tail} = take_patch_body(rest, [])
+
+    entry = %{
+      action: "delete",
+      path: String.trim(path),
+      moveTo: nil,
+      additions: 0,
+      deletions: 0,
+      lines: []
+    }
+
+    parse_apply_patch_ops(tail, [entry | acc])
+  end
+
+  defp parse_apply_patch_ops(["*** Update File: " <> path | rest], acc) do
+    {move_to, rest} =
+      case rest do
+        ["*** Move to: " <> dest | tail] -> {String.trim(dest), tail}
+        _ -> {nil, rest}
+      end
+
+    {body, tail} = take_patch_body(rest, [])
+
+    {lines, adds, dels} =
+      Enum.reduce(body, {[], 0, 0}, fn line, {l_acc, a, d} ->
+        cond do
+          String.starts_with?(line, "@@") ->
+            {[%{kind: "hunk", text: line} | l_acc], a, d}
+
+          String.starts_with?(line, "+") ->
+            {[%{kind: "add", text: line} | l_acc], a + 1, d}
+
+          String.starts_with?(line, "-") ->
+            {[%{kind: "del", text: line} | l_acc], a, d + 1}
+
+          line == "*** End of File" ->
+            {[%{kind: "meta", text: line} | l_acc], a, d}
+
+          true ->
+            {[%{kind: "context", text: line} | l_acc], a, d}
+        end
+      end)
+
+    entry = %{
+      action: if(move_to, do: "move", else: "update"),
+      path: String.trim(path),
+      moveTo: move_to,
+      additions: adds,
+      deletions: dels,
+      lines: Enum.reverse(lines)
+    }
+
+    parse_apply_patch_ops(tail, [entry | acc])
+  end
+
+  defp parse_apply_patch_ops([_other | rest], acc), do: parse_apply_patch_ops(rest, acc)
+
+  defp take_patch_body([], acc), do: {Enum.reverse(acc), []}
+
+  defp take_patch_body([line | rest] = all, acc) do
+    if String.starts_with?(line, "*** Add File: ") or
+         String.starts_with?(line, "*** Update File: ") or
+         String.starts_with?(line, "*** Delete File: ") do
+      {Enum.reverse(acc), all}
+    else
+      take_patch_body(rest, [line | acc])
+    end
+  end
+
+  # --- Repo inspection & summary ---
+
+  defp inspect_repo(cwd, timeout_ms) do
+    case run_git(
+           cwd,
+           [
+             "rev-parse",
+             "--show-toplevel",
+             "--git-dir",
+             "--git-common-dir",
+             "--is-inside-work-tree"
+           ],
+           timeout_ms: timeout_ms
+         ) do
+      {:ok, output, 0} ->
+        case String.split(String.trim(output), "\n") do
+          [toplevel, git_dir, git_common_dir, "true"] ->
+            abs_git_dir = Path.expand(git_dir, cwd)
+            abs_common_dir = Path.expand(git_common_dir, cwd)
+            is_worktree = abs_git_dir != abs_common_dir
+            {head_sha, empty_repo} = resolve_head(toplevel, timeout_ms)
+            {branch, detached} = resolve_branch(toplevel, head_sha, empty_repo, timeout_ms)
+
+            {:ok,
+             %{
+               repo_root: toplevel,
+               git_dir: abs_git_dir,
+               git_common_dir: abs_common_dir,
+               is_worktree: is_worktree,
+               head_sha: head_sha,
+               empty_repo: empty_repo,
+               branch: branch,
+               detached: detached
+             }}
+
+          _ ->
+            {:error, :not_git_repo}
+        end
+
+      {:ok, _output, _code} ->
+        {:error, :not_git_repo}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp resolve_head(repo_root, timeout_ms) do
+    case run_git(repo_root, ["rev-parse", "--verify", "HEAD"], timeout_ms: timeout_ms) do
+      {:ok, sha, 0} -> {String.trim(sha), false}
+      _ -> {nil, true}
+    end
+  end
+
+  defp resolve_branch(repo_root, head_sha, empty_repo, timeout_ms) do
+    case run_git(repo_root, ["symbolic-ref", "--short", "-q", "HEAD"], timeout_ms: timeout_ms) do
+      {:ok, name, 0} ->
+        trimmed = String.trim(name)
+        if trimmed != "", do: {trimmed, false}, else: {detached_label(head_sha, empty_repo), true}
+
+      _ ->
+        {detached_label(head_sha, empty_repo), not empty_repo}
+    end
+  end
+
+  defp detached_label(sha, _empty) when is_binary(sha) and byte_size(sha) >= 7,
+    do: "HEAD (detached at #{String.slice(sha, 0, 7)})"
+
+  defp detached_label(_, true), do: "unborn branch"
+  defp detached_label(_, _), do: "HEAD"
+
+  defp upstream_ahead_behind(repo_root, timeout_ms) do
+    with {:ok, upstream_raw, 0} <-
+           run_git(repo_root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+             timeout_ms: timeout_ms
+           ),
+         upstream = String.trim(upstream_raw),
+         true <- upstream != "",
+         {:ok, counts_raw, 0} <-
+           run_git(repo_root, ["rev-list", "--left-right", "--count", "#{upstream}...HEAD"],
+             timeout_ms: timeout_ms
+           ),
+         [behind_s, ahead_s] <- String.split(String.trim(counts_raw)),
+         {behind, ""} <- Integer.parse(behind_s),
+         {ahead, ""} <- Integer.parse(ahead_s) do
+      %{upstream: upstream, ahead: ahead, behind: behind}
+    else
+      _ -> %{upstream: nil, ahead: nil, behind: nil}
+    end
+  end
+
+  defp build_summary(cwd, repo, max_files, max_file_bytes, timeout_ms) do
+    case run_git(
+           repo.repo_root,
+           [
+             "-c",
+             "core.quotepath=false",
+             "status",
+             "--porcelain=v1",
+             "-z",
+             "--untracked-files=all",
+             "--renames"
+           ],
+           timeout_ms: timeout_ms,
+           max_bytes: 4_000_000
+         ) do
+      {:ok, raw_status, 0} ->
+        {staged_raw, unstaged_raw, untracked_raw} = parse_porcelain_z(raw_status)
+
+        total_raw_entries = length(staged_raw) + length(unstaged_raw) + length(untracked_raw)
+
+        {staged_cut, unstaged_cut, untracked_cut, truncated_files, omitted_files} =
+          bound_entries(staged_raw, unstaged_raw, untracked_raw, max_files)
+
+        staged_stats =
+          if staged_cut != [],
+            do: fetch_numstat(repo.repo_root, ["--cached", "-M"], timeout_ms),
+            else: %{}
+
+        unstaged_stats =
+          if unstaged_cut != [],
+            do: fetch_numstat(repo.repo_root, ["-M"], timeout_ms),
+            else: %{}
+
+        staged =
+          Enum.map(
+            staged_cut,
+            &enrich_tracked_entry(&1, staged_stats, repo.repo_root, max_file_bytes)
+          )
+
+        unstaged =
+          Enum.map(
+            unstaged_cut,
+            &enrich_tracked_entry(&1, unstaged_stats, repo.repo_root, max_file_bytes)
+          )
+
+        untracked =
+          Enum.map(untracked_cut, &enrich_untracked_entry(&1, repo.repo_root, max_file_bytes))
+
+        all_entries = staged ++ unstaged ++ untracked
+
+        unique_files =
+          (staged_raw ++ unstaged_raw ++ untracked_raw)
+          |> Enum.map(& &1.path)
+          |> Enum.uniq()
+          |> length()
+
+        total_additions = Enum.reduce(all_entries, 0, fn e, acc -> acc + (e.additions || 0) end)
+        total_deletions = Enum.reduce(all_entries, 0, fn e, acc -> acc + (e.deletions || 0) end)
+
+        fingerprint =
+          compute_fingerprint(
+            repo.head_sha,
+            raw_status,
+            repo.repo_root,
+            staged_cut ++ unstaged_cut ++ untracked_cut
+          )
+
+        {:ok,
+         %{
+           status: :ok,
+           cwd: cwd,
+           repo_root: repo.repo_root,
+           branch: repo.branch,
+           head_sha: repo.head_sha,
+           empty_repo: repo.empty_repo,
+           is_worktree: repo.is_worktree,
+           staged: staged,
+           unstaged: unstaged,
+           untracked: untracked,
+           counts: %{
+             staged: length(staged_raw),
+             unstaged: length(unstaged_raw),
+             untracked: length(untracked_raw),
+             total_entries: total_raw_entries,
+             unique_files: unique_files
+           },
+           total_additions: total_additions,
+           total_deletions: total_deletions,
+           truncated_files: truncated_files,
+           omitted_files: omitted_files,
+           fingerprint: fingerprint,
+           error: nil
+         }}
+
+      {:truncated, _partial} ->
+        {:ok,
+         empty_summary(
+           :error,
+           cwd,
+           "Workspace status output exceeded safety limit."
+         )
+         |> Map.merge(%{
+           repo_root: repo.repo_root,
+           branch: repo.branch,
+           head_sha: repo.head_sha,
+           empty_repo: repo.empty_repo,
+           is_worktree: repo.is_worktree,
+           truncated_files: true
+         })}
+
+      {:ok, output, _code} ->
+        {:ok, empty_summary(:error, cwd, String.trim(output))}
+
+      {:error, reason} ->
+        {:ok, empty_summary(:error, cwd, format_error(reason))}
+    end
+  end
+
+  defp parse_porcelain_z(raw) when is_binary(raw) do
+    tokens = String.split(raw, <<0>>, trim: false)
+    parse_porcelain_tokens(tokens, [], [], [])
+  end
+
+  defp parse_porcelain_tokens([], staged, unstaged, untracked) do
+    {Enum.reverse(staged), Enum.reverse(unstaged), Enum.reverse(untracked)}
+  end
+
+  defp parse_porcelain_tokens(["" | rest], staged, unstaged, untracked) do
+    parse_porcelain_tokens(rest, staged, unstaged, untracked)
+  end
+
+  defp parse_porcelain_tokens([<<"?? ", path::binary>> | rest], staged, unstaged, untracked) do
+    entry = %{scope: :untracked, path: path, old_path: nil, status_code: "?"}
+    parse_porcelain_tokens(rest, staged, unstaged, [entry | untracked])
+  end
+
+  defp parse_porcelain_tokens([<<"!! ", _path::binary>> | rest], staged, unstaged, untracked) do
+    parse_porcelain_tokens(rest, staged, unstaged, untracked)
+  end
+
+  defp parse_porcelain_tokens(
+         [<<x::binary-size(1), y::binary-size(1), " ", path::binary>> | rest],
+         staged,
+         unstaged,
+         untracked
+       ) do
+    {old_path, rest} =
+      if x in ["R", "C"] or y in ["R", "C"] do
+        case rest do
+          [orig | tail] -> {orig, tail}
+          [] -> {nil, []}
+        end
+      else
+        {nil, rest}
+      end
+
+    staged =
+      if x != " " and x != "?" do
+        [
+          %{
+            scope: :staged,
+            path: path,
+            old_path: if(x in ["R", "C"], do: old_path, else: nil),
+            status_code: x
+          }
+          | staged
+        ]
+      else
+        staged
+      end
+
+    unstaged =
+      if y != " " and y != "?" do
+        [
+          %{
+            scope: :unstaged,
+            path: path,
+            old_path: if(y in ["R", "C"], do: old_path, else: nil),
+            status_code: y
+          }
+          | unstaged
+        ]
+      else
+        unstaged
+      end
+
+    parse_porcelain_tokens(rest, staged, unstaged, untracked)
+  end
+
+  defp parse_porcelain_tokens([_other | rest], staged, unstaged, untracked) do
+    parse_porcelain_tokens(rest, staged, unstaged, untracked)
+  end
+
+  defp bound_entries(staged, unstaged, untracked, max_files) do
+    total = length(staged) + length(unstaged) + length(untracked)
+
+    if total <= max_files do
+      {staged, unstaged, untracked, false, 0}
+    else
+      staged_take = Enum.take(staged, max_files)
+      rem1 = max(max_files - length(staged_take), 0)
+      unstaged_take = Enum.take(unstaged, rem1)
+      rem2 = max(rem1 - length(unstaged_take), 0)
+      untracked_take = Enum.take(untracked, rem2)
+      shown = length(staged_take) + length(unstaged_take) + length(untracked_take)
+      {staged_take, unstaged_take, untracked_take, true, total - shown}
+    end
+  end
+
+  defp fetch_numstat(repo_root, extra_args, timeout_ms) do
+    args = ["-c", "core.quotepath=false", "diff", "--numstat", "-z"] ++ extra_args
+
+    case run_git(repo_root, args, timeout_ms: timeout_ms, max_bytes: 4_000_000) do
+      {:ok, output, 0} -> parse_numstat_z(output)
+      _ -> %{}
+    end
+  end
+
+  defp parse_numstat_z(raw) do
+    tokens = String.split(raw, <<0>>, trim: false)
+    parse_numstat_tokens(tokens, %{})
+  end
+
+  defp parse_numstat_tokens([], acc), do: acc
+  defp parse_numstat_tokens(["" | rest], acc), do: parse_numstat_tokens(rest, acc)
+
+  defp parse_numstat_tokens([token | rest], acc) do
+    case String.split(token, "\t", parts: 3) do
+      [adds_s, dels_s, ""] ->
+        # Rename/copy format in --numstat -z: "adds\tdels\t\0old_path\0new_path\0"
+        case rest do
+          [_old_path, new_path | tail] ->
+            parse_numstat_tokens(
+              tail,
+              Map.put(acc, new_path, parse_numstat_counts(adds_s, dels_s))
+            )
+
+          _ ->
+            acc
+        end
+
+      [adds_s, dels_s, path] ->
+        parse_numstat_tokens(rest, Map.put(acc, path, parse_numstat_counts(adds_s, dels_s)))
+
+      _ ->
+        parse_numstat_tokens(rest, acc)
+    end
+  end
+
+  defp parse_numstat_counts("-", "-"), do: %{additions: nil, deletions: nil, binary: true}
+
+  defp parse_numstat_counts(adds_s, dels_s) do
+    {adds, _} = Integer.parse(adds_s)
+    {dels, _} = Integer.parse(dels_s)
+    %{additions: adds, deletions: dels, binary: false}
+  end
+
+  defp enrich_tracked_entry(entry, stats_map, repo_root, max_file_bytes) do
+    stat = Map.get(stats_map, entry.path, %{additions: 0, deletions: 0, binary: false})
+    full_path = Path.join(repo_root, entry.path)
+
+    byte_size =
+      case File.lstat(full_path) do
+        {:ok, %File.Stat{type: :regular, size: size}} -> size
+        _ -> nil
+      end
+
+    large? = is_integer(byte_size) and byte_size > max_file_bytes
+
+    %{
+      scope: entry.scope,
+      path: entry.path,
+      old_path: entry.old_path,
+      status_code: entry.status_code,
+      status_label: status_label(entry.status_code),
+      additions: stat.additions,
+      deletions: stat.deletions,
+      binary: stat.binary,
+      large: large?,
+      byte_size: byte_size
+    }
+  end
+
+  defp enrich_untracked_entry(entry, repo_root, max_file_bytes) do
+    full_path = Path.join(repo_root, entry.path)
+
+    case File.lstat(full_path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size > max_file_bytes ->
+        %{
+          scope: :untracked,
+          path: entry.path,
+          old_path: nil,
+          status_code: "?",
+          status_label: "Untracked",
+          additions: nil,
+          deletions: 0,
+          binary: binary_file?(full_path),
+          large: true,
+          byte_size: size
+        }
+
+      {:ok, %File.Stat{type: :regular, size: size}} ->
+        if binary_file?(full_path) do
+          %{
+            scope: :untracked,
+            path: entry.path,
+            old_path: nil,
+            status_code: "?",
+            status_label: "Untracked",
+            additions: nil,
+            deletions: nil,
+            binary: true,
+            large: false,
+            byte_size: size
+          }
+        else
+          additions = count_file_lines(full_path)
+
+          %{
+            scope: :untracked,
+            path: entry.path,
+            old_path: nil,
+            status_code: "?",
+            status_label: "Untracked",
+            additions: additions,
+            deletions: 0,
+            binary: false,
+            large: false,
+            byte_size: size
+          }
+        end
+
+      {:ok, %File.Stat{type: :symlink, size: size}} ->
+        %{
+          scope: :untracked,
+          path: entry.path,
+          old_path: nil,
+          status_code: "?",
+          status_label: "Untracked symlink",
+          additions: 1,
+          deletions: 0,
+          binary: false,
+          large: false,
+          byte_size: size
+        }
+
+      _ ->
+        %{
+          scope: :untracked,
+          path: entry.path,
+          old_path: nil,
+          status_code: "?",
+          status_label: "Untracked",
+          additions: nil,
+          deletions: nil,
+          binary: false,
+          large: false,
+          byte_size: nil
+        }
+    end
+  end
+
+  # --- On-demand per-file patch reading ---
+
+  defp read_file_patch(
+         repo,
+         :untracked,
+         path,
+         old_path,
+         max_bytes,
+         max_lines,
+         max_file_bytes,
+         _timeout_ms
+       ) do
+    full_path = Path.join(repo.repo_root, path)
+
+    if not path_within_root?(repo.repo_root, full_path) do
+      error_patch(:untracked, path, old_path, "Path escapes repository root.")
+    else
+      case File.lstat(full_path) do
+        {:error, :enoent} ->
+          %{
+            status: :missing,
+            scope: :untracked,
+            path: path,
+            old_path: old_path,
+            patch: "",
+            lines: [],
+            additions: 0,
+            deletions: 0,
+            truncated: false,
+            binary: false,
+            large: false,
+            byte_size: nil,
+            message: "File no longer exists in the working tree."
+          }
+
+        {:ok, %File.Stat{type: :symlink, size: size}} ->
+          target =
+            case File.read_link(full_path) do
+              {:ok, link} -> link
+              _ -> ""
+            end
+
+          diff =
+            "diff --git a/#{path} b/#{path}\nnew file mode 120000\n--- /dev/null\n+++ b/#{path}\n@@ -0,0 +1 @@\n+#{target}\n"
+
+          {lines, adds, dels} = parse_unified_diff(diff)
+
+          %{
+            status: :ok,
+            scope: :untracked,
+            path: path,
+            old_path: old_path,
+            patch: diff,
+            lines: lines,
+            additions: adds,
+            deletions: dels,
+            truncated: false,
+            binary: false,
+            large: false,
+            byte_size: size,
+            message: nil
+          }
+
+        {:ok, %File.Stat{type: :regular, size: size}} ->
+          cond do
+            binary_file?(full_path) ->
+              %{
+                status: :binary,
+                scope: :untracked,
+                path: path,
+                old_path: old_path,
+                patch: "",
+                lines: [],
+                additions: 0,
+                deletions: 0,
+                truncated: false,
+                binary: true,
+                large: size > max_file_bytes,
+                byte_size: size,
+                message: "Binary untracked file (#{format_bytes(size)})."
+              }
+
+            size > max_file_bytes ->
+              %{
+                status: :large,
+                scope: :untracked,
+                path: path,
+                old_path: old_path,
+                patch: "",
+                lines: [],
+                additions: 0,
+                deletions: 0,
+                truncated: true,
+                binary: false,
+                large: true,
+                byte_size: size,
+                message:
+                  "Large untracked file (#{format_bytes(size)} exceeds #{format_bytes(max_file_bytes)} preview limit)."
+              }
+
+            size == 0 ->
+              diff =
+                "diff --git a/#{path} b/#{path}\nnew file mode 100644\n--- /dev/null\n+++ b/#{path}\n"
+
+              {lines, adds, dels} = parse_unified_diff(diff)
+
+              %{
+                status: :empty,
+                scope: :untracked,
+                path: path,
+                old_path: old_path,
+                patch: diff,
+                lines: lines,
+                additions: adds,
+                deletions: dels,
+                truncated: false,
+                binary: false,
+                large: false,
+                byte_size: 0,
+                message: "Empty untracked file."
+              }
+
+            true ->
+              build_untracked_text_patch(full_path, path, size, max_bytes, max_lines)
+          end
+
+        {:ok, %File.Stat{type: type}} ->
+          error_patch(:untracked, path, old_path, "Unsupported file type: #{type}.")
+
+        {:error, reason} ->
+          error_patch(:untracked, path, old_path, format_error(reason))
+      end
+    end
+  end
+
+  defp read_file_patch(
+         repo,
+         scope,
+         path,
+         old_path,
+         max_bytes,
+         max_lines,
+         max_file_bytes,
+         timeout_ms
+       )
+       when scope in [:staged, :unstaged] do
+    full_path = Path.join(repo.repo_root, path)
+
+    byte_size =
+      case File.lstat(full_path) do
+        {:ok, %File.Stat{type: :regular, size: size}} -> size
+        _ -> nil
+      end
+
+    large? = is_integer(byte_size) and byte_size > max_file_bytes
+
+    base_args =
+      ["-c", "core.quotepath=false", "diff", "--no-color", "-M"] ++
+        if(scope == :staged, do: ["--cached"], else: [])
+
+    pathspecs =
+      if is_binary(old_path) and old_path != "" and old_path != path do
+        ["--", old_path, path]
+      else
+        ["--", path]
+      end
+
+    case run_git(repo.repo_root, base_args ++ pathspecs,
+           timeout_ms: timeout_ms,
+           max_bytes: max_bytes + 4096
+         ) do
+      {:ok, "", 0} ->
+        %{
+          status: :empty,
+          scope: scope,
+          path: path,
+          old_path: old_path,
+          patch: "",
+          lines: [],
+          additions: 0,
+          deletions: 0,
+          truncated: false,
+          binary: false,
+          large: large?,
+          byte_size: byte_size,
+          message: "No textual changes for this file."
+        }
+
+      {:ok, output, 0} ->
+        format_git_patch_output(
+          output,
+          false,
+          scope,
+          path,
+          old_path,
+          max_bytes,
+          max_lines,
+          large?,
+          byte_size
+        )
+
+      {:truncated, partial} ->
+        format_git_patch_output(
+          partial,
+          true,
+          scope,
+          path,
+          old_path,
+          max_bytes,
+          max_lines,
+          large?,
+          byte_size
+        )
+
+      {:ok, output, _code} ->
+        error_patch(scope, path, old_path, String.trim(output))
+
+      {:error, reason} ->
+        error_patch(scope, path, old_path, format_error(reason))
+    end
+  end
+
+  defp format_git_patch_output(
+         raw,
+         port_truncated?,
+         scope,
+         path,
+         old_path,
+         max_bytes,
+         max_lines,
+         large?,
+         byte_size
+       ) do
+    cond do
+      binary_diff_output?(raw) ->
+        %{
+          status: :binary,
+          scope: scope,
+          path: path,
+          old_path: old_path,
+          patch: String.trim(raw),
+          lines: [],
+          additions: 0,
+          deletions: 0,
+          truncated: false,
+          binary: true,
+          large: large?,
+          byte_size: byte_size,
+          message: "Binary file diff — textual patch preview unavailable."
+        }
+
+      true ->
+        {clipped_text, byte_truncated?} = clip_bytes_cleanly(raw, max_bytes)
+        {all_lines, adds, dels} = parse_unified_diff(clipped_text)
+        line_truncated? = length(all_lines) > max_lines
+        lines = if line_truncated?, do: Enum.take(all_lines, max_lines), else: all_lines
+        truncated? = port_truncated? or byte_truncated? or line_truncated?
+
+        patch_text =
+          if line_truncated? do
+            Enum.map_join(lines, "\n", & &1.text)
+          else
+            clipped_text
+          end
+
+        {status, message} =
+          cond do
+            truncated? and large? ->
+              {:truncated,
+               "Large file diff truncated to #{length(lines)} lines (#{format_bytes(byte_size(patch_text))})."}
+
+            truncated? ->
+              {:truncated,
+               "Diff truncated to #{length(lines)} lines (#{format_bytes(byte_size(patch_text))})."}
+
+            true ->
+              {:ok, nil}
+          end
+
+        %{
+          status: status,
+          scope: scope,
+          path: path,
+          old_path: old_path,
+          patch: patch_text,
+          lines: lines,
+          additions: adds,
+          deletions: dels,
+          truncated: truncated?,
+          binary: false,
+          large: large?,
+          byte_size: byte_size,
+          message: message
+        }
+    end
+  end
+
+  defp build_untracked_text_patch(full_path, path, size, max_bytes, max_lines) do
+    read_limit = max_bytes + 1
+
+    case read_prefix(full_path, read_limit) do
+      {:ok, content} ->
+        byte_truncated? = byte_size(content) > max_bytes or size > max_bytes
+        {text, _} = clip_bytes_cleanly(content, max_bytes)
+        raw_lines = String.split(text, "\n")
+
+        raw_lines =
+          case List.last(raw_lines) do
+            "" -> Enum.drop(raw_lines, -1)
+            _ -> raw_lines
+          end
+
+        line_truncated? = length(raw_lines) > max_lines
+        kept_lines = Enum.take(raw_lines, max_lines)
+        truncated? = byte_truncated? or line_truncated?
+
+        header =
+          "diff --git a/#{path} b/#{path}\nnew file mode 100644\n--- /dev/null\n+++ b/#{path}\n@@ -0,0 +1,#{length(kept_lines)} @@\n"
+
+        body = Enum.map_join(kept_lines, "\n", &("+" <> &1))
+        patch = header <> body <> if(body == "", do: "", else: "\n")
+        {lines, adds, dels} = parse_unified_diff(patch)
+
+        %{
+          status: if(truncated?, do: :truncated, else: :ok),
+          scope: :untracked,
+          path: path,
+          old_path: nil,
+          patch: patch,
+          lines: lines,
+          additions: adds,
+          deletions: dels,
+          truncated: truncated?,
+          binary: false,
+          large: false,
+          byte_size: size,
+          message:
+            if(truncated?,
+              do:
+                "Untracked file preview truncated to #{length(kept_lines)} lines (#{format_bytes(byte_size(text))}).",
+              else: nil
+            )
+        }
+
+      {:error, reason} ->
+        error_patch(:untracked, path, nil, format_error(reason))
+    end
+  end
+
+  # --- Helpers ---
+
+  defp compute_fingerprint(head_sha, raw_status, repo_root, entries) do
+    stat_sig =
+      entries
+      |> Enum.map(& &1.path)
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.map_join("\n", fn rel ->
+        case File.lstat(Path.join(repo_root, rel)) do
+          {:ok, %File.Stat{size: size, mtime: mtime}} -> "#{rel}:#{size}:#{inspect(mtime)}"
+          _ -> "#{rel}:missing"
+        end
+      end)
+
+    :crypto.hash(:sha256, [head_sha || "unborn", "\0", raw_status, "\0", stat_sig])
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 16)
+  end
+
+  defp empty_summary(status, cwd, error) do
+    %{
+      status: status,
+      cwd: cwd,
+      repo_root: nil,
+      branch: nil,
+      head_sha: nil,
+      empty_repo: false,
+      is_worktree: false,
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      counts: %{
+        staged: 0,
+        unstaged: 0,
+        untracked: 0,
+        total_entries: 0,
+        unique_files: 0
+      },
+      total_additions: 0,
+      total_deletions: 0,
+      truncated_files: false,
+      omitted_files: 0,
+      fingerprint: nil,
+      error: error
+    }
+  end
+
+  defp error_patch(scope, path, old_path, message) do
+    %{
+      status: :error,
+      scope: scope,
+      path: path,
+      old_path: old_path,
+      patch: "",
+      lines: [],
+      additions: 0,
+      deletions: 0,
+      truncated: false,
+      binary: false,
+      large: false,
+      byte_size: nil,
+      message: message
+    }
+  end
+
+  defp normalize_scope(:staged), do: :staged
+  defp normalize_scope("staged"), do: :staged
+  defp normalize_scope(:unstaged), do: :unstaged
+  defp normalize_scope("unstaged"), do: :unstaged
+  defp normalize_scope(:untracked), do: :untracked
+  defp normalize_scope("untracked"), do: :untracked
+  defp normalize_scope(_), do: nil
+
+  defp status_label("M"), do: "Modified"
+  defp status_label("A"), do: "Added"
+  defp status_label("D"), do: "Deleted"
+  defp status_label("R"), do: "Renamed"
+  defp status_label("C"), do: "Copied"
+  defp status_label("T"), do: "Type changed"
+  defp status_label("U"), do: "Unmerged"
+  defp status_label("?"), do: "Untracked"
+  defp status_label(other), do: other
+
+  defp binary_file?(full_path) do
+    case read_prefix(full_path, @binary_probe_bytes) do
+      {:ok, bytes} -> :binary.match(bytes, <<0>>) != :nomatch
+      _ -> false
+    end
+  end
+
+  defp read_prefix(path, limit) do
+    case File.open(path, [:read, :binary]) do
+      {:ok, io} ->
+        try do
+          case IO.binread(io, limit) do
+            :eof -> {:ok, <<>>}
+            {:error, reason} -> {:error, reason}
+            data when is_binary(data) -> {:ok, data}
+          end
+        after
+          File.close(io)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp count_file_lines(path) do
+    case File.read(path) do
+      {:ok, <<>>} ->
+        0
+
+      {:ok, content} ->
+        newlines = content |> :binary.matches("\n") |> length()
+        if String.ends_with?(content, "\n"), do: newlines, else: newlines + 1
+
+      _ ->
+        0
+    end
+  end
+
+  defp binary_diff_output?(raw) do
+    Regex.match?(~r/^Binary files .* differ$/m, raw) or
+      String.contains?(raw, "\nGIT binary patch\n")
+  end
+
+  defp clip_bytes_cleanly(bin, max_bytes) when byte_size(bin) <= max_bytes, do: {bin, false}
+
+  defp clip_bytes_cleanly(bin, max_bytes) do
+    prefix = binary_part(bin, 0, max_bytes)
+
+    cleaned =
+      case String.valid?(prefix) do
+        true -> prefix
+        false -> trim_incomplete_utf8(prefix)
+      end
+
+    # Trim to last complete line when possible for cleaner unified diff rendering.
+    trimmed =
+      case :binary.matches(cleaned, "\n") do
+        [] -> cleaned
+        matches -> binary_part(cleaned, 0, elem(List.last(matches), 0) + 1)
+      end
+
+    {trimmed, true}
+  end
+
+  defp trim_incomplete_utf8(<<>>), do: <<>>
+
+  defp trim_incomplete_utf8(bin) do
+    trimmed = binary_part(bin, 0, byte_size(bin) - 1)
+    if String.valid?(trimmed), do: trimmed, else: trim_incomplete_utf8(trimmed)
+  end
+
+  defp parse_hunk_header(line) do
+    case Regex.run(~r/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/, line) do
+      [_, o, n] -> {String.to_integer(o), String.to_integer(n)}
+      _ -> {1, 1}
+    end
+  end
+
+  defp meta_line?(line, nil) do
+    String.starts_with?(line, "diff --git ") or
+      String.starts_with?(line, "index ") or
+      String.starts_with?(line, "--- ") or
+      String.starts_with?(line, "+++ ") or
+      String.starts_with?(line, "new file mode ") or
+      String.starts_with?(line, "deleted file mode ") or
+      String.starts_with?(line, "old mode ") or
+      String.starts_with?(line, "new mode ") or
+      String.starts_with?(line, "similarity index ") or
+      String.starts_with?(line, "rename from ") or
+      String.starts_with?(line, "rename to ") or
+      String.starts_with?(line, "copy from ") or
+      String.starts_with?(line, "copy to ") or
+      String.starts_with?(line, "\\ No newline at end of file")
+  end
+
+  defp meta_line?("\\ No newline at end of file" <> _, _), do: true
+  defp meta_line?(_, _), do: false
+
+  defp inc(nil), do: nil
+  defp inc(n), do: n + 1
+
+  defp safe_relative_path?(path) when is_binary(path) do
+    path != "" and
+      not String.starts_with?(path, "/") and
+      not String.contains?(path, <<0>>) and
+      not Enum.member?(Path.split(path), "..")
+  end
+
+  defp path_within_root?(root, candidate) do
+    expanded_root = Path.expand(root)
+    expanded_candidate = Path.expand(candidate)
+
+    expanded_candidate == expanded_root or
+      String.starts_with?(expanded_candidate, expanded_root <> "/")
+  end
+
+  defp bounded_walk(root, max_files) do
+    ignored_dirs = MapSet.new([".git", "node_modules", "_build", "deps", ".elixir_ls", "target"])
+    do_walk([""], root, ignored_dirs, max_files, [], false)
+  end
+
+  defp do_walk([], _root, _ignored, _max, acc, truncated?), do: {Enum.sort(acc), truncated?}
+
+  defp do_walk(_queue, _root, _ignored, max, acc, _truncated?) when length(acc) >= max,
+    do: {Enum.sort(acc), true}
+
+  defp do_walk([rel_dir | rest], root, ignored, max, acc, truncated?) do
+    abs_dir = if(rel_dir == "", do: root, else: Path.join(root, rel_dir))
+
+    case File.ls(abs_dir) do
+      {:ok, entries} ->
+        {dirs, files} =
+          entries
+          |> Enum.sort()
+          |> Enum.reduce({[], []}, fn name, {d_acc, f_acc} ->
+            rel = if(rel_dir == "", do: name, else: Path.join(rel_dir, name))
+            abs = Path.join(abs_dir, name)
+
+            case File.lstat(abs) do
+              {:ok, %File.Stat{type: :directory}} ->
+                if MapSet.member?(ignored, name), do: {d_acc, f_acc}, else: {[rel | d_acc], f_acc}
+
+              {:ok, %File.Stat{type: type}} when type in [:regular, :symlink] ->
+                {d_acc, [rel | f_acc]}
+
+              _ ->
+                {d_acc, f_acc}
+            end
+          end)
+
+        remaining = max - length(acc)
+
+        if length(files) > remaining do
+          {Enum.sort(Enum.take(Enum.reverse(files), remaining) ++ acc), true}
+        else
+          do_walk(
+            rest ++ Enum.reverse(dirs),
+            root,
+            ignored,
+            max,
+            Enum.reverse(files) ++ acc,
+            truncated?
+          )
+        end
+
+      {:error, _} ->
+        do_walk(rest, root, ignored, max, acc, truncated?)
+    end
+  end
+
+  defp format_bytes(bytes) when bytes < 1024, do: "#{bytes} B"
+  defp format_bytes(bytes) when bytes < 1_048_576, do: "#{Float.round(bytes / 1024, 1)} KiB"
+  defp format_bytes(bytes), do: "#{Float.round(bytes / 1_048_576, 1)} MiB"
+
+  defp format_error(:git_not_found), do: "git executable not found on PATH."
+  defp format_error(:timeout), do: "git command timed out."
+  defp format_error(reason) when is_binary(reason), do: reason
+  defp format_error(reason), do: inspect(reason)
+
+  # --- Bounded Port execution ---
+
+  @doc false
+  @spec run_git(String.t(), [String.t()], keyword()) ::
+          {:ok, binary(), integer()} | {:truncated, binary()} | {:error, term()}
+  def run_git(cwd, args, opts \\ []) do
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+    max_bytes = Keyword.get(opts, :max_bytes, 2_000_000)
+
+    case System.find_executable("git") do
+      nil ->
+        {:error, :git_not_found}
+
+      git ->
+        port =
+          Port.open({:spawn_executable, git}, [
+            :binary,
+            :exit_status,
+            :use_stdio,
+            :stderr_to_stdout,
+            {:args, args},
+            {:cd, String.to_charlist(cwd)},
+            {:env,
+             [
+               {~c"GIT_OPTIONAL_LOCKS", ~c"0"},
+               {~c"GIT_TERMINAL_PROMPT", ~c"0"},
+               {~c"LC_ALL", ~c"C"}
+             ]}
+          ])
+
+        deadline = System.monotonic_time(:millisecond) + timeout_ms
+        collect_port(port, [], 0, max_bytes, deadline)
+    end
+  end
+
+  defp collect_port(port, chunks, size, max_bytes, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^port, {:data, chunk}} ->
+        next_size = size + byte_size(chunk)
+
+        if next_size > max_bytes do
+          needed = max(max_bytes - size, 0)
+          partial = IO.iodata_to_binary(Enum.reverse([binary_part(chunk, 0, needed) | chunks]))
+          kill_port(port)
+          {:truncated, partial}
+        else
+          collect_port(port, [chunk | chunks], next_size, max_bytes, deadline)
+        end
+
+      {^port, {:exit_status, code}} ->
+        {:ok, IO.iodata_to_binary(Enum.reverse(chunks)), code}
+    after
+      remaining ->
+        kill_port(port)
+        {:error, :timeout}
+    end
+  end
+
+  defp kill_port(port) do
+    os_pid =
+      case Port.info(port, :os_pid) do
+        {:os_pid, pid} -> pid
+        _ -> nil
+      end
+
+    try do
+      Port.close(port)
+    catch
+      :error, _ -> :ok
+    end
+
+    if is_integer(os_pid) do
+      System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
+    end
+
+    drain_port(port)
+  end
+
+  defp drain_port(port) do
+    receive do
+      {^port, _} -> drain_port(port)
+    after
+      0 -> :ok
+    end
+  end
+end

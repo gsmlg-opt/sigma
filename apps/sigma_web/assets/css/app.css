@@ -824,3 +824,168 @@ button.btn:focus-visible {
 .sigma-session-shell .chat-work-body .chat-reasoning > div { padding: 0 0 0.5rem 1rem; }
 .sigma-session-shell .chat-work-body .chat-tool-header { font-family: inherit; font-weight: 400; }
 .sigma-session-shell .chat-work-body .sigma-tool-detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+/* Workspace diff drawer & structured apply_patch preview */
+.sigma-diff-count-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.125rem;
+  height: 1.125rem;
+  padding: 0 0.25rem;
+  border-radius: 999px;
+  background: var(--color-primary);
+  color: var(--color-primary-content);
+  font: 700 0.625rem/1 monospace;
+}
+.sigma-diff-stat-add { color: var(--color-success); font-weight: 600; }
+.sigma-diff-stat-del { color: var(--color-error); font-weight: 600; }
+.sigma-diff-status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  padding: 0.0625rem 0.25rem;
+  border-radius: 4px;
+  background: var(--color-surface-container-high);
+  color: var(--color-on-surface-variant);
+  text-transform: uppercase;
+}
+.sigma-diff-status-pill.is-add {
+  background: color-mix(in srgb, var(--color-success) 16%, transparent);
+  color: var(--color-success);
+}
+.sigma-diff-status-pill.is-del,
+.sigma-diff-status-pill.is-delete {
+  background: color-mix(in srgb, var(--color-error) 16%, transparent);
+  color: var(--color-error);
+}
+.sigma-diff-status-pill.is-rename,
+.sigma-diff-status-pill.is-move {
+  background: color-mix(in srgb, var(--color-secondary) 16%, transparent);
+  color: var(--color-secondary);
+}
+.sigma-diff-status-pill.is-mod,
+.sigma-diff-status-pill.is-update {
+  background: color-mix(in srgb, var(--color-warning) 16%, transparent);
+  color: var(--color-warning);
+}
+.sigma-diff-code {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  line-height: 1.5;
+}
+.sigma-diff-line {
+  display: grid;
+  grid-template-columns: 3.25rem 3.25rem minmax(0, 1fr);
+  padding: 0 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.sigma-patch-lines .sigma-diff-line {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 0.5rem;
+}
+.sigma-diff-gutter {
+  padding-right: 0.625rem;
+  color: var(--color-on-surface-variant);
+  opacity: 0.65;
+  text-align: right;
+  user-select: none;
+}
+.sigma-diff-text {
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.sigma-diff-line-add {
+  background: color-mix(in srgb, var(--color-success) 14%, transparent);
+  color: var(--color-on-surface);
+}
+.sigma-diff-line-del {
+  background: color-mix(in srgb, var(--color-error) 14%, transparent);
+  color: var(--color-on-surface);
+}
+.sigma-diff-line-hunk {
+  background: color-mix(in srgb, var(--color-primary) 10%, transparent);
+  color: var(--color-primary);
+}
+.sigma-diff-line-meta {
+  background: var(--color-surface-container-low);
+  color: var(--color-on-surface-variant);
+}
+.sigma-patch-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.375rem;
+  font-size: 0.75rem;
+}
+.sigma-patch-section {
+  border: 1px solid var(--color-outline-variant);
+  border-radius: 0.5rem;
+  background: var(--color-surface-container-low);
+  overflow: hidden;
+}
+.sigma-patch-section.is-confirmed {
+  border-color: color-mix(in srgb, var(--color-success) 40%, var(--color-outline-variant));
+}
+.sigma-patch-section.is-failed {
+  border-color: color-mix(in srgb, var(--color-error) 45%, var(--color-outline-variant));
+}
+.sigma-patch-section.is-unconfirmed {
+  border-color: color-mix(in srgb, var(--color-warning) 45%, var(--color-outline-variant));
+}
+.sigma-patch-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.375rem 0.625rem;
+  border-bottom: 1px solid var(--color-outline-variant);
+  background: var(--color-surface-container);
+  font-weight: 600;
+}
+.sigma-patch-section-meta {
+  color: var(--color-on-surface-variant);
+  font-weight: 400;
+  font-family: monospace;
+}
+.sigma-patch-file {
+  border-bottom: 1px solid var(--color-outline-variant);
+}
+.sigma-patch-file:last-child { border-bottom: 0; }
+.sigma-patch-file-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.375rem 0.625rem;
+  font-family: monospace;
+}
+.sigma-patch-file-path {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sigma-patch-file-stats {
+  display: inline-flex;
+  gap: 0.375rem;
+  flex-shrink: 0;
+}
+.sigma-patch-lines {
+  max-height: 16rem;
+  overflow: auto;
+  border-top: 1px solid var(--color-outline-variant);
+  padding: 0.25rem 0;
+}
+.sigma-patch-confirmed-message {
+  padding: 0.375rem 0.625rem;
+  color: var(--color-on-surface-variant);
+}
+.sigma-patch-confirmed-files {
+  margin: 0;
+  padding: 0 0.625rem 0.5rem 1.5rem;
+  list-style: disc;
+  font-family: monospace;
+}

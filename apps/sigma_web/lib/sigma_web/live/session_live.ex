@@ -4,6 +4,7 @@ defmodule Sigma.Web.SessionLive do
   alias Sigma.Ai.ReasoningEffort
   alias Sigma.Agent.{PluginInventory, SessionContext}
   alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills}
+  alias Sigma.Coding.GitWorkspace
   alias Sigma.Session.ConfigManager
   alias Sigma.Session.ConfigEvents
   alias Sigma.Session.Models
@@ -15,6 +16,7 @@ defmodule Sigma.Web.SessionLive do
   alias Sigma.Web.ImageAttachments
   alias Sigma.Web.Session.TerminalBinding
   alias Sigma.Web.SessionComposerEffort
+  alias Sigma.Web.SessionDiffComponents
   alias Sigma.Web.SessionObservability
   alias Sigma.Web.SessionPlan
   alias Sigma.Web.SessionSubagents
@@ -489,6 +491,91 @@ defmodule Sigma.Web.SessionLive do
 
   def handle_async(:retry_branches, _result, socket), do: {:noreply, socket}
 
+  def handle_async(:workspace_diff_summary, {:ok, {:ok, summary}}, socket) do
+    selected = reconcile_selected_diff_file(socket.assigns.diff_selected_file, summary)
+
+    socket =
+      socket
+      |> assign(:diff_summary, summary)
+      |> assign(:diff_summary_loading, false)
+      |> assign(:diff_selected_file, selected)
+      |> maybe_clear_diff_patch(selected)
+
+    socket =
+      if socket.assigns.diff_drawer_open and is_map(selected) and
+           not socket.assigns.diff_patch_loading do
+        load_workspace_diff_patch(socket, selected)
+      else
+        socket
+      end
+
+    {:noreply, socket}
+  end
+
+  def handle_async(:workspace_diff_summary, {:exit, reason}, socket) do
+    {:noreply,
+     socket
+     |> assign(:diff_summary_loading, false)
+     |> assign(:diff_summary, %{
+       status: :error,
+       cwd: socket.assigns.effective_cwd,
+       repo_root: nil,
+       branch: nil,
+       head_sha: nil,
+       empty_repo: false,
+       is_worktree: false,
+       staged: [],
+       unstaged: [],
+       untracked: [],
+       counts: %{staged: 0, unstaged: 0, untracked: 0, total_entries: 0, unique_files: 0},
+       total_additions: 0,
+       total_deletions: 0,
+       truncated_files: false,
+       omitted_files: 0,
+       fingerprint: nil,
+       error: "Workspace diff check crashed: #{inspect(reason)}"
+     })}
+  end
+
+  def handle_async(:workspace_diff_summary, _other, socket),
+    do: {:noreply, assign(socket, :diff_summary_loading, false)}
+
+  def handle_async(:workspace_diff_patch, {:ok, {seq, {:ok, patch}}}, socket) do
+    if seq == socket.assigns.diff_request_seq do
+      {:noreply, socket |> assign(:diff_patch, patch) |> assign(:diff_patch_loading, false)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_async(:workspace_diff_patch, {:exit, reason}, socket) do
+    selected = socket.assigns.diff_selected_file
+
+    patch =
+      if selected do
+        %{
+          status: :error,
+          scope: selected.scope,
+          path: selected.path,
+          old_path: selected[:old_path],
+          patch: "",
+          lines: [],
+          additions: 0,
+          deletions: 0,
+          truncated: false,
+          binary: false,
+          large: false,
+          byte_size: nil,
+          message: "Patch loading failed: #{inspect(reason)}"
+        }
+      end
+
+    {:noreply, socket |> assign(:diff_patch, patch) |> assign(:diff_patch_loading, false)}
+  end
+
+  def handle_async(:workspace_diff_patch, _other, socket),
+    do: {:noreply, assign(socket, :diff_patch_loading, false)}
+
   defp load_failed_session(socket, reason) do
     socket
     |> assign(:session_load, AsyncResult.failed(socket.assigns.session_load, reason))
@@ -639,6 +726,8 @@ defmodule Sigma.Web.SessionLive do
       if is_pid(agent),
         do: start_async(socket, :agent_status, fn -> Sigma.Agent.status(agent) end),
         else: socket
+
+    socket = refresh_workspace_diff_summary(socket)
 
     if chat_metadata,
       do: replace_chat_snapshot(socket, chat_metadata),
@@ -869,6 +958,12 @@ defmodule Sigma.Web.SessionLive do
                 variant="error"
                 size="xs"
               >Stop subagents</.dm_btn>
+
+              <SessionDiffComponents.diff_trigger
+                summary={@diff_summary}
+                open?={@diff_drawer_open}
+                loading?={@diff_summary_loading}
+              />
 
               <SessionTerminalComponents.terminal_trigger
                 catalog={@terminal_catalog}
@@ -1219,6 +1314,18 @@ defmodule Sigma.Web.SessionLive do
           </form>
         </:body>
       </.dm_modal>
+
+      <SessionDiffComponents.diff_drawer
+        open?={@diff_drawer_open}
+        summary={@diff_summary}
+        summary_loading?={@diff_summary_loading}
+        scope={@diff_scope}
+        selected_file={@diff_selected_file}
+        patch={@diff_patch}
+        patch_loading?={@diff_patch_loading}
+        workdir={@workdir}
+        effective_cwd={@effective_cwd}
+      />
 
       <.live_component
         :if={@show_logs}
@@ -1780,7 +1887,9 @@ defmodule Sigma.Web.SessionLive do
 
     text = if(result, do: elem(result, 0))
     {output, exit_code} = tool_output(text)
-    {title, detail} = tool_summary(block.name, Map.get(block, :arguments))
+    {summary_title, detail} = tool_summary(block.name, Map.get(block, :arguments))
+    patch_preview = apply_patch_preview(block, text, status, turn_status)
+    title = tool_status_title(block.name, summary_title, status, patch_preview)
 
     %{
       id: id,
@@ -1800,7 +1909,8 @@ defmodule Sigma.Web.SessionLive do
       detail: detail,
       output: output,
       exitCode: exit_code,
-      plan: tool_plan(block.name, Map.get(block, :arguments))
+      plan: tool_plan(block.name, Map.get(block, :arguments)),
+      patchPreview: patch_preview
     }
   end
 
@@ -1884,6 +1994,92 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp tool_plan(_name, _args), do: nil
+
+  defp tool_status_title("apply_patch", _summary_title, "success", %{confirmation: "confirmed"}),
+    do: "Edited"
+
+  defp tool_status_title("apply_patch", _summary_title, "error", _preview), do: "Patch failed"
+  defp tool_status_title("apply_patch", _summary_title, "running", _preview), do: "Patching"
+
+  defp tool_status_title("apply_patch", _summary_title, "pending", _preview),
+    do: "Patch unconfirmed"
+
+  defp tool_status_title("apply_patch", summary_title, _status, _preview), do: summary_title
+  defp tool_status_title(_name, summary_title, _status, _preview), do: summary_title
+
+  @doc false
+  def apply_patch_preview(%{name: "apply_patch"} = block, result_text, status, turn_status) do
+    raw_patch =
+      case Map.get(block, :arguments) do
+        patch when is_binary(patch) -> patch
+        %{"input" => patch} when is_binary(patch) -> patch
+        %{"patch" => patch} when is_binary(patch) -> patch
+        _ -> nil
+      end
+
+    requested_files = GitWorkspace.parse_apply_patch(raw_patch)
+
+    {confirmation, confirmed_files, confirmed_message} =
+      case status do
+        "success" ->
+          parse_confirmed_patch_result(result_text)
+
+        "error" ->
+          {"failed", [],
+           if(is_binary(result_text) and String.trim(result_text) != "",
+             do: String.trim(result_text),
+             else: "Patch failed."
+           )}
+
+        "running" ->
+          {"running", [], "Applying requested patch…"}
+
+        "pending" ->
+          msg =
+            if turn_status == :cancelled,
+              do: "Turn cancelled before patch application was confirmed.",
+              else: "Result unconfirmed — requested patch was not confirmed as applied."
+
+          {"unconfirmed", [], msg}
+
+        _ ->
+          {"unconfirmed", [], "Patch outcome is unconfirmed."}
+      end
+
+    %{
+      requested: requested_files,
+      confirmation: confirmation,
+      confirmedFiles: confirmed_files,
+      confirmedMessage: confirmed_message
+    }
+  end
+
+  def apply_patch_preview(_block, _result_text, _status, _turn_status), do: nil
+
+  defp parse_confirmed_patch_result(text) when is_binary(text) do
+    case Formata.JSON.decode(text) do
+      {:ok, %{"status" => "applied", "files" => files}} when is_list(files) ->
+        normalized =
+          Enum.map(files, fn file ->
+            %{
+              kind: to_string(file["kind"] || "update"),
+              path: to_string(file["path"] || ""),
+              destination: file["destination"]
+            }
+          end)
+
+        {"confirmed", normalized, "Confirmed applied to #{length(normalized)} file(s)."}
+
+      {:ok, %{"error" => %{"message" => message}}} when is_binary(message) ->
+        {"failed", [], message}
+
+      _ ->
+        {"unconfirmed", [], "Tool returned a response without structured patch confirmation."}
+    end
+  end
+
+  defp parse_confirmed_patch_result(_),
+    do: {"unconfirmed", [], "No confirmed patch result recorded."}
 
   # Native command results are JSON with `output` and `exit_code`.
   defp tool_output(text) when is_binary(text) do
@@ -3264,33 +3460,87 @@ defmodule Sigma.Web.SessionLive do
 
   @impl true
   def handle_event("send_prompt", %{"value" => prompt} = params, socket) do
-    cond do
-      socket.assigns.model_unavailable ->
-        {:reply, %{status: "rejected"},
-         put_flash(socket, :error, "Choose a configured model before sending a message.")}
+    images = Map.get(params, "images", [])
 
-      not session_ready?(socket) ->
-        {:reply, %{status: "rejected"}, put_flash(socket, :info, "Session is still loading.")}
+    case dispatch_ui_command(prompt, images, socket) do
+      {:handled, socket} ->
+        {:reply, %{status: "accepted"}, socket}
 
-      true ->
-        with {:ok, delivery} <- composer_delivery(params),
-             {:ok, content} <- ImageAttachments.normalize(prompt, Map.get(params, "images", [])),
-             {:accepted, status, socket} <- handle_prompt(content, socket, delivery) do
-          {:reply, %{status: status}, socket}
-        else
-          {:rejected, socket} ->
-            {:reply, %{status: "rejected"}, socket}
+      {:rejected, socket} ->
+        {:reply, %{status: "rejected"}, socket}
 
-          {:error, :invalid_delivery} ->
+      :passthrough ->
+        cond do
+          socket.assigns.model_unavailable ->
             {:reply, %{status: "rejected"},
-             put_flash(socket, :error, "Choose how to send this message again.")}
+             put_flash(socket, :error, "Choose a configured model before sending a message.")}
 
-          {:error, reason} ->
-            {:reply, %{status: "rejected"},
-             put_flash(socket, :error, ImageAttachments.error_message(reason))}
+          not session_ready?(socket) ->
+            {:reply, %{status: "rejected"}, put_flash(socket, :info, "Session is still loading.")}
+
+          true ->
+            with {:ok, delivery} <- composer_delivery(params),
+                 {:ok, content} <- ImageAttachments.normalize(prompt, images),
+                 {:accepted, status, socket} <- handle_prompt(content, socket, delivery) do
+              {:reply, %{status: status}, socket}
+            else
+              {:rejected, socket} ->
+                {:reply, %{status: "rejected"}, socket}
+
+              {:error, :invalid_delivery} ->
+                {:reply, %{status: "rejected"},
+                 put_flash(socket, :error, "Choose how to send this message again.")}
+
+              {:error, reason} ->
+                {:reply, %{status: "rejected"},
+                 put_flash(socket, :error, ImageAttachments.error_message(reason))}
+            end
         end
     end
   end
+
+  def handle_event("open_diff_drawer", _params, socket) do
+    {:noreply, open_workspace_diff_drawer(socket)}
+  end
+
+  def handle_event("close_diff_drawer", _params, socket) do
+    {:noreply, assign(socket, :diff_drawer_open, false)}
+  end
+
+  def handle_event("diff_drawer_keydown", %{"key" => "Escape"}, socket) do
+    if socket.assigns.diff_drawer_open do
+      {:noreply, assign(socket, :diff_drawer_open, false)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("diff_drawer_keydown", _params, socket), do: {:noreply, socket}
+
+  def handle_event("refresh_diff", _params, socket) do
+    {:noreply, refresh_workspace_diff_summary(socket)}
+  end
+
+  def handle_event("select_diff_scope", %{"scope" => scope}, socket)
+      when scope in ["all", "staged", "unstaged", "untracked"] do
+    {:noreply, assign(socket, :diff_scope, scope)}
+  end
+
+  def handle_event("select_diff_scope", _params, socket), do: {:noreply, socket}
+
+  def handle_event("select_diff_file", %{"scope" => scope, "path" => path} = params, socket)
+      when scope in ["staged", "unstaged", "untracked"] and is_binary(path) and path != "" do
+    old_path =
+      case Map.get(params, "old-path") || Map.get(params, "old_path") do
+        v when is_binary(v) and v != "" -> v
+        _ -> nil
+      end
+
+    selected = %{scope: String.to_existing_atom(scope), path: path, old_path: old_path}
+    {:noreply, load_workspace_diff_patch(socket, selected)}
+  end
+
+  def handle_event("select_diff_file", _params, socket), do: {:noreply, socket}
 
   @impl true
   def handle_event(
@@ -4035,6 +4285,75 @@ defmodule Sigma.Web.SessionLive do
   defp composer_delivery(%{"intent" => _}), do: {:error, :invalid_delivery}
   defp composer_delivery(_params), do: {:ok, {"prompt.submit", %{}}}
 
+  defp dispatch_ui_command(prompt, images, socket) when is_binary(prompt) do
+    trimmed = String.trim(prompt)
+
+    cond do
+      trimmed == "/diff" and images != [] ->
+        {:rejected, put_flash(socket, :error, "Images cannot be combined with slash commands.")}
+
+      trimmed == "/diff" ->
+        {:handled, open_workspace_diff_drawer(socket)}
+
+      true ->
+        :passthrough
+    end
+  end
+
+  defp dispatch_ui_command(_prompt, _images, _socket), do: :passthrough
+
+  defp open_workspace_diff_drawer(socket) do
+    socket
+    |> assign(:diff_drawer_open, true)
+    |> refresh_workspace_diff_summary()
+  end
+
+  defp refresh_workspace_diff_summary(socket) do
+    cwd = socket.assigns.effective_cwd
+    opts = Application.get_env(:sigma_web, :git_workspace_summary_opts, [])
+
+    socket
+    |> assign(:diff_summary_loading, true)
+    |> start_async(:workspace_diff_summary, fn -> GitWorkspace.summary(cwd, opts) end)
+  end
+
+  defp load_workspace_diff_patch(socket, %{scope: scope, path: path} = selected) do
+    cwd = socket.assigns.effective_cwd
+    seq = socket.assigns.diff_request_seq + 1
+    patch_opts = Application.get_env(:sigma_web, :git_workspace_patch_opts, [])
+
+    opts =
+      if selected[:old_path],
+        do: Keyword.put(patch_opts, :old_path, selected.old_path),
+        else: patch_opts
+
+    socket
+    |> assign(:diff_selected_file, selected)
+    |> assign(:diff_patch_loading, true)
+    |> assign(:diff_request_seq, seq)
+    |> start_async(:workspace_diff_patch, fn ->
+      {seq, GitWorkspace.file_patch(cwd, scope, path, opts)}
+    end)
+  end
+
+  defp reconcile_selected_diff_file(nil, _summary), do: nil
+
+  defp reconcile_selected_diff_file(%{scope: scope, path: path}, %{status: :ok} = summary) do
+    entries = Map.get(summary, scope, [])
+
+    case Enum.find(entries, &(&1.path == path)) do
+      nil -> nil
+      entry -> %{scope: scope, path: entry.path, old_path: entry.old_path}
+    end
+  end
+
+  defp reconcile_selected_diff_file(_selected, _summary), do: nil
+
+  defp maybe_clear_diff_patch(socket, nil),
+    do: assign(socket, diff_patch: nil, diff_patch_loading: false)
+
+  defp maybe_clear_diff_patch(socket, _selected), do: socket
+
   defp handle_prompt(:empty, socket, _delivery), do: {:accepted, "accepted", socket}
 
   defp handle_prompt(cmd, socket, _delivery) when cmd in ["/reload-tools", "/reload_tools"] do
@@ -4249,7 +4568,8 @@ defmodule Sigma.Web.SessionLive do
     {:noreply,
      socket
      |> assign(turn_in_flight: false, streaming_message_id: nil, provider_retry: nil)
-     |> refresh_continue_button()}
+     |> refresh_continue_button()
+     |> refresh_workspace_diff_summary()}
   end
 
   @impl true
@@ -4262,7 +4582,8 @@ defmodule Sigma.Web.SessionLive do
        runtime_status: :completed,
        provider_retry: nil
      )
-     |> refresh_continue_button()}
+     |> refresh_continue_button()
+     |> refresh_workspace_diff_summary()}
   end
 
   @impl true
@@ -4275,7 +4596,8 @@ defmodule Sigma.Web.SessionLive do
        runtime_status: :failed,
        provider_retry: nil
      )
-     |> refresh_continue_button()}
+     |> refresh_continue_button()
+     |> refresh_workspace_diff_summary()}
   end
 
   @impl true
@@ -4293,7 +4615,8 @@ defmodule Sigma.Web.SessionLive do
        runtime_status: :cancelled,
        provider_retry: nil
      )
-     |> refresh_continue_button()}
+     |> refresh_continue_button()
+     |> refresh_workspace_diff_summary()}
   end
 
   @impl true
@@ -5384,13 +5707,27 @@ defmodule Sigma.Web.SessionLive do
          meta_path,
          log_session_id
        ) do
+    initial_effective_cwd =
+      case read_session_meta(meta_path) do
+        %{"cwd" => cwd} when is_binary(cwd) and cwd != "" -> cwd
+        _ -> workdir
+      end
+
     socket
     |> assign(:active_tab, :repository)
     |> assign(:session_id, session_id)
     |> assign(:log_session_id, log_session_id)
     |> assign(:meta_path, meta_path)
     |> assign(:workdir, workdir)
-    |> assign(:effective_cwd, workdir)
+    |> assign(:effective_cwd, initial_effective_cwd)
+    |> assign(:diff_drawer_open, false)
+    |> assign(:diff_scope, "all")
+    |> assign(:diff_summary, nil)
+    |> assign(:diff_summary_loading, false)
+    |> assign(:diff_selected_file, nil)
+    |> assign(:diff_patch, nil)
+    |> assign(:diff_patch_loading, false)
+    |> assign(:diff_request_seq, 0)
     |> assign(:encoded_repository, encoded_repository)
     |> assign(:sessions_dir, sessions_dir)
     |> assign(:agent, nil)
@@ -5892,6 +6229,7 @@ defmodule Sigma.Web.SessionLive do
 
   defp slash_commands(cwd) do
     builtins = [
+      %{value: "/diff", label: "/diff", description: "Inspect workspace Git changes"},
       %{value: "/init", label: "/init", description: "Create or update AGENTS.md"},
       %{
         value: "/reload-tools",

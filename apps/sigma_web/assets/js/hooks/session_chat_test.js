@@ -81,3 +81,61 @@ for (const [role, actions, expected] of [
     expect(visibleText).toEqual([])
   })
 }
+
+for (const [confirmation, expectedHeading] of [
+  ["confirmed", "Confirmed result · Applied"],
+  ["failed", "Confirmed result · Failed"],
+  ["unconfirmed", "Result unconfirmed"]
+]) {
+  test(`apply_patch card distinguishes requested patch from ${confirmation} result`, () => {
+    const message = {
+      id: "patch-msg",
+      role: "assistant",
+      turnStatus: confirmation === "confirmed" ? "completed" : "failed",
+      blocks: [
+        {
+          type: "tool",
+          id: "patch-1",
+          name: "apply_patch",
+          title: confirmation === "confirmed" ? "Edited" : "Patch unconfirmed",
+          detail: "lib/demo.ex",
+          status: confirmation === "confirmed" ? "success" : confirmation === "failed" ? "error" : "pending",
+          statusLabel: confirmation === "unconfirmed" ? "result unconfirmed" : confirmation,
+          patchPreview: {
+            requested: [
+              {
+                action: "update",
+                path: "lib/demo.ex",
+                moveTo: null,
+                additions: 1,
+                deletions: 1,
+                lines: [
+                  { kind: "hunk", text: "@@ -1,1 +1,1 @@" },
+                  { kind: "del", text: "-old" },
+                  { kind: "add", text: "+new" }
+                ]
+              }
+            ],
+            confirmation,
+            confirmedFiles: confirmation === "confirmed" ? [{ kind: "update", path: "lib/demo.ex" }] : [],
+            confirmedMessage: confirmation === "confirmed"
+              ? "Confirmed applied to 1 file(s)."
+              : confirmation === "failed"
+                ? "hunk mismatch"
+                : "Result unconfirmed — requested patch was not confirmed as applied."
+          }
+        }
+      ],
+      metadata: { timestamp: 1000 }
+    }
+
+    const markup = renderToStaticMarkup(createElement(SigmaReactChat.renderMessage, { message, admission: {} }))
+    expect(markup).toContain(`data-patch-confirmation="${confirmation}"`)
+    expect(markup).toContain('data-patch-section="requested"')
+    expect(markup).toContain("Requested patch")
+    expect(markup).toContain("sigma-diff-line-add")
+    expect(markup).toContain("sigma-diff-line-del")
+    expect(markup).toContain('data-patch-section="confirmed"')
+    expect(markup).toContain(expectedHeading)
+  })
+}

@@ -196,7 +196,7 @@ function Composer(props) {
     id: "prompt-input", value, onValueChange: changeValue,
     attachments: files, onAttachmentsChange: changeFiles, renderAttachment: (file, context) => h(Attachment, { file, ...context }),
     accept: "image/png,image/jpeg,image/gif,image/webp", allowAttachmentOnly: true,
-    generating: active, canSubmit: canSubmit && (!active || Boolean(turnId)), sendLabel, busy,
+    generating: active, canSubmit: (canSubmit && (!active || Boolean(turnId))) || (slashCommand && connected && !synchronizing), sendLabel, busy,
     disabled: !connected || synchronizing, error: error || notice || undefined,
     completion, minRows: 2, maxRows: 12, compact: true,
     textareaProps: {
@@ -262,6 +262,44 @@ const RESEND_HINT = "Starts a new turn with this message. Earlier file edits, co
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g
 const pre = (key, text) => h("pre", { key, className: "sigma-tool-pre" }, text)
 
+function patchPreviewBlock(preview) {
+  const requested = Array.isArray(preview.requested) ? preview.requested : []
+  const confirmedFiles = Array.isArray(preview.confirmedFiles) ? preview.confirmedFiles : []
+  const confirmation = preview.confirmation || "unconfirmed"
+  const confirmationLabel = confirmation === "confirmed" ? "Confirmed result · Applied"
+    : confirmation === "failed" ? "Confirmed result · Failed"
+      : confirmation === "running" ? "Applying requested patch…"
+        : "Result unconfirmed"
+
+  return h("div", { className: "sigma-patch-preview", "data-patch-confirmation": confirmation },
+    h("section", { className: "sigma-patch-section", "data-patch-section": "requested" },
+      h("div", { className: "sigma-patch-section-header" },
+        h("span", { className: "sigma-patch-section-title" }, "Requested patch"),
+        h("span", { className: "sigma-patch-section-meta" }, `${requested.length} file${requested.length === 1 ? "" : "s"}`)),
+      requested.length > 0 && requested.map((file, fileIdx) =>
+        h("div", { key: `req-${fileIdx}`, className: "sigma-patch-file" },
+          h("div", { className: "sigma-patch-file-header" },
+            h("span", { className: `sigma-diff-status-pill is-${file.action}` }, file.action),
+            h("code", { className: "sigma-patch-file-path" }, file.moveTo ? `${file.path} → ${file.moveTo}` : file.path),
+            h("span", { className: "sigma-patch-file-stats" },
+              file.additions > 0 && h("span", { className: "sigma-diff-stat-add" }, `+${file.additions}`),
+              file.deletions > 0 && h("span", { className: "sigma-diff-stat-del" }, `-${file.deletions}`))),
+          file.lines?.length > 0 && h("div", { className: "sigma-patch-lines" },
+            ...file.lines.map((line, lineIdx) =>
+              h("div", { key: `line-${lineIdx}`, className: `sigma-diff-line sigma-diff-line-${line.kind || "context"}` },
+                h("span", { className: "sigma-diff-text" }, line.text))))))),
+    h("section", { className: `sigma-patch-section is-${confirmation}`, "data-patch-section": "confirmed" },
+      h("div", { className: "sigma-patch-section-header" },
+        h("span", { className: "sigma-patch-section-title" }, confirmationLabel)),
+      preview.confirmedMessage && h("p", { className: "sigma-patch-confirmed-message" }, preview.confirmedMessage),
+      confirmedFiles.length > 0 && h("ul", { className: "sigma-patch-confirmed-files" },
+        ...confirmedFiles.map((file, idx) =>
+          h("li", { key: `conf-${idx}` },
+            h("span", { className: "sigma-patch-confirmed-kind" }, file.kind),
+            " ",
+            h("code", null, file.destination ? `${file.path} → ${file.destination}` : file.path))))))
+}
+
 function toolBlock(tool) {
   const raw = tool.output ?? tool.result
   const output = raw && raw.replace(ANSI, "")
@@ -270,6 +308,7 @@ function toolBlock(tool) {
     : tool.status === "pending" ? tool.statusLabel
       : exitFailed ? `exit ${tool.exitCode}`
         : tool.status === "error" ? "failed" : null
+  const hasPatchPreview = Boolean(tool.patchPreview)
   return h(Chat.Tool, { key: `tool:${tool.id}`, status: exitFailed ? "error" : tool.status, className: "sigma-tool" },
     h(Chat.ToolHeader, null,
       h("span", { className: "sigma-tool-title" }, tool.title || tool.name),
@@ -277,8 +316,9 @@ function toolBlock(tool) {
       state && h(Chat.ToolStatus, null, state)),
     tool.plan?.length > 0 && h("ol", { className: "sigma-plan" }, ...tool.plan.map((item, index) =>
       h("li", { key: index, "data-status": item.status }, item.step))),
-    tool.input && h(Chat.ToolCall, null, pre("input", tool.input)),
-    (Boolean(output) || tool.images?.length > 0) && h(Chat.ToolResult, null,
+    hasPatchPreview && patchPreviewBlock(tool.patchPreview),
+    !hasPatchPreview && tool.input && h(Chat.ToolCall, null, pre("input", tool.input)),
+    !hasPatchPreview && (Boolean(output) || tool.images?.length > 0) && h(Chat.ToolResult, null,
       output && pre("output", output),
       ...(tool.images || []).map((src, index) => h("img", {
         key: index, src, alt: `${tool.name} result ${index + 1}`, loading: "lazy",
