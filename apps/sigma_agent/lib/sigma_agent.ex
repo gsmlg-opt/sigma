@@ -361,6 +361,14 @@ defmodule Sigma.Agent do
     GenServer.call(pid, {:change_reasoning_effort, effort, persist}, :infinity)
   end
 
+  @doc """
+  Persists a new context window boundary on the existing session while keeping
+  display history intact and resetting the next model-visible message window.
+  """
+  def start_new_context(pid) do
+    GenServer.call(pid, :start_new_context, :infinity)
+  end
+
   def get_policy(pid) do
     GenServer.call(pid, :get_policy)
   end
@@ -1289,6 +1297,50 @@ defmodule Sigma.Agent do
     else
       true -> {:reply, {:error, :session_busy}, state}
       {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call(:start_new_context, _from, state) do
+    if TurnState.active?(state.turn_state) or not is_nil(state.current_turn_task) do
+      {:reply, {:error, :session_busy}, state}
+    else
+      next_window =
+        case state.context_window do
+          %{window: w} when is_integer(w) and w >= 2 -> w + 1
+          _ -> 2
+        end
+
+      window = %{
+        run_id: "new_context_" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)),
+        incarnation: 1,
+        window: next_window
+      }
+
+      persist_result =
+        if state.writer do
+          apply(Sigma.Session.Writer, :append, [state.writer, {:context_window_started, window}])
+        else
+          {:ok, nil}
+        end
+
+      case persist_result do
+        {:ok, _id} ->
+          next_state =
+            %{
+              state
+              | messages: [],
+                context_window: window,
+                context_excluded_message_ids: MapSet.new(),
+                backplane_compacted_message_ids: MapSet.new()
+            }
+            |> invalidate_context(:new_context)
+
+          notify_subscribers(next_state, {:context_window_started, window})
+          {:reply, {:ok, window}, next_state}
+
+        {:error, reason} ->
+          {:reply, {:error, reason}, state}
+      end
     end
   end
 

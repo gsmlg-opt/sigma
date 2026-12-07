@@ -811,6 +811,8 @@ defmodule Sigma.Session.SessionFiles do
     %{}
     |> maybe_put_metadata("cwd", Keyword.get(opts, :rewrite_cwd))
     |> maybe_put_metadata("title", Keyword.get(opts, :title))
+    |> maybe_put_metadata("session_start_source", Keyword.get(opts, :session_start_source))
+    |> maybe_put_metadata("fork_boundary_leaf", Keyword.get(opts, :fork_boundary_leaf))
   end
 
   defp maybe_put_metadata(metadata, _key, nil), do: metadata

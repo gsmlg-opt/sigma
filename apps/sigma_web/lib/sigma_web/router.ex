@@ -18,6 +18,7 @@ defmodule Sigma.Web.Router do
     pipe_through(:api)
 
     get("/capabilities", SkillsController, :capabilities)
+    get("/workspace/files", WorkspaceFilesController, :index)
     get("/skills", SkillsController, :index)
     get("/skills/:id", SkillsController, :show)
     post("/sessions/:session_id/skill-invocations", SkillsController, :create_invocation)

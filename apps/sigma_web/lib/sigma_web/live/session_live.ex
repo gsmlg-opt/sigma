@@ -15,6 +15,7 @@ defmodule Sigma.Web.SessionLive do
   alias Sigma.Session.Skills.Facade
   alias Sigma.Web.ImageAttachments
   alias Sigma.Web.Session.TerminalBinding
+  alias Sigma.Web.SessionCommandComponents
   alias Sigma.Web.SessionComposerEffort
   alias Sigma.Web.SessionDiffComponents
   alias Sigma.Web.SessionObservability
@@ -214,6 +215,7 @@ defmodule Sigma.Web.SessionLive do
           )
 
         initial_messages = snapshot.messages
+        resume_source = session_resume_source(snapshot, session_meta)
 
         terminal_capability = TerminalBinding.capability()
 
@@ -233,6 +235,7 @@ defmodule Sigma.Web.SessionLive do
                  messages: initial_messages,
                  context_messages: snapshot.context_messages,
                  context_window: snapshot.context_window,
+                 resume_source: resume_source,
                  cwd: effective_cwd,
                  transcript_path: storage_path,
                  log_session_id: log_session_id,
@@ -1351,6 +1354,47 @@ defmodule Sigma.Web.SessionLive do
         effective_cwd={@effective_cwd}
       />
 
+      <SessionCommandComponents.status_drawer
+        open?={@status_drawer_open}
+        provider_id={@active_provider_id}
+        model_id={@current_model}
+        model_unavailable={@model_unavailable}
+        effort_setting={@effort_setting}
+        context_token_count={@context_token_count}
+        context_limit={@context_limit}
+        context_window={@context_window}
+        context_trace={@context_trace}
+        context_diagnostics={@context_diagnostics}
+        mcp_server_ids={@mcp_server_ids}
+        plugin_count={@status_plugin_count}
+        workdir={@workdir}
+        effective_cwd={@effective_cwd}
+        diff_summary={@diff_summary}
+        subagents={@subagents}
+        subagents_available={@subagents_available}
+        session_id={@session_id}
+      />
+
+      <SessionCommandComponents.ps_drawer
+        open?={@ps_drawer_open}
+        terminal_catalog={terminal_catalog_view(assigns)}
+        subagents={@subagents}
+        subagents_available={@subagents_available}
+      />
+
+      <SessionCommandComponents.model_picker_modal
+        open?={@model_picker_open}
+        model_options={@model_options}
+        current_model_value={@current_model_value}
+        disabled?={not @session_ready or @turn_in_flight}
+      />
+
+      <SessionCommandComponents.effort_picker_modal
+        open?={@effort_picker_open}
+        effort_setting={@effort_setting}
+        disabled?={not @session_ready or @turn_in_flight or @model_unavailable}
+      />
+
       <.live_component
         :if={@show_logs}
         module={Sigma.Web.LogDrawerLive}
@@ -1632,6 +1676,8 @@ defmodule Sigma.Web.SessionLive do
       remoteSources: Facade.remote_sources(),
       remoteSkillsUrl:
         "/api/v1/skills?repositoryId=#{socket.assigns.encoded_repository}&view=remote",
+      workspaceFilesUrl:
+        "/api/v1/workspace/files?repositoryId=#{socket.assigns.encoded_repository}&sessionId=#{URI.encode_www_form(socket.assigns.session_id)}",
       draftKey:
         "sigma:composer-draft:/repository/#{socket.assigns.encoded_repository}/sessions/#{socket.assigns.session_id}"
     }
@@ -3251,7 +3297,9 @@ defmodule Sigma.Web.SessionLive do
         expected_source_revision: pending.expected_source_revision,
         expected_source_leaf: pending.expected_source_leaf,
         recovery: pending[:recovery] == true,
-        title: title
+        title: title,
+        session_start_source: "fork",
+        fork_boundary_leaf: pending.expected_source_leaf
       ]
 
       case fork_with_new_id(socket, pending.source_session_id, pending.message_id, opts) do
@@ -3633,6 +3681,67 @@ defmodule Sigma.Web.SessionLive do
   end
 
   def handle_event("review_open_finding_file", _params, socket), do: {:noreply, socket}
+
+  def handle_event("close_command_overlays", _params, socket) do
+    {:noreply, close_command_overlays(socket)}
+  end
+
+  def handle_event("command_drawer_keydown", %{"key" => "Escape"}, socket) do
+    {:noreply, close_command_overlays(socket)}
+  end
+
+  def handle_event("command_drawer_keydown", _params, socket), do: {:noreply, socket}
+
+  def handle_event("command_select_model", %{"model" => selected}, socket) do
+    cond do
+      not session_ready?(socket) ->
+        {:noreply, put_flash(socket, :info, "Session is still loading.")}
+
+      socket.assigns.turn_in_flight ->
+        {:noreply,
+         put_flash(socket, :error, "Wait for the current turn to finish before switching models.")}
+
+      true ->
+        case change_composer_setting("model", selected, socket) do
+          {:ok, socket} ->
+            {:noreply,
+             socket
+             |> refresh_composer_settings()
+             |> assign(:model_picker_open, false)
+             |> put_flash(:info, "Model updated.")}
+
+          {:error, message} ->
+            {:noreply, put_flash(socket, :error, message)}
+        end
+    end
+  end
+
+  def handle_event("command_select_effort", %{"effort" => selected}, socket) do
+    cond do
+      socket.assigns.model_unavailable ->
+        {:noreply, put_flash(socket, :error, "Choose a configured model before changing effort.")}
+
+      not session_ready?(socket) ->
+        {:noreply, put_flash(socket, :info, "Session is still loading.")}
+
+      socket.assigns.turn_in_flight ->
+        {:noreply,
+         put_flash(socket, :error, "Wait for the current turn to finish before changing effort.")}
+
+      true ->
+        case change_composer_setting("effort", selected, socket) do
+          {:ok, socket} ->
+            {:noreply,
+             socket
+             |> refresh_composer_settings()
+             |> assign(:effort_picker_open, false)
+             |> put_flash(:info, "Reasoning effort updated.")}
+
+          {:error, message} ->
+            {:noreply, put_flash(socket, :error, message)}
+        end
+    end
+  end
 
   @impl true
   def handle_event(
@@ -4377,16 +4486,43 @@ defmodule Sigma.Web.SessionLive do
   defp composer_delivery(%{"intent" => _}), do: {:error, :invalid_delivery}
   defp composer_delivery(_params), do: {:ok, {"prompt.submit", %{}}}
 
+  @command_prefixes ~w(/diff /review /status /ps /model /effort /compact /fork /clear /new-context)
+
   defp dispatch_ui_command(prompt, images, socket) when is_binary(prompt) do
     trimmed = String.trim(prompt)
 
     cond do
-      (trimmed == "/diff" or trimmed == "/review" or String.starts_with?(trimmed, "/review ")) and
-          images != [] ->
+      command_match?(trimmed) and images != [] ->
         {:rejected, put_flash(socket, :error, "Images cannot be combined with slash commands.")}
 
       trimmed == "/diff" ->
         {:handled, open_workspace_diff_drawer(socket)}
+
+      trimmed == "/status" ->
+        {:handled, open_status_drawer(socket)}
+
+      trimmed == "/ps" ->
+        {:handled, open_ps_drawer(socket)}
+
+      trimmed == "/model" ->
+        {:handled, socket |> close_command_overlays() |> assign(:model_picker_open, true)}
+
+      trimmed == "/effort" ->
+        {:handled, socket |> close_command_overlays() |> assign(:effort_picker_open, true)}
+
+      trimmed == "/compact" ->
+        {:noreply, next_socket} = handle_event("compact_session", %{}, socket)
+        {:handled, next_socket}
+
+      trimmed == "/fork" ->
+        {:noreply, next_socket} = handle_event("fork_session", %{}, socket)
+        {:handled, next_socket}
+
+      trimmed == "/clear" ->
+        handle_clear_command(socket)
+
+      trimmed == "/new-context" ->
+        handle_new_context_command(socket)
 
       trimmed == "/review" or String.starts_with?(trimmed, "/review ") ->
         case CodeReview.parse_command(trimmed) do
@@ -4406,6 +4542,146 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp dispatch_ui_command(_prompt, _images, _socket), do: :passthrough
+
+  defp command_match?(trimmed) do
+    trimmed in @command_prefixes or String.starts_with?(trimmed, "/review ")
+  end
+
+  defp close_command_overlays(socket) do
+    socket
+    |> assign(:status_drawer_open, false)
+    |> assign(:ps_drawer_open, false)
+    |> assign(:model_picker_open, false)
+    |> assign(:effort_picker_open, false)
+  end
+
+  defp open_status_drawer(socket) do
+    plugin_count =
+      try do
+        length(PluginInventory.skills().skills)
+      rescue
+        _ -> 0
+      end
+
+    socket
+    |> close_command_overlays()
+    |> assign(:status_drawer_open, true)
+    |> assign(:status_plugin_count, plugin_count)
+    |> refresh_workspace_diff_summary()
+  end
+
+  defp open_ps_drawer(socket) do
+    socket
+    |> close_command_overlays()
+    |> assign(:ps_drawer_open, true)
+  end
+
+  defp handle_clear_command(socket) do
+    cond do
+      socket.assigns.turn_in_flight or socket.assigns.pending_compaction ->
+        {:rejected,
+         put_flash(
+           socket,
+           :error,
+           "Wait for the active operation to finish before starting a cleared session."
+         )}
+
+      true ->
+        old_meta = read_session_meta(socket.assigns.meta_path)
+        new_id = "clear_" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))
+
+        new_meta =
+          old_meta
+          |> Map.take([
+            "cwd",
+            "branch",
+            "worktree",
+            "worktree_origin",
+            "provider_id",
+            "model_id",
+            "mcp_server_ids",
+            "context_limit"
+          ])
+          |> Map.put("cwd", socket.assigns.effective_cwd)
+          |> Map.put("session_start_source", "clear")
+
+        case SessionFiles.create(
+               socket.assigns.sessions_dir,
+               new_id,
+               new_meta,
+               socket.assigns.effective_cwd
+             ) do
+          :ok ->
+            {:handled,
+             push_navigate(socket,
+               to: ~p"/repository/#{socket.assigns.encoded_repository}/sessions/#{new_id}"
+             )}
+
+          {:error, reason} ->
+            {:rejected,
+             put_flash(socket, :error, "Could not create cleared session: #{inspect(reason)}")}
+        end
+    end
+  end
+
+  defp handle_new_context_command(socket) do
+    cond do
+      not session_ready?(socket) or not is_pid(socket.assigns.agent) ->
+        {:rejected, put_flash(socket, :info, "Session is still loading or unavailable.")}
+
+      socket.assigns.turn_in_flight or socket.assigns.pending_compaction ->
+        {:rejected,
+         put_flash(
+           socket,
+           :error,
+           "Wait for the active operation to finish before starting a new context window."
+         )}
+
+      true ->
+        case Sigma.Agent.start_new_context(socket.assigns.agent) do
+          {:ok, window} ->
+            {:handled,
+             socket
+             |> assign(:context_window, window)
+             |> assign(:context_token_count, nil)
+             |> put_flash(
+               :info,
+               "Started new context window (##{window.window}). Display history is preserved."
+             )}
+
+          {:error, :session_busy} ->
+            {:rejected,
+             put_flash(
+               socket,
+               :error,
+               "Wait for the active operation to finish before starting a new context window."
+             )}
+
+          {:error, reason} ->
+            {:rejected,
+             put_flash(socket, :error, "Could not start new context window: #{inspect(reason)}")}
+        end
+    end
+  end
+
+  defp session_resume_source(snapshot, session_meta) do
+    case session_meta["session_start_source"] do
+      "clear" when snapshot.messages == [] ->
+        :clear
+
+      "fork" ->
+        boundary_leaf = session_meta["fork_boundary_leaf"]
+
+        if is_nil(boundary_leaf) or snapshot.active_leaf_id == boundary_leaf do
+          :fork
+        else
+          :resume
+        end
+
+      _ ->
+        if snapshot.messages == [], do: :startup, else: :resume
+    end
+  end
 
   defp open_review_drawer(socket) do
     cwd = socket.assigns.effective_cwd
@@ -4787,6 +5063,11 @@ defmodule Sigma.Web.SessionLive do
   def handle_info({:context_limit_changed, _limit}, socket) do
     agent = socket.assigns.agent
     {:noreply, start_async(socket, :agent_status, fn -> Sigma.Agent.status(agent) end)}
+  end
+
+  @impl true
+  def handle_info({:context_window_started, window}, socket) do
+    {:noreply, assign(socket, context_window: window, context_token_count: nil)}
   end
 
   @impl true
@@ -6017,6 +6298,11 @@ defmodule Sigma.Web.SessionLive do
       "custom_scope" => "uncommitted",
       "instructions" => ""
     })
+    |> assign(:status_drawer_open, false)
+    |> assign(:status_plugin_count, 0)
+    |> assign(:ps_drawer_open, false)
+    |> assign(:model_picker_open, false)
+    |> assign(:effort_picker_open, false)
     |> assign(:encoded_repository, encoded_repository)
     |> assign(:sessions_dir, sessions_dir)
     |> assign(:agent, nil)
@@ -6524,6 +6810,34 @@ defmodule Sigma.Web.SessionLive do
         value: "/review",
         label: "/review",
         description: "Start a standalone read-only code review"
+      },
+      %{
+        value: "/status",
+        label: "/status",
+        description: "Inspect model, effort, context budget, rules, and connections"
+      },
+      %{
+        value: "/ps",
+        label: "/ps",
+        description: "Inspect background terminals, Code Mode, and subagents"
+      },
+      %{value: "/model", label: "/model", description: "Select active model"},
+      %{
+        value: "/effort",
+        label: "/effort",
+        description: "Select reasoning effort (Sigma shortcut)"
+      },
+      %{value: "/compact", label: "/compact", description: "Compact conversation context"},
+      %{value: "/fork", label: "/fork", description: "Fork session from the current branch"},
+      %{
+        value: "/clear",
+        label: "/clear",
+        description: "Start a fresh empty session in this workspace"
+      },
+      %{
+        value: "/new-context",
+        label: "/new-context",
+        description: "Start a new model context window in this session (Sigma)"
       },
       %{value: "/init", label: "/init", description: "Create or update AGENTS.md"},
       %{

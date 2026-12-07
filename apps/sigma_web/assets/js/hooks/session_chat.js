@@ -6,6 +6,7 @@ import { Button } from "@duskmoon-dev/components/button"
 import { Typography } from "@duskmoon-dev/components/typography"
 import { createDuskmoonReactChat, useChatSubmission } from "duskmoon_phoenix/react-chat"
 import { encodeImageFiles, validateImageFiles } from "../chat_attachments.js"
+import { extractFileQuery, formatFileCompletionItems, insertFileCandidate } from "../file_completion.js"
 import { filterSkillCandidates, insertSkillCandidate, searchableRemoteSources, skillCandidateId } from "../skill_completion.js"
 
 const h = React.createElement
@@ -100,6 +101,7 @@ function Composer(props) {
   const [value, setValue] = useState("")
   const [files, setFiles] = useState([])
   const [remote, setRemote] = useState([])
+  const [workspaceFiles, setWorkspaceFiles] = useState([])
   const [error, setError] = useState("")
   const [queuedTurn, setQueuedTurn] = useState(null)
   const turnId = active ? props.runtime.turnId : null
@@ -162,23 +164,55 @@ function Composer(props) {
     }, 200)
     return () => { clearTimeout(timer); controller.abort() }
   }, [skillQuery, metadata.remoteSkillsUrl, metadata.remoteSources])
+  const fileToken = extractFileQuery(value)
+  const fileQuery = fileToken ? fileToken.query : null
+  useEffect(() => {
+    setWorkspaceFiles([])
+    if (fileQuery === null || !metadata.workspaceFilesUrl) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const url = new URL(metadata.workspaceFilesUrl, window.location.origin)
+        url.searchParams.set("q", fileQuery)
+        url.searchParams.set("limit", "30")
+        const response = await fetch(url, { signal: controller.signal, headers: { accept: "application/json" } })
+        if (!response.ok) return
+        const body = await response.json()
+        if (!controller.signal.aborted) {
+          setWorkspaceFiles(formatFileCompletionItems(body.items || []))
+        }
+      } catch (err) {
+        if (err.name !== "AbortError") setWorkspaceFiles([])
+      }
+    }, 100)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [fileQuery, metadata.workspaceFilesUrl])
+
   const commands = metadata.commands || []
-  const candidates = skillQuery !== null
-    ? filterSkillCandidates([...commands, ...remote], value)
-    : value.startsWith("/") && !/\s/.test(value)
-      ? commands.filter((command) => command.value?.toLowerCase().startsWith(value.toLowerCase())) : []
+  const candidates = fileQuery !== null
+    ? workspaceFiles
+    : skillQuery !== null
+      ? filterSkillCandidates([...commands, ...remote], value)
+      : value.startsWith("/") && !/\s/.test(value)
+        ? commands.filter((command) => command.value?.toLowerCase().startsWith(value.toLowerCase())) : []
   const candidatesById = new Map(candidates.map((candidate) => [
-    candidate.kind === "skill" ? skillCandidateId(candidate) : candidate.value, candidate
+    candidate.kind === "file" ? candidate.id : candidate.kind === "skill" ? skillCandidateId(candidate) : candidate.value, candidate
   ]))
   const completion = candidatesById.size ? {
     items: Array.from(candidatesById, ([id, candidate]) => ({
       id, label: candidate.label || candidate.name || candidate.value,
-      description: [candidate.description, candidate.source].filter(Boolean).join(" · ")
+      description: candidate.kind === "file"
+        ? candidate.description
+        : [candidate.description, candidate.source].filter(Boolean).join(" · ")
     })),
     onSelect: (item) => {
       const candidate = candidatesById.get(item.id)
       if (!candidate) return
-      changeValue(skillQuery !== null ? insertSkillCandidate(value, candidate) : `${candidate.value} `)
+      if (candidate.kind === "file") {
+        changeValue(insertFileCandidate(value, candidate))
+      } else {
+        changeValue(skillQuery !== null ? insertSkillCandidate(value, candidate) : `${candidate.value} `)
+      }
     }
   } : undefined
 

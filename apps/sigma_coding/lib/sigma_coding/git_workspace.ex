@@ -267,6 +267,78 @@ defmodule Sigma.Coding.GitWorkspace do
   end
 
   @doc """
+  Fuzzy-searches tracked and unignored files in `cwd` (or bounded walk fallback
+  for non-Git directories), preserving spaces and Unicode in relative paths.
+  """
+  @spec search_files(String.t(), String.t(), keyword()) ::
+          {:ok, %{items: [map()], truncated: boolean(), source: :git | :walk, cwd: String.t()}}
+          | {:error, term()}
+  def search_files(cwd, query, opts \\ []) when is_binary(cwd) and is_binary(query) do
+    limit = Keyword.get(opts, :limit, 30)
+
+    with {:ok, %{files: files, truncated: truncated, source: source}} <- list_files(cwd, opts) do
+      needle = query |> String.trim() |> String.downcase()
+
+      matched =
+        if needle == "" do
+          files |> Enum.take(limit)
+        else
+          files
+          |> Enum.reduce([], fn path, acc ->
+            case fuzzy_score(path, needle) do
+              nil -> acc
+              score -> [{score, path} | acc]
+            end
+          end)
+          |> Enum.sort_by(fn {score, path} -> {score, byte_size(path), path} end)
+          |> Enum.take(limit)
+          |> Enum.map(&elem(&1, 1))
+        end
+
+      items =
+        Enum.map(matched, fn path ->
+          dir =
+            case Path.dirname(path) do
+              "." -> ""
+              other -> other
+            end
+
+          %{
+            "path" => path,
+            "name" => Path.basename(path),
+            "dir" => dir
+          }
+        end)
+
+      {:ok, %{items: items, truncated: truncated, source: source, cwd: Path.expand(cwd)}}
+    end
+  end
+
+  defp fuzzy_score(path, needle) do
+    down_path = String.downcase(path)
+    down_name = path |> Path.basename() |> String.downcase()
+
+    cond do
+      down_name == needle -> 0
+      String.starts_with?(down_name, needle) -> 1
+      String.contains?(down_name, needle) -> 2
+      String.starts_with?(down_path, needle) -> 3
+      String.contains?(down_path, needle) -> 4
+      subsequence_match?(down_path, needle) -> 5
+      true -> nil
+    end
+  end
+
+  defp subsequence_match?(haystack, needle) do
+    do_subseq(String.graphemes(haystack), String.graphemes(needle))
+  end
+
+  defp do_subseq(_hay, []), do: true
+  defp do_subseq([], _need), do: false
+  defp do_subseq([h | ht], [n | nt]) when h == n, do: do_subseq(ht, nt)
+  defp do_subseq([_ | ht], needle), do: do_subseq(ht, needle)
+
+  @doc """
   Returns read-only Git worktree and upstream status for `cwd`.
   """
   @spec worktree_status(String.t(), keyword()) :: {:ok, map()}
@@ -574,7 +646,9 @@ defmodule Sigma.Coding.GitWorkspace do
                      "diff",
                      "--name-only",
                      "#{merge_base_sha}..HEAD"
-                   ], timeout_ms: timeout_ms) do
+                   ],
+                   timeout_ms: timeout_ms
+                 ) do
               {:ok, out, 0} -> {out, 0}
               _ -> {"", 1}
             end
