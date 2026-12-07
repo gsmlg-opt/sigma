@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""
+Sigma CI thin client for the samgita_protocol 1.0 `/app-server` WebSocket endpoint.
+
+- Negotiates `sessions.v1` and `streaming.v1` over `ws://` or `wss://` with
+  `Authorization: Bearer <SIGMA_PROTOCOL_TOKEN>`.
+- Starts a thread (`thread/start`) for a registered repository or resumes an
+  existing one (`thread/resume`), then submits one turn (`turn/start`).
+- Streams JSONL records to stdout and human-readable diagnostics to stderr.
+- Accepts only `turn/completed` matching this run's `thread_id` and `turn_id`.
+- On mid-run disconnect, preserves `command_id` and last consumed stream cursor,
+  reconnects via `thread/resume` + `stream/resume`, and never launches a second turn.
+- On `replay_gap` (e.g. server restart), inspects the known session via
+  `thread/read` and exits `3` (`unknown`) when terminal evidence is insufficient.
+
+Exit codes:
+  0  - completed (`turn/completed` with status `completed`)
+  1  - failed (`turn/completed` with status `failed`, or definite pre-turn error)
+  2  - interrupted (`turn/completed` with status `interrupted`)
+  3  - unknown (cannot confirm terminal state, replay gap, timeout, or reconnect failure)
+  64 - invalid CLI arguments
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import secrets
+import socket
+import ssl
+import struct
+import sys
+import time
+import urllib.parse
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+EXIT_COMPLETED = 0
+EXIT_FAILED = 1
+EXIT_INTERRUPTED = 2
+EXIT_UNKNOWN = 3
+EXIT_USAGE = 64
+
+REQUIRED_CAPABILITIES = ["sessions.v1", "streaming.v1"]
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class TransportError(Exception):
+    """Raised when the WebSocket transport fails or disconnects."""
+
+
+class HandshakeError(Exception):
+    """Raised when the HTTP WebSocket upgrade is rejected (e.g. 401/404)."""
+
+    def __init__(self, status_code: int, status_line: str) -> None:
+        super().__init__(f"WebSocket upgrade rejected: {status_line}")
+        self.status_code = status_code
+        self.status_line = status_line
+
+
+class ProtocolError(Exception):
+    """Raised on a JSON-RPC error response from `/app-server`."""
+
+    def __init__(self, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
+class MinimalWebSocket:
+    """Zero-dependency RFC 6455 text WebSocket client over Python stdlib sockets."""
+
+    def __init__(self, url: str, token: str, connect_timeout: float = 15.0) -> None:
+        self.url = url
+        self.token = token
+        self.connect_timeout = connect_timeout
+        self.sock: Optional[socket.socket] = None
+        self._buf = bytearray()
+
+    def connect(self) -> None:
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("ws", "wss"):
+            raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+        if not parsed.hostname:
+            raise ValueError("URL must include a hostname")
+
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw_sock = socket.create_connection((host, port), timeout=self.connect_timeout)
+        if parsed.scheme == "wss":
+            ctx = ssl.create_default_context()
+            raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        self.sock = raw_sock
+        self._buf.clear()
+
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        host_header = f"{host}:{port}" if parsed.port else host
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Authorization: Bearer {self.token}\r\n"
+            f"\r\n"
+        )
+        self._sendall(req.encode("utf-8"))
+
+        header_blob = self._read_until(b"\r\n\r\n", limit=65536)
+        lines = header_blob.decode("latin-1").split("\r\n")
+        status_line = lines[0] if lines else ""
+        parts = status_line.split(" ", 2)
+        status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if status_code != 101:
+            self.close()
+            raise HandshakeError(status_code, status_line)
+
+        headers: Dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        if headers.get("sec-websocket-accept") != expected_accept:
+            self.close()
+            raise TransportError("Invalid Sec-WebSocket-Accept header")
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self._send_frame(0x8, b"")
+            except Exception:
+                pass
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout: float) -> Optional[str]:
+        """Receives one complete text message, or returns None on timeout."""
+        if self.sock is None:
+            raise TransportError("Socket is not connected")
+
+        deadline = time.monotonic() + timeout
+        fragments: List[bytes] = []
+        in_fragmented = False
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+
+            opcode, fin, payload = self._read_frame(remaining)
+            if opcode == 0x9:  # Ping -> reply Pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong -> ignore
+                continue
+            if opcode == 0x8:  # Close
+                try:
+                    self._send_frame(0x8, payload[:2])
+                except Exception:
+                    pass
+                self.close()
+                raise TransportError("WebSocket closed by server")
+            if opcode == 0x1:  # Text frame
+                if fin and not in_fragmented:
+                    return payload.decode("utf-8")
+                in_fragmented = True
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+            elif opcode == 0x0 and in_fragmented:  # Continuation
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+            else:
+                raise TransportError(f"Unexpected WebSocket opcode: {opcode}")
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.sock is None:
+            raise TransportError("Socket is not connected")
+        mask_key = secrets.token_bytes(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sendall(bytes(header) + masked)
+
+    def _sendall(self, data: bytes) -> None:
+        assert self.sock is not None
+        try:
+            self.sock.sendall(data)
+        except OSError as exc:
+            raise TransportError(f"Send failed: {exc}") from exc
+
+    def _read_exact(self, n: int, timeout: float) -> bytes:
+        assert self.sock is not None
+        deadline = time.monotonic() + timeout
+        while len(self._buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("Timed out reading frame")
+            self.sock.settimeout(remaining)
+            try:
+                chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout:
+                raise
+            except OSError as exc:
+                raise TransportError(f"Receive failed: {exc}") from exc
+            if not chunk:
+                raise TransportError("Connection closed (EOF)")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _read_until(self, marker: bytes, limit: int) -> bytes:
+        assert self.sock is not None
+        while True:
+            idx = self._buf.find(marker)
+            if idx != -1:
+                end = idx + len(marker)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if len(self._buf) > limit:
+                raise TransportError("HTTP handshake response exceeded limit")
+            self.sock.settimeout(self.connect_timeout)
+            try:
+                chunk = self.sock.recv(4096)
+            except OSError as exc:
+                raise TransportError(f"Handshake read failed: {exc}") from exc
+            if not chunk:
+                raise TransportError("Connection closed during handshake")
+            self._buf.extend(chunk)
+
+    def _read_frame(self, timeout: float) -> Tuple[int, bool, bytes]:
+        try:
+            b0, b1 = self._read_exact(2, timeout)
+        except socket.timeout:
+            return (0xA, True, b"")  # Caller loop re-checks deadline
+        body_timeout = max(timeout, 5.0)
+        try:
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2, body_timeout))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8, body_timeout))[0]
+            mask_key = self._read_exact(4, body_timeout) if masked else None
+            payload = self._read_exact(length, body_timeout) if length else b""
+        except socket.timeout as exc:
+            raise TransportError("Timed out reading WebSocket frame body") from exc
+        if mask_key is not None:
+            payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        return opcode, fin, payload
+
+
+def emit(record: Dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"[sigma-ci-run] {msg}\n")
+    sys.stderr.flush()
+
+
+class AppServerClient:
+    def __init__(self, url: str, token: str, request_timeout: float = 30.0) -> None:
+        self.url = url
+        self.token = token
+        self.request_timeout = request_timeout
+        self.ws: Optional[MinimalWebSocket] = None
+        self.generation = 0
+        self.seq = 0
+        self.connection_id: Optional[str] = None
+        self.negotiated: List[str] = []
+        self.buffered_notifications: List[Dict[str, Any]] = []
+
+    def connect_and_initialize(self) -> Dict[str, Any]:
+        self.close()
+        self.generation += 1
+        self.seq = 0
+        ws = MinimalWebSocket(self.url, self.token, connect_timeout=self.request_timeout)
+        ws.connect()
+        self.ws = ws
+        result = self.request(
+            "connection/initialize",
+            {
+                "versions": ["1.0"],
+                "capabilities": list(REQUIRED_CAPABILITIES),
+                "required_capabilities": list(REQUIRED_CAPABILITIES),
+            },
+        )
+        self.connection_id = result.get("connection_id")
+        self.negotiated = result.get("capabilities", [])
+        return result
+
+    def close(self) -> None:
+        if self.ws is not None:
+            self.ws.close()
+            self.ws = None
+
+    def request(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        *,
+        command_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if self.ws is None:
+            raise TransportError("Not connected")
+        self.seq += 1
+        req_id = f"{self.generation}:{self.seq}"
+        envelope: Dict[str, Any] = {
+            "schema_version": "1.0",
+            "type": "request",
+            "id": req_id,
+            "correlation_id": req_id,
+            "method": method,
+            "params": params,
+        }
+        if command_id is not None:
+            envelope["command_id"] = command_id
+
+        self.ws.send_text(json.dumps(envelope, separators=(",", ":")))
+        deadline = time.monotonic() + (timeout or self.request_timeout)
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TransportError(f"Request {method} timed out")
+            raw = self.ws.recv_text(remaining)
+            if raw is None:
+                continue
+            msg = json.loads(raw)
+            msg_type = msg.get("type")
+            if msg_type == "notification":
+                self.buffered_notifications.append(msg)
+                continue
+            if msg_type == "response" and msg.get("id") == req_id:
+                if "error" in msg:
+                    err = msg["error"]
+                    raise ProtocolError(
+                        err.get("code", "error"),
+                        err.get("message", ""),
+                        err.get("details"),
+                    )
+                return msg.get("result", {})
+
+    def recv_notification(self, timeout: float) -> Optional[Dict[str, Any]]:
+        if self.buffered_notifications:
+            return self.buffered_notifications.pop(0)
+        if self.ws is None:
+            raise TransportError("Not connected")
+        raw = self.ws.recv_text(timeout)
+        if raw is None:
+            return None
+        msg = json.loads(raw)
+        if msg.get("type") == "notification":
+            return msg
+        return None
+
+
+def is_matching_turn_completed(
+    msg: Dict[str, Any], thread_id: str, turn_id: str
+) -> Optional[str]:
+    if msg.get("method") != "turn/completed":
+        return None
+    params = msg.get("params") or {}
+    if params.get("thread_id") == thread_id and params.get("turn_id") == turn_id:
+        return params.get("status")
+    return None
+
+
+def outcome_exit_code(status: str) -> Tuple[str, int]:
+    if status == "completed":
+        return ("completed", EXIT_COMPLETED)
+    if status == "failed":
+        return ("failed", EXIT_FAILED)
+    if status == "interrupted":
+        return ("interrupted", EXIT_INTERRUPTED)
+    return ("unknown", EXIT_UNKNOWN)
+
+
+def process_notification(
+    msg: Dict[str, Any],
+    *,
+    thread_id: str,
+    turn_id: str,
+    last_cursor: int,
+) -> Tuple[int, Optional[str]]:
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    stream_id = msg.get("stream_id")
+    cursor = msg.get("cursor")
+
+    # Ignore events from unrelated threads or turns.
+    if params.get("thread_id") and params.get("thread_id") != thread_id:
+        return last_cursor, None
+    if params.get("turn_id") and params.get("turn_id") != turn_id:
+        return last_cursor, None
+    if stream_id is not None and stream_id != turn_id:
+        return last_cursor, None
+
+    if isinstance(cursor, int):
+        if cursor <= last_cursor:
+            return last_cursor, None
+
+    emit(
+        {
+            "type": "notification",
+            "method": method,
+            "stream_id": stream_id,
+            "cursor": cursor,
+            "params": params,
+        }
+    )
+
+    if isinstance(cursor, int) and cursor > last_cursor:
+        last_cursor = cursor
+
+    return last_cursor, is_matching_turn_completed(msg, thread_id, turn_id)
+
+
+def finish(
+    *,
+    outcome: str,
+    exit_code: int,
+    thread_id: Optional[str],
+    turn_id: Optional[str],
+    command_id: str,
+    last_cursor: int,
+    reason: Optional[str] = None,
+    thread_snapshot: Optional[Dict[str, Any]] = None,
+) -> int:
+    payload: Dict[str, Any] = {
+        "type": "result",
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "command_id": command_id,
+        "last_cursor": last_cursor,
+    }
+    if reason:
+        payload["reason"] = reason
+    if thread_snapshot is not None:
+        payload["thread_snapshot"] = thread_snapshot
+    emit(payload)
+    return exit_code
+
+
+def replay_stream(
+    client: AppServerClient,
+    *,
+    thread_id: str,
+    turn_id: str,
+    last_cursor: int,
+) -> Tuple[int, Optional[str]]:
+    """Pages `stream/resume` from `last_cursor` until caught up or terminal."""
+    while True:
+        res = client.request(
+            "stream/resume",
+            {"stream_id": turn_id, "cursor": last_cursor},
+        )
+        events = res.get("events") or []
+        if not events:
+            return last_cursor, None
+        progressed = False
+        for ev in events:
+            prev = last_cursor
+            last_cursor, status = process_notification(
+                ev, thread_id=thread_id, turn_id=turn_id, last_cursor=last_cursor
+            )
+            if last_cursor > prev:
+                progressed = True
+            if status is not None:
+                return last_cursor, status
+        if not progressed or len(events) < 128:
+            return last_cursor, None
+
+
+def inspect_thread_safely(client: AppServerClient, thread_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        res = client.request("thread/read", {"thread_id": thread_id})
+        return res.get("thread")
+    except Exception as exc:
+        log(f"thread/read failed during reconciliation: {exc}")
+        return None
+
+
+def read_prompt(args: argparse.Namespace) -> str:
+    if args.prompt is not None:
+        if args.prompt == "-":
+            return sys.stdin.read()
+        return args.prompt
+    if args.prompt_file is not None:
+        with open(args.prompt_file, "r", encoding="utf-8") as fh:
+            return fh.read()
+    raise ValueError("One of --prompt or --prompt-file is required")
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="sigma-ci-run",
+        description="Run a single Sigma turn via samgita_protocol 1.0 /app-server and stream JSONL.",
+    )
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("SIGMA_APP_SERVER_URL", "ws://127.0.0.1:4580/app-server"),
+        help="WebSocket URL of Sigma /app-server (default: ws://127.0.0.1:4580/app-server)",
+    )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("SIGMA_PROTOCOL_TOKEN"),
+        help="Bearer token (defaults to $SIGMA_PROTOCOL_TOKEN)",
+    )
+    parser.add_argument(
+        "--repository",
+        help="Absolute path of a repository registered in Sigma (used with thread/start)",
+    )
+    parser.add_argument(
+        "--thread-id",
+        help="Existing thread_id to resume with thread/resume instead of starting a new thread",
+    )
+    parser.add_argument("--title", help="Optional title when starting a new thread")
+    parser.add_argument("--provider-id", help="Optional provider_id override for thread/start")
+    parser.add_argument("--model-id", help="Optional model_id override for thread/start")
+    parser.add_argument("--prompt", help="Prompt text, or '-' to read from stdin")
+    parser.add_argument("--prompt-file", help="Path to a UTF-8 file containing the prompt")
+    parser.add_argument(
+        "--command-id",
+        default=f"ci-{uuid.uuid4().hex}",
+        help="Stable base command_id for idempotent requests",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Overall run timeout in seconds (default: 300)",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=30.0,
+        help="Per-RPC request timeout in seconds (default: 30)",
+    )
+    parser.add_argument(
+        "--reconnect-attempts",
+        type=int,
+        default=5,
+        help="Maximum reconnect attempts after transport disconnect (default: 5)",
+    )
+    parser.add_argument(
+        "--reconnect-delay",
+        type=float,
+        default=0.25,
+        help="Base delay in seconds between reconnect attempts (default: 0.25)",
+    )
+    return parser.parse_args(argv)
+
+
+def run(argv: List[str]) -> int:
+    try:
+        args = parse_args(argv)
+        if not args.token:
+            log("Missing --token or SIGMA_PROTOCOL_TOKEN")
+            return EXIT_USAGE
+        if not args.thread_id and not args.repository:
+            log("Either --repository (for thread/start) or --thread-id (for thread/resume) is required")
+            return EXIT_USAGE
+        prompt = read_prompt(args)
+        if not prompt.strip():
+            log("Prompt must not be empty")
+            return EXIT_USAGE
+    except (SystemExit, ValueError) as exc:
+        if isinstance(exc, SystemExit):
+            return EXIT_USAGE if exc.code != 0 else 0
+        log(str(exc))
+        return EXIT_USAGE
+
+    base_cmd_id: str = args.command_id
+    thread_cmd_id = f"{base_cmd_id}-thread"
+    turn_cmd_id = f"{base_cmd_id}-turn"
+
+    thread_id: Optional[str] = args.thread_id
+    turn_id: Optional[str] = None
+    last_cursor = 0
+    initial_message_count: Optional[int] = None
+    turn_sent = False
+    deadline = time.monotonic() + args.timeout
+
+    client = AppServerClient(args.url, args.token, request_timeout=args.request_timeout)
+
+    def ensure_connected() -> None:
+        init_res = client.connect_and_initialize()
+        emit(
+            {
+                "type": "connected",
+                "connection_id": init_res.get("connection_id"),
+                "capabilities": init_res.get("capabilities", []),
+            }
+        )
+
+    try:
+        # 1. Initial connection & capability negotiation
+        try:
+            ensure_connected()
+        except HandshakeError as exc:
+            log(str(exc))
+            return finish(
+                outcome="failed",
+                exit_code=EXIT_FAILED,
+                thread_id=thread_id,
+                turn_id=None,
+                command_id=base_cmd_id,
+                last_cursor=0,
+                reason=str(exc),
+            )
+        except ProtocolError as exc:
+            log(f"Initialize failed: {exc}")
+            return finish(
+                outcome="failed",
+                exit_code=EXIT_FAILED,
+                thread_id=thread_id,
+                turn_id=None,
+                command_id=base_cmd_id,
+                last_cursor=0,
+                reason=str(exc),
+            )
+        except TransportError as exc:
+            log(f"Initial connect failed: {exc}")
+            return finish(
+                outcome="unknown",
+                exit_code=EXIT_UNKNOWN,
+                thread_id=thread_id,
+                turn_id=None,
+                command_id=base_cmd_id,
+                last_cursor=0,
+                reason=str(exc),
+            )
+
+        # 2. Establish thread (`thread/start` or `thread/resume`)
+        try:
+            if thread_id is None:
+                metadata: Dict[str, Any] = {"repository": os.path.abspath(args.repository)}
+                if args.provider_id:
+                    metadata["provider_id"] = args.provider_id
+                if args.model_id:
+                    metadata["model_id"] = args.model_id
+                params: Dict[str, Any] = {"metadata": metadata}
+                if args.title:
+                    params["title"] = args.title
+                res = client.request("thread/start", params, command_id=thread_cmd_id)
+                thread_id = res["thread_id"]
+                initial_message_count = (res.get("thread") or {}).get("message_count", 0)
+                emit({"type": "thread_ready", "action": "started", "thread_id": thread_id})
+            else:
+                res = client.request(
+                    "thread/resume", {"thread_id": thread_id}, command_id=thread_cmd_id
+                )
+                initial_message_count = (res.get("thread") or {}).get("message_count", 0)
+                emit({"type": "thread_ready", "action": "resumed", "thread_id": thread_id})
+        except ProtocolError as exc:
+            log(f"Thread setup failed: {exc}")
+            return finish(
+                outcome="failed",
+                exit_code=EXIT_FAILED,
+                thread_id=thread_id,
+                turn_id=None,
+                command_id=base_cmd_id,
+                last_cursor=0,
+                reason=str(exc),
+            )
+        except TransportError as exc:
+            log(f"Transport error during thread setup: {exc}")
+            return finish(
+                outcome="unknown",
+                exit_code=EXIT_UNKNOWN,
+                thread_id=thread_id,
+                turn_id=None,
+                command_id=base_cmd_id,
+                last_cursor=0,
+                reason=str(exc),
+            )
+
+        assert thread_id is not None
+
+        # 3. Submit turn (`turn/start`) with stable `turn_cmd_id`
+        turn_params = {
+            "thread_id": thread_id,
+            "input": [{"type": "text", "text": prompt}],
+        }
+        try:
+            turn_sent = True
+            turn_res = client.request("turn/start", turn_params, command_id=turn_cmd_id)
+            turn_id = turn_res["turn_id"]
+            emit(
+                {
+                    "type": "turn_started",
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "command_id": turn_cmd_id,
+                }
+            )
+        except ProtocolError as exc:
+            log(f"turn/start rejected: {exc}")
+            return finish(
+                outcome="failed",
+                exit_code=EXIT_FAILED,
+                thread_id=thread_id,
+                turn_id=None,
+                command_id=turn_cmd_id,
+                last_cursor=0,
+                reason=str(exc),
+            )
+        except TransportError as exc:
+            log(f"Disconnected while awaiting turn/start reply: {exc}")
+            # Fall into the recovery loop below with turn_sent=True and turn_id=None.
+
+        # 4. Stream & reconnect loop until matching `turn/completed` or bounded unknown
+        reconnect_count = 0
+        while True:
+            # 4a. If disconnected, reconnect and recover without ever launching a second turn
+            if client.ws is None or turn_id is None:
+                if reconnect_count >= args.reconnect_attempts:
+                    log("Reconnect attempts exhausted before terminal turn/completed")
+                    return finish(
+                        outcome="unknown",
+                        exit_code=EXIT_UNKNOWN,
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        command_id=turn_cmd_id,
+                        last_cursor=last_cursor,
+                        reason="reconnect_exhausted",
+                    )
+
+                reconnect_count += 1
+                delay = min(args.reconnect_delay * reconnect_count, 2.0)
+                if time.monotonic() + delay >= deadline:
+                    return finish(
+                        outcome="unknown",
+                        exit_code=EXIT_UNKNOWN,
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        command_id=turn_cmd_id,
+                        last_cursor=last_cursor,
+                        reason="timeout",
+                    )
+                time.sleep(delay)
+                log(f"Reconnecting (attempt {reconnect_count}/{args.reconnect_attempts})...")
+
+                try:
+                    client.connect_and_initialize()
+                    resume_res = client.request(
+                        "thread/resume",
+                        {"thread_id": thread_id},
+                        command_id=f"{base_cmd_id}-resume-{reconnect_count}",
+                    )
+                except (TransportError, HandshakeError, ProtocolError) as exc:
+                    log(f"Reconnect attempt {reconnect_count} failed: {exc}")
+                    client.close()
+                    continue
+
+                thread_state = resume_res.get("thread") or {}
+                active_stream = thread_state.get("active_stream")
+
+                # Case A: turn_id was not received before disconnect.
+                # Reconcile BEFORE considering any retry so we never start a second turn.
+                if turn_id is None:
+                    assert turn_sent
+                    if isinstance(active_stream, dict) and active_stream.get("stream_id"):
+                        turn_id = active_stream["stream_id"]
+                        log(f"Recovered in-flight turn_id={turn_id} from active_stream")
+                    else:
+                        msg_count = thread_state.get("message_count")
+                        if (
+                            isinstance(msg_count, int)
+                            and isinstance(initial_message_count, int)
+                            and msg_count > initial_message_count
+                        ):
+                            # The turn already ran or committed messages; inspect and never resubmit.
+                            snapshot = inspect_thread_safely(client, thread_id) or thread_state
+                            log(
+                                "Known session already advanced after turn/start disconnect "
+                                "with no active stream; cannot prove terminal turn_id outcome"
+                            )
+                            return finish(
+                                outcome="unknown",
+                                exit_code=EXIT_UNKNOWN,
+                                thread_id=thread_id,
+                                turn_id=None,
+                                command_id=turn_cmd_id,
+                                last_cursor=last_cursor,
+                                reason="turn_reply_lost_after_progress",
+                                thread_snapshot=snapshot,
+                            )
+
+                        # Session has not progressed and no active stream yet; check idempotency
+                        # with the exact original command_id only if same server remembers it.
+                        try:
+                            retry_res = client.request(
+                                "turn/start", turn_params, command_id=turn_cmd_id
+                            )
+                            turn_id = retry_res["turn_id"]
+                            log(f"Recovered turn_id={turn_id} via idempotent command_id replay")
+                        except ProtocolError as exc:
+                            snapshot = inspect_thread_safely(client, thread_id) or thread_state
+                            log(f"Idempotent turn/start reconciliation stopped ({exc.code}); returning unknown")
+                            return finish(
+                                outcome="unknown",
+                                exit_code=EXIT_UNKNOWN,
+                                thread_id=thread_id,
+                                turn_id=None,
+                                command_id=turn_cmd_id,
+                                last_cursor=last_cursor,
+                                reason=f"reconcile_{exc.code}",
+                                thread_snapshot=snapshot,
+                            )
+                        except TransportError as exc:
+                            log(f"Transport error during turn/start reconciliation: {exc}")
+                            client.close()
+                            continue
+
+                    emit(
+                        {
+                            "type": "turn_started",
+                            "thread_id": thread_id,
+                            "turn_id": turn_id,
+                            "command_id": turn_cmd_id,
+                            "recovered": True,
+                        }
+                    )
+
+                emit(
+                    {
+                        "type": "reconnected",
+                        "attempt": reconnect_count,
+                        "thread_id": thread_id,
+                        "turn_id": turn_id,
+                        "resumed_from_cursor": last_cursor,
+                    }
+                )
+
+                # Replay missed events from `last_cursor` via `stream/resume`
+                try:
+                    last_cursor, terminal = replay_stream(
+                        client,
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        last_cursor=last_cursor,
+                    )
+                    if terminal is not None:
+                        outcome, code = outcome_exit_code(terminal)
+                        return finish(
+                            outcome=outcome,
+                            exit_code=code,
+                            thread_id=thread_id,
+                            turn_id=turn_id,
+                            command_id=turn_cmd_id,
+                            last_cursor=last_cursor,
+                        )
+                except ProtocolError as exc:
+                    if exc.code == "replay_gap":
+                        log("stream/resume returned replay_gap; inspecting session via thread/read")
+                        snapshot = inspect_thread_safely(client, thread_id)
+                        return finish(
+                            outcome="unknown",
+                            exit_code=EXIT_UNKNOWN,
+                            thread_id=thread_id,
+                            turn_id=turn_id,
+                            command_id=turn_cmd_id,
+                            last_cursor=last_cursor,
+                            reason="replay_gap",
+                            thread_snapshot=snapshot,
+                        )
+                    log(f"stream/resume failed: {exc}")
+                    snapshot = inspect_thread_safely(client, thread_id)
+                    return finish(
+                        outcome="unknown",
+                        exit_code=EXIT_UNKNOWN,
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        command_id=turn_cmd_id,
+                        last_cursor=last_cursor,
+                        reason=f"stream_resume_{exc.code}",
+                        thread_snapshot=snapshot,
+                    )
+                except TransportError as exc:
+                    log(f"Transport error during stream/resume: {exc}")
+                    client.close()
+                    continue
+
+            # 4b. Drain notifications while connected
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                snapshot = inspect_thread_safely(client, thread_id)
+                log("Overall run timeout reached without terminal turn/completed")
+                return finish(
+                    outcome="unknown",
+                    exit_code=EXIT_UNKNOWN,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    command_id=turn_cmd_id,
+                    last_cursor=last_cursor,
+                    reason="timeout",
+                    thread_snapshot=snapshot,
+                )
+
+            try:
+                msg = client.recv_notification(min(remaining, 1.0))
+            except TransportError as exc:
+                log(f"Disconnected during stream: {exc}")
+                client.close()
+                continue
+
+            if msg is None:
+                continue
+
+            last_cursor, terminal = process_notification(
+                msg, thread_id=thread_id, turn_id=turn_id, last_cursor=last_cursor
+            )
+            if terminal is not None:
+                outcome, code = outcome_exit_code(terminal)
+                return finish(
+                    outcome=outcome,
+                    exit_code=code,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    command_id=turn_cmd_id,
+                    last_cursor=last_cursor,
+                )
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))
