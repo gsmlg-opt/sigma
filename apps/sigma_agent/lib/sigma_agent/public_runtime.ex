@@ -783,10 +783,9 @@ defmodule Sigma.Agent.PublicRuntime do
   end
 
   defp strict_prompt_opts(:submit, payload) do
-    case Map.get(payload, "admission") do
-      nil -> {:ok, []}
-      "reject_if_busy" -> {:ok, [admission: :reject_if_busy]}
-      _admission -> {:error, :invalid_admission}
+    with {:ok, admission_opts} <- submit_admission_opts(payload),
+         {:ok, correlation_opts} <- submit_correlation_opts(payload) do
+      {:ok, admission_opts ++ correlation_opts}
     end
   end
 
@@ -799,6 +798,22 @@ defmodule Sigma.Agent.PublicRuntime do
   end
 
   defp strict_prompt_opts(:follow_up, _payload), do: {:ok, []}
+
+  defp submit_admission_opts(payload) do
+    case Map.get(payload, "admission") do
+      nil -> {:ok, []}
+      "reject_if_busy" -> {:ok, [admission: :reject_if_busy]}
+      _admission -> {:error, :invalid_admission}
+    end
+  end
+
+  defp submit_correlation_opts(payload) do
+    case Map.get(payload, "correlationKey") do
+      nil -> {:ok, []}
+      key when is_binary(key) and byte_size(key) in 1..256 -> {:ok, [correlation_key: key]}
+      _invalid -> {:error, :invalid_params}
+    end
+  end
 
   defp expected_turn_id(payload) do
     case Map.get(payload, "expectedTurnId") do

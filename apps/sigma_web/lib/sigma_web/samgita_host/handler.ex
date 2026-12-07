@@ -18,7 +18,7 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   alias Sigma.Protocol.Envelope
   alias Sigma.Session.{ConfigManager, SessionFiles}
   alias Sigma.Web.ProtocolContext
-  alias Sigma.Web.SamgitaHost.{Commands, ThreadId, ThreadStream, Translate}
+  alias Sigma.Web.SamgitaHost.{Commands, EventInbox, ThreadId, ThreadStream, Translate}
 
   @completed_limit 128
   @thread_fields %{"messageCount" => "message_count", "runtime" => "runtime", "turn" => "turn"}
@@ -29,7 +29,7 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   @status_with_history %{"history" => %{"limit" => @history_limit}}
 
   @impl true
-  def capabilities, do: ["sessions.v1", "streaming.v1", "cancellation.v1"]
+  def capabilities, do: ["sessions.v1", "streaming.v1", "cancellation.v1", "project_events.v1"]
 
   @impl true
   def methods, do: Capabilities.methods(capabilities())
@@ -105,6 +105,69 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   end
 
   defp replay(_method, result, _context, state), do: {{:ok, result}, state}
+
+  defp run("project/event.receive", %{"event" => event}, context, state) do
+    opts = [command_id: context["command_id"]]
+
+    reply =
+      try do
+        case EventInbox.receive_event(EventInbox, event, opts) do
+          {:ok, result, %{changed?: changed?, processing_status: status}} ->
+            if changed? do
+              send(
+                self(),
+                {:protocol_notification,
+                 Translate.event_updated(result["event_id"], result["acceptance"], status)}
+              )
+            end
+
+            {:ok, result}
+
+          {:error, %Error{} = error} ->
+            {:error, error}
+        end
+      catch
+        :exit, _reason -> {:uncertain, Error.new("handler_error")}
+      end
+
+    {reply, state}
+  end
+
+  defp run("project/event.status", %{"event_id" => event_id}, _context, state) do
+    reply =
+      try do
+        EventInbox.event_status(EventInbox, event_id)
+      catch
+        :exit, _reason -> {:error, Error.new("handler_error")}
+      end
+
+    {reply, state}
+  end
+
+  defp run("project/event.report", report, _context, state) do
+    reply =
+      try do
+        case EventInbox.record_report(EventInbox, report) do
+          {:ok, result, %{changed?: changed?, processing_status: status}} ->
+            if changed? do
+              send(
+                self(),
+                {:protocol_notification,
+                 Translate.event_updated(result["event_id"], "durable", status)}
+              )
+            end
+
+            {:ok, result}
+
+          {:error, %Error{} = error} ->
+            {:error, error}
+        end
+      catch
+        :exit, _reason -> {:uncertain, Error.new("handler_error")}
+      end
+
+    {reply, state}
+  end
 
   defp run("thread/start", params, context, state) do
     metadata = params["metadata"] || %{}

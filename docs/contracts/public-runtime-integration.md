@@ -231,11 +231,18 @@ Sigma 在现有 Phoenix endpoint 上以 samgita_protocol 1.0 暴露会话面，�
 `Authorization: Bearer <SIGMA_PROTOCOL_TOKEN>`（与 `/agent` 同一 token，≥32B；未配置即 401）。
 在 endpoint 层于 `Plug.Static` / Router 之前挂载，不另起监听。
 
-**能力组**：`sessions.v1`、`streaming.v1`、`cancellation.v1`（不声明 `approvals.v1`，Sigma 保持 YOLO 默认）。
+**能力组**：`sessions.v1`、`streaming.v1`、`cancellation.v1`、`project_events.v1`（不声明 `approvals.v1`，Sigma 保持 YOLO 默认）。
 客户端可只协商其中一部分：host 按连接协商到的组过滤通知（samgita_protocol 0.4.1 起 handler 可见协商组，
 见 [gsmlg-opt/Samgita#1](https://github.com/gsmlg-opt/Samgita/issues/1)）。未协商 `streaming.v1` 的连接
 收不到 `item/*`，`turn/started` / `turn/completed` 不带 `stream_id` / `cursor`（无回放；`active_stream` 为
 `null`），连接保持可用。
+
+**持久事件收件箱（`project_events.v1`）**：
+- 实现 `project/event.receive`、`project/event.status`、`project/event.report` 与 `project/event.updated` 通知。
+- **有界存储与保留期**：默认容量 `1_000` 条逻辑事件（`:project_event_inbox_max_events` 可配置），去重保留期 `7` 天（`604_800` 秒，`:project_event_inbox_retention_seconds` 可配置）。
+- **满载响应**：新 `event_id` 到达且达到容量上限时，仅清理超过保留期的已终结事件（`completed` / `failed` / `rejected`），绝不静默淘汰活跃事件或保留期内的去重记录；若仍满载，返回可重试错误 `buffer_full`（`details.reason = "inbox_full"`）。已保留 `event_id` 的重复投递即使满载仍正常去重。
+- **独立持久化关联**：在 `<agent_dir>/samgita/project_events/` 下按 `receipts/`、`decisions/`、`admissions/`、`reports/` 分别通过临时文件 + `fsync` + 原子重命名落盘；仅在 receipt 落盘提交后才返回 `acceptance: "durable"`。每次投递的 `delivery_attempt_id` 单独记录；同 `event_id` 内容不同返回 `conflict`（`event_payload_conflict`）。
+- **崩溃窗口核对**：触发 turn 前先落盘 `admissions` 的 `admitting` 意图并通过 `prompt.submit` 写入持久 `correlation_key`；若 turn 已接纳但回写前崩溃或内存 `Commands` 表因重启丢失，只读核对目标会话 JSONL 中的 `correlation_key` 恢复 `turn_id`（绝不启动第二个 turn），证据不足时保持 `admission_state: "pending_reconciliation"`。
 
 **thread_id**：`<base64url-无填充(已注册仓库绝对路径)>.<session_id>`，与路由 `:repository` 同一编码；
 UI / Protocol V1 创建的会话可直接拼出。解析失败、仓库未注册、会话 journal 不存在 → `not_found`。

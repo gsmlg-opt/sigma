@@ -33,6 +33,15 @@ defmodule Sigma.Web.SamgitaHost.Translate do
   def thread_started(thread_id),
     do: build(thread_id, "thread/started", %{"thread_id" => thread_id})
 
+  @spec event_updated(String.t(), String.t(), String.t()) :: map()
+  def event_updated(event_id, acceptance, processing_status) do
+    build(event_id, "project/event.updated", %{
+      "event_id" => event_id,
+      "acceptance" => acceptance,
+      "processing_status" => processing_status
+    })
+  end
+
   @doc """
   Maps a Sigma failure to a `SamgitaProtocol.Error`. Every `conflict` carries
   `details.reason` from a fixed set (`turn_active`, `turn_mismatch`,

@@ -2662,10 +2662,17 @@ defmodule Sigma.Agent do
            continuation_source: Keyword.get(opts, :continuation_source),
            continuation_pending?: is_binary(Keyword.get(opts, :continuation_source)),
            metadata:
-             if(is_binary(opts[:original_user_text]),
-               do: %{original_user_text: opts[:original_user_text]},
-               else: %{}
-             ),
+             %{}
+             |> then(fn meta ->
+               if is_binary(opts[:original_user_text]),
+                 do: Map.put(meta, :original_user_text, opts[:original_user_text]),
+                 else: meta
+             end)
+             |> then(fn meta ->
+               if is_binary(opts[:correlation_key]) and opts[:correlation_key] != "",
+                 do: Map.put(meta, :correlation_key, opts[:correlation_key]),
+                 else: meta
+             end),
            dispatcher_opts: Keyword.get(opts, :dispatcher_opts, []),
            prepared_resources: prepared_resources
          }}
