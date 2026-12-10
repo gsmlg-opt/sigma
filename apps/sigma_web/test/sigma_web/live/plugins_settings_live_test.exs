@@ -554,7 +554,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
   test "built-in Backplane marketplace defaults, disable-only enforcement, and canonical URLs",
        c do
     Application.delete_env(:sigma_session, :builtin_plugin_marketplaces)
-    expected_url = "https://marketplace.gsmlg.net/marketplaces/backplane"
+    expected_url = "https://backplane.gsmlg.net/marketplaces/backplane"
 
     assert ConfigManager.get_plugin_config() == nil
 
@@ -586,7 +586,143 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert {:error, :marketplace_already_added} =
              ConfigManager.add_plugin_marketplace(expected_url, "")
 
+    assert {:ok, _} = ConfigManager.add_credential("Backplane Key", "bp-secret-1")
+
+    {bp_key_id, _} =
+      Enum.find(ConfigManager.get_config()["credentials"], fn {_id, cred} ->
+        cred["name"] == "Backplane Key"
+      end)
+
+    assert {:error, :invalid_credential} =
+             ConfigManager.set_plugin_marketplace_credential(expected_url, "missing-cred")
+
+    assert :ok = ConfigManager.set_plugin_marketplace_credential(expected_url <> ".git", bp_key_id)
+
+    assert [%{"registryUrl" => ^expected_url, "credentialId" => ^bp_key_id, "enabled" => true}] =
+             ConfigManager.list_plugin_marketplaces()
+
+    # Even if a legacy top-level registryUrl had a credential, clearing via builtin override wins
+    settings = Formata.JSON.decode!(File.read!(c.settings))
+
+    updated_plugins =
+      settings["plugins"]
+      |> Map.put("registryUrl", expected_url)
+      |> Map.put("credentialId", bp_key_id)
+
+    File.write!(c.settings, Formata.JSON.encode!(Map.put(settings, "plugins", updated_plugins)))
+
+    assert :ok = ConfigManager.set_plugin_marketplace_credential(expected_url, "")
+
+    assert [%{"registryUrl" => ^expected_url, "credentialId" => "", "enabled" => true}] =
+             ConfigManager.list_plugin_marketplaces()
+
     assert File.exists?(c.settings)
+  end
+
+  test "built-in and custom marketplaces can configure and clear credentials from Settings", c do
+    builtin_url = c.base_url <> "/marketplaces/backplane"
+    custom_url = c.base_url <> "/marketplaces/private"
+
+    Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [
+      %{
+        "id" => "backplane",
+        "name" => "Backplane",
+        "registryUrl" => builtin_url,
+        "builtin" => true,
+        "enabled" => true
+      }
+    ])
+
+    File.write!(Path.join(c.dir, "require-auth"), "secret-token-123")
+    assert {:ok, _} = ConfigManager.add_credential("Backplane Token", "secret-token-123")
+    assert {:ok, _} = ConfigManager.add_credential("Alt Token", "wrong-token")
+
+    {bp_token_id, _} =
+      Enum.find(ConfigManager.get_config()["credentials"], fn {_id, cred} ->
+        cred["name"] == "Backplane Token"
+      end)
+
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    html = settle_async(view)
+
+    # Without credential, the built-in marketplace fails with HTTP 401
+    assert html =~ "HTTP 401"
+    assert [%{"url" => ^builtin_url, "origin" => "Built-in", "credential" => "None"} = builtin_row] =
+             grid_rows(view, "plugin-marketplaces-grid")
+
+    # Open credential modal on built-in marketplace
+    view
+    |> with_target(to_string(builtin_row["target"]))
+    |> render_click("edit_marketplace", %{"id" => builtin_row["id"]})
+
+    assert has_element?(view, "#marketplace-credential-modal", builtin_url)
+    assert has_element?(view, "#marketplace-credential-modal a[href='/settings/credentials']")
+
+    # Save valid credential on built-in marketplace
+    view
+    |> form("#marketplace-credential-form", marketplace_edit: %{credentialId: bp_token_id})
+    |> render_submit()
+
+    html = settle_async(view)
+    refute has_element?(view, "#marketplace-credential-modal")
+    refute html =~ "HTTP 401"
+
+    assert [
+             %{
+               "url" => ^builtin_url,
+               "origin" => "Built-in",
+               "credential" => "Backplane Token"
+             }
+           ] = grid_rows(view, "plugin-marketplaces-grid")
+
+    assert [%{"marketplace" => ^builtin_url, "name" => "Example tools"}] =
+             grid_rows(view, "marketplace-plugins")
+
+    # Add a custom marketplace without credential, then configure its credential via edit modal
+    view
+    |> form("#plugin-marketplace-form", marketplace: %{registryUrl: custom_url, credentialId: ""})
+    |> render_submit()
+
+    html = settle_async(view)
+    assert html =~ "HTTP 401"
+
+    custom_row =
+      Enum.find(grid_rows(view, "plugin-marketplaces-grid"), &(&1["url"] == custom_url))
+
+    assert custom_row["credential"] == "None"
+
+    view
+    |> with_target(to_string(custom_row["target"]))
+    |> render_click("edit_marketplace", %{"id" => custom_row["id"]})
+
+    view
+    |> form("#marketplace-credential-form", marketplace_edit: %{credentialId: bp_token_id})
+    |> render_submit()
+
+    html = settle_async(view)
+    refute html =~ "HTTP 401"
+
+    assert [
+             %{"url" => ^builtin_url, "credential" => "Backplane Token"},
+             %{"url" => ^custom_url, "credential" => "Backplane Token"}
+           ] = grid_rows(view, "plugin-marketplaces-grid")
+
+    # Clear credential on built-in marketplace back to None
+    view
+    |> with_target(to_string(builtin_row["target"]))
+    |> render_click("edit_marketplace", %{"id" => builtin_row["id"]})
+
+    view
+    |> form("#marketplace-credential-form", marketplace_edit: %{credentialId: ""})
+    |> render_submit()
+
+    html = settle_async(view)
+    assert html =~ "HTTP 401"
+
+    assert [
+             %{"url" => ^builtin_url, "credential" => "None"},
+             %{"url" => ^custom_url, "credential" => "Backplane Token"}
+           ] = grid_rows(view, "plugin-marketplaces-grid")
   end
 
   test "built-in marketplace can be disabled but not deleted alongside multiple custom marketplaces",
@@ -1030,6 +1166,10 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
             path=urllib.parse.urlsplit(self.path).path
             if path.startswith('/unavailable/'):
                 self.send_error(503)
+                return
+            auth_file=(directory/'require-auth')
+            if auth_file.exists() and self.headers.get('authorization') != 'Bearer ' + auth_file.read_text().strip():
+                self.send_error(401)
                 return
             if path.endswith('/catalog') and (directory/'gate-catalog').exists():
                 (directory/'catalog-hit').write_text('1')

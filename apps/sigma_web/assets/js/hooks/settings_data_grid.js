@@ -185,10 +185,28 @@ function marketplaceEnabled(value, row) {
 }
 
 function marketplaceActions(_, row) {
-  if (row.builtin) return null
+  const editLabel = "Configure credential"
+  const editButton = h(Button, {
+    id: `marketplace-edit-${row.id}`,
+    type: "button",
+    size: "sm",
+    shape: "circle",
+    appearance: "ghost",
+    className: "p-0",
+    title: editLabel,
+    "aria-label": `${editLabel} for ${row.url}`,
+    "phx-click": "edit_marketplace",
+    "phx-target": String(row.target),
+    "phx-value-id": row.id,
+  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
+    h("use", { href: "#marketplace-edit-icon" })))
 
-  const label = "Delete marketplace"
-  return h(Button, {
+  if (row.builtin) {
+    return h("div", { className: "flex flex-wrap gap-2" }, editButton)
+  }
+
+  const deleteLabel = "Delete marketplace"
+  const deleteButton = h(Button, {
     id: `marketplace-delete-${row.id}`,
     type: "button",
     size: "sm",
@@ -196,13 +214,15 @@ function marketplaceActions(_, row) {
     appearance: "ghost",
     className: "p-0",
     color: "error",
-    title: label,
-    "aria-label": label,
+    title: deleteLabel,
+    "aria-label": deleteLabel,
     "phx-click": "delete_marketplace",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
   }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
     h("use", { href: "#marketplace-delete-icon" })))
+
+  return h("div", { className: "flex flex-wrap gap-2" }, editButton, deleteButton)
 }
 
 function mcpActions(_, row) {

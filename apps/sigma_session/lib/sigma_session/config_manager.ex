@@ -18,7 +18,7 @@ defmodule Sigma.Session.ConfigManager do
   @default_permissions %{"default" => "allow", "rules" => %{}}
   @builtin_backplane_marketplace_id "backplane"
   @builtin_backplane_marketplace_name "Backplane"
-  @builtin_backplane_marketplace_url "https://marketplace.gsmlg.net/marketplaces/backplane"
+  @builtin_backplane_marketplace_url "https://backplane.gsmlg.net/marketplaces/backplane"
 
   @doc false
   def transaction(operation) when is_function(operation, 0) do
@@ -946,9 +946,16 @@ defmodule Sigma.Session.ConfigManager do
             override = if is_map(override), do: override, else: %{}
 
             credential_id =
-              if trim_config_value(entry["credentialId"]) != "",
-                do: entry["credentialId"],
-                else: user_entry["credentialId"]
+              cond do
+                is_binary(override["credentialId"]) ->
+                  trim_config_value(override["credentialId"])
+
+                trim_config_value(entry["credentialId"]) != "" ->
+                  entry["credentialId"]
+
+                true ->
+                  user_entry["credentialId"]
+              end
 
             enabled? =
               if is_boolean(override["enabled"]),
@@ -1057,6 +1064,66 @@ defmodule Sigma.Session.ConfigManager do
 
   def set_plugin_marketplace_enabled(_url, _enabled?), do: {:error, :invalid_marketplace}
 
+  def set_plugin_marketplace_credential(url, credential_id)
+      when is_binary(url) and is_binary(credential_id) do
+    url = normalize_marketplace_url(url)
+    credential_id = trim_config_value(credential_id)
+
+    transaction(fn ->
+      if credential_id != "" and not credential_available?(credential_id) do
+        {:error, :invalid_credential}
+      else
+        settings = load_json(@settings_file, %{})
+        old = if is_map(settings["plugins"]), do: settings["plugins"], else: %{}
+        builtin = Enum.find(builtin_plugin_marketplaces(), &(&1["registryUrl"] == url))
+
+        cond do
+          builtin != nil ->
+            overrides =
+              if is_map(old["builtinMarketplaces"]), do: old["builtinMarketplaces"], else: %{}
+
+            updated_override =
+              overrides
+              |> Map.get(builtin["id"], %{})
+              |> then(&if(is_map(&1), do: &1, else: %{}))
+              |> Map.put("credentialId", credential_id)
+
+            next =
+              old
+              |> Map.put("builtinMarketplaces", Map.put(overrides, builtin["id"], updated_override))
+              |> update_matching_custom_credential(url, credential_id)
+
+            save_plugin_config(settings, next)
+
+          is_binary(old["registryUrl"]) and normalize_marketplace_url(old["registryUrl"]) == url ->
+            marketplaces = update_marketplace_credential_in_list(old["marketplaces"], url, credential_id)
+
+            next =
+              old
+              |> Map.put("credentialId", credential_id)
+              |> maybe_put_marketplaces(marketplaces)
+
+            save_plugin_config(settings, next)
+
+          Enum.any?(List.wrap(old["marketplaces"]), fn
+            %{"registryUrl" => entry_url} when is_binary(entry_url) ->
+              normalize_marketplace_url(entry_url) == url
+
+            _ ->
+              false
+          end) ->
+            marketplaces = update_marketplace_credential_in_list(old["marketplaces"], url, credential_id)
+            save_plugin_config(settings, Map.put(old, "marketplaces", marketplaces))
+
+          true ->
+            {:error, :marketplace_not_found}
+        end
+      end
+    end)
+  end
+
+  def set_plugin_marketplace_credential(_url, _credential_id), do: {:error, :invalid_marketplace}
+
   def delete_plugin_marketplace(url) when is_binary(url) do
     url = normalize_marketplace_url(url)
 
@@ -1144,6 +1211,43 @@ defmodule Sigma.Session.ConfigManager do
   end
 
   defp update_marketplace_enabled_in_list(other, _url, _enabled?), do: other
+
+  defp update_matching_custom_credential(config, url, credential_id) do
+    config =
+      if is_binary(config["registryUrl"]) and normalize_marketplace_url(config["registryUrl"]) == url do
+        Map.put(config, "credentialId", credential_id)
+      else
+        config
+      end
+
+    if is_list(config["marketplaces"]) do
+      Map.put(
+        config,
+        "marketplaces",
+        update_marketplace_credential_in_list(config["marketplaces"], url, credential_id)
+      )
+    else
+      config
+    end
+  end
+
+  defp update_marketplace_credential_in_list(list, url, credential_id) when is_list(list) do
+    Enum.map(list, fn
+      %{"registryUrl" => entry_url} = source when is_binary(entry_url) ->
+        if normalize_marketplace_url(entry_url) == url do
+          source
+          |> Map.put("registryUrl", url)
+          |> Map.put("credentialId", credential_id)
+        else
+          source
+        end
+
+      other ->
+        other
+    end)
+  end
+
+  defp update_marketplace_credential_in_list(other, _url, _credential_id), do: other
 
   defp maybe_put_marketplaces(config, list) when is_list(list),
     do: Map.put(config, "marketplaces", list)

@@ -19,6 +19,9 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
        error: nil,
        activation_error: nil,
        catalog_error: nil,
+       editing_marketplace: nil,
+       edit_form: nil,
+       edit_error: nil,
        form: to_form(%{}, as: :marketplace)
      )}
   end
@@ -52,7 +55,21 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           ConfigManager.get_config()["credentials"]
           |> Map.new(fn {id, credential} -> {id, credential["name"] || id} end)
 
-        assign(socket, :credentials, credentials)
+        editing =
+          case socket.assigns.editing_marketplace do
+            %{"registryUrl" => editing_url} ->
+              Enum.find(sources, &(&1["registryUrl"] == editing_url))
+
+            _ ->
+              nil
+          end
+
+        socket
+        |> assign(:credentials, credentials)
+        |> assign(:editing_marketplace, editing)
+        |> then(fn sock ->
+          if is_nil(editing), do: assign(sock, edit_form: nil, edit_error: nil), else: sock
+        end)
       else
         if reload?, do: load_catalogs(socket), else: socket
       end
@@ -94,7 +111,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
             renderer: "marketplaceEnabled"
           ),
           SettingsDataGrid.column(:actions, "Actions",
-            width: 86,
+            width: 96,
             searchable: false,
             renderer: "marketplaceActions"
           )
@@ -103,14 +120,48 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
 
     ~H"""
     <section id={@id} class="min-w-0 space-y-4">
-      <svg class="hidden" aria-hidden="true"><.dm_mdi id="marketplace-delete-icon" name="delete-outline" width="24" height="24" /></svg>
+      <svg class="hidden" aria-hidden="true">
+        <.dm_mdi id="marketplace-edit-icon" name="pencil-outline" width="24" height="24" />
+        <.dm_mdi id="marketplace-delete-icon" name="delete-outline" width="24" height="24" />
+      </svg>
       <.form for={@form} id="plugin-marketplace-form" phx-target={@myself} phx-submit="save_marketplace" class="flex flex-wrap items-end gap-3">
-        <.dm_input field={@form[:registryUrl]} type="url" label="Marketplace URL" placeholder="https://marketplace.gsmlg.net/marketplaces/backplane" required class="min-w-0 grow" />
+        <.dm_input field={@form[:registryUrl]} type="url" label="Marketplace URL" placeholder="https://backplane.gsmlg.net/marketplaces/backplane" required class="min-w-0 grow" />
         <.dm_select field={@form[:credentialId]} label="Credential" options={@options} />
         <.dm_btn type="submit" variant="primary">Add marketplace</.dm_btn>
       </.form>
       <p :if={@error} id="marketplace-error" role="alert" class="text-error">{@error}</p>
       <.live_component module={SettingsDataGrid} id="plugin-marketplaces-grid" rows={@rows} columns={@columns} />
+      <.dm_modal :if={@editing_marketplace} id="marketplace-credential-modal" phx-hook="ModalHook" size="md" hide_close={true}>
+        <:title>Configure marketplace credential</:title>
+        <:body>
+          <div class="space-y-4">
+            <div class="space-y-1">
+              <div class="flex items-center gap-2">
+                <span class={[
+                  "badge badge-sm",
+                  if(@editing_marketplace["builtin"] == true, do: "badge-primary", else: "badge-ghost")
+                ]}>
+                  {if @editing_marketplace["builtin"] == true, do: "Built-in", else: "Custom"}
+                </span>
+                <span class="text-xs text-on-surface-variant">Marketplace URL</span>
+              </div>
+              <code class="block break-all rounded bg-surface-container px-2.5 py-1.5 text-xs">{@editing_marketplace["registryUrl"]}</code>
+            </div>
+            <.form for={@edit_form} id="marketplace-credential-form" phx-target={@myself} phx-submit="save_marketplace_credential" class="space-y-4">
+              <.dm_select field={@edit_form[:credentialId]} label="Credential" options={@options} />
+              <p class="text-xs text-on-surface-variant">
+                Choose a saved API key sent as a Bearer token, or select None.
+                <.link navigate={~p"/settings/credentials"} class="text-primary hover:underline">Manage credentials</.link>
+              </p>
+              <p :if={@edit_error} id="marketplace-edit-error" role="alert" class="text-sm text-error">{@edit_error}</p>
+              <div class="flex justify-end gap-2">
+                <.dm_btn id="marketplace-cancel-edit" type="button" variant="ghost" phx-click="cancel_marketplace_edit" phx-target={@myself}>Cancel</.dm_btn>
+                <.dm_btn id="marketplace-save-credential" type="submit" variant="primary">Save credential</.dm_btn>
+              </div>
+            </.form>
+          </div>
+        </:body>
+      </.dm_modal>
     </section>
     """
   end
@@ -168,6 +219,9 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       </div>
       <p :if={@loading} role="status">Loading plugins…</p>
       <p :if={@busy} role="status">Saving plugin status…</p>
+      <p :if={@sources != [] and @enabled_sources == [] and not @loading} id="plugins-marketplaces-disabled" role="status" class="text-sm text-on-surface-variant">
+        All configured marketplaces are disabled. Enable a marketplace in the Marketplaces tab to load plugins.
+      </p>
       <p :if={@activation_error} id="plugin-activation-error" role="alert" class="whitespace-pre-line break-words text-error">{@activation_error}</p>
       <p :if={@catalog_error} id="plugin-catalog-error" role="alert" class="whitespace-pre-line break-words text-error">{@catalog_error}</p>
       <p :for={{url, _entries, error} <- @catalogs} :if={error} role="alert" class="break-all text-error">
@@ -195,6 +249,60 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           end
 
         {:noreply, assign(socket, form: to_form(fields, as: :marketplace), error: error)}
+    end
+  end
+
+  def handle_event("edit_marketplace", %{"id" => id}, socket) do
+    case find_source_by_id(socket.assigns.sources, id) do
+      nil ->
+        {:noreply, socket}
+
+      source ->
+        credential_id = source["credentialId"] || ""
+
+        {:noreply,
+         assign(socket,
+           editing_marketplace: source,
+           edit_form: to_form(%{"credentialId" => credential_id}, as: :marketplace_edit),
+           edit_error: nil,
+           error: nil
+         )}
+    end
+  end
+
+  def handle_event("cancel_marketplace_edit", _, socket) do
+    {:noreply, assign(socket, editing_marketplace: nil, edit_form: nil, edit_error: nil)}
+  end
+
+  def handle_event("save_marketplace_credential", %{"marketplace_edit" => fields}, socket) do
+    case socket.assigns.editing_marketplace do
+      %{"registryUrl" => url} ->
+        credential_id = fields["credentialId"] || ""
+
+        case ConfigManager.set_plugin_marketplace_credential(url, credential_id) do
+          :ok ->
+            {:noreply,
+             socket
+             |> reload_sources()
+             |> assign(editing_marketplace: nil, edit_form: nil, edit_error: nil, error: nil)}
+
+          {:error, :invalid_credential} ->
+            {:noreply,
+             assign(socket,
+               edit_form: to_form(fields, as: :marketplace_edit),
+               edit_error: "Choose an available credential or select None."
+             )}
+
+          {:error, _reason} ->
+            {:noreply,
+             assign(socket,
+               edit_form: to_form(fields, as: :marketplace_edit),
+               edit_error: "Marketplace credential could not be updated."
+             )}
+        end
+
+      _ ->
+        {:noreply, assign(socket, editing_marketplace: nil, edit_form: nil, edit_error: nil)}
     end
   end
 
