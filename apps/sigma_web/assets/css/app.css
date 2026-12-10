@@ -83,6 +83,128 @@ input[type="radio"].radio-lg {
   --radio-size: 1.5rem;
 }
 
+/* WORKAROUND(upstream): duskmoon-dev/duskmoon-web#9
+   @duskmoon-dev/components/styles.css overrides .switch, .switch-sm, and .switch-lg
+   with wrapper styles (background: transparent; border: 0; padding: 0;), breaking
+   native input[type="checkbox"].switch elements (including duskmoon_phoenix dm_switch).
+   Restore core styling specifically on input[type="checkbox"].switch. */
+@layer components {
+  input[type="checkbox"].switch {
+    --switch-width: 3.25rem;
+    --switch-height: 2rem;
+    --switch-thumb-size: 1rem;
+    --switch-track-color: var(--color-surface-container-highest);
+    --switch-border-color: var(--color-outline);
+    --switch-thumb-color: var(--color-outline);
+    padding: 0.25rem;
+    background-color: var(--switch-track-color);
+    border: 2px solid var(--switch-border-color);
+    border-radius: var(--switch-height);
+  }
+
+  input[type="checkbox"].switch:checked {
+    grid-template-columns: 1fr 1fr 0fr;
+    background-color: var(--switch-color);
+    border-color: var(--switch-color);
+  }
+
+  input[type="checkbox"].switch:hover:not(:disabled):not(:checked) {
+    background-color: var(--color-surface-container-high);
+  }
+
+  input[type="checkbox"].switch:checked:hover:not(:disabled) {
+    background-color: color-mix(in oklch, var(--switch-color), black 10%);
+    border-color: color-mix(in oklch, var(--switch-color), black 10%);
+  }
+
+  input[type="checkbox"].switch:disabled:not(:checked) {
+    background-color: color-mix(in oklch, var(--color-surface-container-highest) 12%, transparent);
+    border-color: color-mix(in oklch, var(--color-on-surface) 12%, transparent);
+  }
+
+  input[type="checkbox"].switch:disabled:checked {
+    background-color: color-mix(in oklch, var(--color-on-surface) 12%, transparent);
+    border-color: transparent;
+  }
+
+  input[type="checkbox"].switch.switch-xs {
+    --switch-width: 2rem;
+    --switch-height: 1.25rem;
+    --switch-thumb-size: 0.5rem;
+  }
+
+  input[type="checkbox"].switch.switch-sm {
+    --switch-width: 2.5rem;
+    --switch-height: 1.5rem;
+    --switch-thumb-size: 0.75rem;
+  }
+
+  input[type="checkbox"].switch.switch-md {
+    --switch-width: 3.25rem;
+    --switch-height: 2rem;
+    --switch-thumb-size: 1rem;
+  }
+
+  input[type="checkbox"].switch.switch-lg {
+    --switch-width: 4rem;
+    --switch-height: 2.5rem;
+    --switch-thumb-size: 1.25rem;
+  }
+
+  input[type="checkbox"].switch.switch-xl {
+    --switch-width: 4.75rem;
+    --switch-height: 3rem;
+    --switch-thumb-size: 1.5rem;
+  }
+
+  input[type="checkbox"].switch.switch-primary {
+    --switch-color: var(--color-primary);
+    --switch-content-color: var(--color-primary-content);
+    --switch-container-color: var(--color-primary-container);
+  }
+
+  input[type="checkbox"].switch.switch-secondary {
+    --switch-color: var(--color-secondary);
+    --switch-content-color: var(--color-secondary-content);
+    --switch-container-color: var(--color-secondary-container);
+  }
+
+  input[type="checkbox"].switch.switch-tertiary {
+    --switch-color: var(--color-tertiary);
+    --switch-content-color: var(--color-tertiary-content);
+    --switch-container-color: var(--color-tertiary-container);
+  }
+
+  input[type="checkbox"].switch.switch-success {
+    --switch-color: var(--color-success);
+    --switch-content-color: var(--color-success-content);
+    --switch-container-color: var(--color-success-container);
+  }
+
+  input[type="checkbox"].switch.switch-warning {
+    --switch-color: var(--color-warning);
+    --switch-content-color: var(--color-warning-content);
+    --switch-container-color: var(--color-warning-container);
+  }
+
+  input[type="checkbox"].switch.switch-error {
+    --switch-color: var(--color-error);
+    --switch-content-color: var(--color-error-content);
+    --switch-container-color: var(--color-error-container);
+  }
+
+  input[type="checkbox"].switch.switch-info {
+    --switch-color: var(--color-info);
+    --switch-content-color: var(--color-info-content);
+    --switch-container-color: var(--color-info-container);
+  }
+
+  input[type="checkbox"].switch.switch-ghost {
+    --switch-border-color: transparent;
+    --switch-track-color: transparent;
+  }
+}
+
 @import "tailwindcss/utilities" layer(utilities);
 
 @source "../../lib/sigma_web.ex";
