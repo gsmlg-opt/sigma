@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use sigma_terminal_helper::{cleanup_session, verify_session_leader, wait_for_session_identity};
 use std::env;
 use std::io::{self, BufRead, Read, Write};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -16,8 +17,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 struct Options {
     cwd: PathBuf,
-    rows: u16,
-    cols: u16,
+    rows: NonZeroU16,
+    cols: NonZeroU16,
     command: Vec<String>,
     terminal_state: bool,
 }
@@ -171,7 +172,7 @@ struct TerminalState {
 }
 
 impl TerminalState {
-    fn new(rows: u16, cols: u16) -> Self {
+    fn new(rows: NonZeroU16, cols: NonZeroU16) -> Self {
         Self {
             parser: vt100::Parser::new_with_callbacks(
                 rows,
@@ -234,7 +235,7 @@ impl TerminalState {
         self.parser.process(&plain);
     }
 
-    fn resize(&mut self, rows: u16, cols: u16) {
+    fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
         self.parser.screen_mut().set_size(rows, cols);
         if let Some(normal_screen) = self.normal_screen.as_mut() {
             normal_screen.set_size(rows, cols);
@@ -253,7 +254,7 @@ impl TerminalState {
         let pending = self.pending.as_slice();
 
         let mut state = if screen.alternate_screen() {
-            let active = screen.state_formatted();
+            let active = screen.state_formatted().into_bytes();
             let reserved = active.len() + pending.len() + b"\x1b[?1049h".len();
             if reserved > MAX_CHECKPOINT_BYTES {
                 bail!("snapshot_too_large");
@@ -280,7 +281,7 @@ impl TerminalState {
 }
 
 fn serialize_normal_screen(screen: &vt100::Screen, maximum: usize) -> Result<Vec<u8>> {
-    let state = screen.state_formatted();
+    let state = screen.state_formatted().into_bytes();
     if state.len() > maximum {
         bail!("snapshot_too_large");
     }
@@ -293,6 +294,7 @@ fn serialize_normal_screen(screen: &vt100::Screen, maximum: usize) -> Result<Vec
     }
 
     let (_, cols) = screen.size();
+    let cols = cols.get();
     let mut history = Vec::with_capacity(history_len);
     for offset in (1..=history_len).rev() {
         oldest.set_scrollback(offset);
@@ -493,7 +495,13 @@ fn run() -> Result<()> {
     // slave holders have closed and output has drained, so echoed input cannot
     // become synthetic command output during shutdown.
     drop(writer);
-    let cleanup_result = write_event(&mut stdout, &json!({"event": "cleanup", "result": cleanup}));
+    let cleanup_result = match cleanup {
+        Ok(evidence) => write_event(
+            &mut stdout,
+            &json!({"event": "cleanup", "result": evidence}),
+        ),
+        Err(error) => Err(error),
+    };
     run_result.map(|_| ()).and(drain_result).and(cleanup_result)
 }
 
@@ -583,7 +591,7 @@ fn run_loop(
                 writer.flush()?;
             }
             RunEvent::Control(Command::Resize { rows, cols }) => {
-                validate_size(rows, cols)?;
+                let (rows, cols) = validate_size(rows, cols)?;
                 master.resize(pty_size(rows, cols))?;
                 terminal_state.resize(rows, cols);
                 write_event(
@@ -676,22 +684,22 @@ fn write_event(writer: &mut impl Write, event: &Value) -> Result<()> {
     Ok(())
 }
 
-fn pty_size(rows: u16, cols: u16) -> PtySize {
+fn pty_size(rows: NonZeroU16, cols: NonZeroU16) -> PtySize {
     PtySize {
-        rows,
-        cols,
+        rows: rows.get(),
+        cols: cols.get(),
         pixel_width: 0,
         pixel_height: 0,
     }
 }
 
-fn validate_size(rows: u16, cols: u16) -> Result<()> {
+fn validate_size(rows: u16, cols: u16) -> Result<(NonZeroU16, NonZeroU16)> {
     if !(MIN_ROWS..=MAX_ROWS).contains(&rows) || !(MIN_COLS..=MAX_COLS).contains(&cols) {
         bail!(
             "PTY dimensions must be {MIN_COLS}..{MAX_COLS} columns and {MIN_ROWS}..{MAX_ROWS} rows"
         );
     }
-    Ok(())
+    Ok((rows.try_into()?, cols.try_into()?))
 }
 
 fn parse_options() -> Result<Options> {
@@ -716,7 +724,7 @@ fn parse_options() -> Result<Options> {
         }
     }
 
-    validate_size(rows, cols)?;
+    let (rows, cols) = validate_size(rows, cols)?;
     if command.is_empty() {
         let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         command = vec![shell, "-i".to_string()];
@@ -747,20 +755,21 @@ mod tests {
             b"BEFORE\x1b[?1049hALT\x1b[?1049lAFTER",
             b"BEFORE\xe2INVALID\x1b[31mRED",
         ];
+        let (rows, cols) = validate_size(6, 40).unwrap();
         for &bytes in cases {
             for split in 0..=bytes.len() {
-                let mut original = TerminalState::new(6, 40);
+                let mut original = TerminalState::new(rows, cols);
                 original.process(&bytes[..split]);
                 let snapshot = original.checkpoint().unwrap();
                 original.process(&bytes[split..]);
-                let mut continuous = vt100::Parser::new(6, 40, SCROLLBACK_ROWS);
+                let mut continuous = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
                 continuous.process(bytes);
                 assert_eq!(original.screen().contents(), continuous.screen().contents());
                 assert_eq!(
                     original.screen().cursor_position(),
                     continuous.screen().cursor_position()
                 );
-                let mut restored = vt100::Parser::new(6, 40, SCROLLBACK_ROWS);
+                let mut restored = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
                 restored.process(&snapshot);
                 restored.process(&bytes[split..]);
                 assert_eq!(
@@ -783,12 +792,14 @@ mod tests {
 
     #[test]
     fn checkpoint_survives_wrapping_in_a_single_row() {
-        let mut terminal = TerminalState::new(3, 10);
-        terminal.resize(1, 10);
+        let (initial_rows, cols) = validate_size(3, 10).unwrap();
+        let rows = NonZeroU16::MIN;
+        let mut terminal = TerminalState::new(initial_rows, cols);
+        terminal.resize(rows, cols);
         terminal.process(b"0123456789wrapped");
 
         let checkpoint = terminal.checkpoint().unwrap();
-        let mut restored = vt100::Parser::new(1, 10, SCROLLBACK_ROWS);
+        let mut restored = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
         restored.process(&checkpoint);
         assert_eq!(terminal.screen().contents(), "wrapped");
         assert_eq!(restored.screen().contents(), "wrapped");
@@ -800,12 +811,14 @@ mod tests {
 
     #[test]
     fn checkpoint_keeps_partial_sequences_across_resize() {
-        let mut original = TerminalState::new(6, 40);
+        let (initial_rows, initial_cols) = validate_size(6, 40).unwrap();
+        let (rows, cols) = validate_size(8, 50).unwrap();
+        let mut original = TerminalState::new(initial_rows, initial_cols);
         original.process(b"BEFORE\x1b[31");
-        original.resize(8, 50);
+        original.resize(rows, cols);
         let snapshot = original.checkpoint().unwrap();
         original.process(b"mRED");
-        let mut restored = vt100::Parser::new(8, 50, SCROLLBACK_ROWS);
+        let mut restored = vt100::Parser::new(rows, cols, SCROLLBACK_ROWS);
         restored.process(&snapshot);
         restored.process(b"mRED");
         assert_eq!(restored.screen().contents(), original.screen().contents());
@@ -815,7 +828,8 @@ mod tests {
 
     #[test]
     fn checkpoint_bounds_unfinished_control_strings_and_recovers_after_termination() {
-        let mut terminal = TerminalState::new(6, 40);
+        let (rows, cols) = validate_size(6, 40).unwrap();
+        let mut terminal = TerminalState::new(rows, cols);
         terminal.process(b"\x1b]2;");
         terminal.process(&vec![b'x'; MAX_CHECKPOINT_BYTES]);
         assert!(terminal.pending.len() <= MAX_CHECKPOINT_BYTES);
@@ -830,7 +844,8 @@ mod tests {
 
     #[test]
     fn terminal_queries_use_server_cursor_and_are_generated_once() {
-        let mut terminal = TerminalState::new(6, 40);
+        let (rows, cols) = validate_size(6, 40).unwrap();
+        let mut terminal = TerminalState::new(rows, cols);
         terminal.parser.callbacks_mut().enabled = true;
         terminal.process(b"\x1b[3;7H\x1b[5n\x1b[6n\x1b[c\x1b[?6n\x1b[>c");
         assert_eq!(

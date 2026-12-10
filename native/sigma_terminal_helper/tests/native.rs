@@ -106,6 +106,14 @@ fn checkpoint_bytes(helper: &mut Helper, request_id: &str) -> Vec<u8> {
     BASE64.decode(checkpoint["data"].as_str().unwrap()).unwrap()
 }
 
+fn new_parser(rows: u16, cols: u16, scrollback: usize) -> vt100::Parser {
+    vt100::Parser::new(
+        rows.try_into().unwrap(),
+        cols.try_into().unwrap(),
+        scrollback,
+    )
+}
+
 fn scrollback_contains(parser: &mut vt100::Parser, expected: &str) -> bool {
     parser.screen_mut().set_scrollback(usize::MAX);
     let history_len = parser.screen().scrollback();
@@ -171,7 +179,7 @@ fn fragmented_utf8_and_csi_are_included_at_the_checkpoint_watermark() {
     let checkpoint = helper.event("checkpoint");
     assert_eq!(checkpoint["seq"].as_u64(), Some(last_seq));
     let bytes = BASE64.decode(checkpoint["data"].as_str().unwrap()).unwrap();
-    let mut restored = vt100::Parser::new(24, 80, 0);
+    let mut restored = new_parser(24, 80, 0);
     restored.process(&bytes);
     assert!(restored.screen().contents().contains("€RED"));
     helper.send(json!({"op": "close"}));
@@ -248,7 +256,7 @@ fn checkpoint_restores_alternate_screen_while_control_is_detached() {
     helper.send(json!({"op": "checkpoint", "request_id": "detached-1"}));
     let checkpoint = helper.event("checkpoint");
     let bytes = BASE64.decode(checkpoint["data"].as_str().unwrap()).unwrap();
-    let mut restored = vt100::Parser::new(24, 80, 0);
+    let mut restored = new_parser(24, 80, 0);
     restored.process(&bytes);
     assert!(restored.screen().contents().contains("ALT-SCREEN"));
     assert!(restored.screen().alternate_screen());
@@ -268,7 +276,7 @@ fn checkpoint_restores_bounded_normal_scrollback_and_current_state() {
 
     let bytes = checkpoint_bytes(&mut helper, "normal-history");
     assert!(bytes.len() <= 2 * 1024 * 1024);
-    let mut restored = vt100::Parser::new(6, 40, 1_000);
+    let mut restored = new_parser(6, 40, 1_000);
     restored.process(&bytes);
 
     assert!(restored.screen().contents().contains("CURRENT"));
@@ -292,7 +300,7 @@ fn alternate_checkpoint_restores_inactive_normal_screen_and_history() {
     helper.event("resized");
 
     let bytes = checkpoint_bytes(&mut helper, "dual-buffer");
-    let mut restored = vt100::Parser::new(8, 50, 1_000);
+    let mut restored = new_parser(8, 50, 1_000);
     restored.process(&bytes);
     assert!(restored.screen().alternate_screen());
     assert!(restored.screen().contents().contains("ALT-CONTENT"));
@@ -314,7 +322,7 @@ fn fragmented_alternate_entry_preserves_the_normal_buffer() {
     helper.output_until("ALT-AFTER");
 
     let bytes = checkpoint_bytes(&mut helper, "fragmented-alt");
-    let mut restored = vt100::Parser::new(6, 40, 1_000);
+    let mut restored = new_parser(6, 40, 1_000);
     restored.process(&bytes);
     assert!(restored.screen().alternate_screen());
     assert!(restored.screen().contents().contains("ALT-AFTER"));
@@ -400,7 +408,7 @@ fn terminal_state_emits_final_checkpoint_after_output_before_exit() {
     let checkpoint = helper.event("checkpoint");
     assert_eq!(checkpoint["request_id"], "final");
     assert_eq!(checkpoint["seq"], last_sequence);
-    let mut restored = vt100::Parser::new(6, 40, 1_000);
+    let mut restored = new_parser(6, 40, 1_000);
     restored.process(&BASE64.decode(checkpoint["data"].as_str().unwrap()).unwrap());
     assert!(restored.screen().contents().contains("FINAL-SCREEN"));
     assert_eq!(helper.event("shell_exit")["status"], 7);

@@ -22,7 +22,7 @@ pub struct CleanupResult {
 }
 
 pub fn process_identity(pid: u32) -> Result<ProcessIdentity> {
-    let system = process_system();
+    let system = process_system()?;
     identity_from(&system, pid)
 }
 
@@ -59,28 +59,28 @@ pub fn wait_for_session_identity(pid: u32, budget: Duration) -> Result<ProcessId
     }
 }
 
-pub fn session_members(identity: &ProcessIdentity) -> Vec<ProcessIdentity> {
-    let system = process_system();
-    members_from(&system, identity.sid)
+pub fn session_members(identity: &ProcessIdentity) -> Result<Vec<ProcessIdentity>> {
+    let system = process_system()?;
+    Ok(members_from(&system, identity.sid))
 }
 
-pub fn cleanup_session(identity: &ProcessIdentity, budget: Duration) -> CleanupResult {
+pub fn cleanup_session(identity: &ProcessIdentity, budget: Duration) -> Result<CleanupResult> {
     let started = Instant::now();
     let graceful_deadline = started + budget.mul_f32(0.6);
     let mut identity_conflict = false;
-    identity_conflict |= signal_session(identity, SIGHUP);
-    identity_conflict |= signal_session(identity, SIGTERM);
+    identity_conflict |= signal_session(identity, SIGHUP)?;
+    identity_conflict |= signal_session(identity, SIGTERM)?;
 
     while started.elapsed() < budget {
-        let (remaining, conflict) = verified_session_members(identity);
+        let (remaining, conflict) = verified_session_members(identity)?;
         identity_conflict |= conflict;
         if remaining.is_empty() {
-            return CleanupResult {
+            return Ok(CleanupResult {
                 complete: !identity_conflict,
                 elapsed_ms: started.elapsed().as_millis(),
                 remaining,
                 identity_conflict,
-            };
+            });
         }
 
         if Instant::now() >= graceful_deadline && !conflict {
@@ -89,14 +89,14 @@ pub fn cleanup_session(identity: &ProcessIdentity, budget: Duration) -> CleanupR
         thread::sleep(Duration::from_millis(20));
     }
 
-    let (remaining, conflict) = verified_session_members(identity);
+    let (remaining, conflict) = verified_session_members(identity)?;
     identity_conflict |= conflict;
-    CleanupResult {
+    Ok(CleanupResult {
         complete: remaining.is_empty() && !identity_conflict,
         elapsed_ms: started.elapsed().as_millis(),
         remaining,
         identity_conflict,
-    }
+    })
 }
 
 pub fn verify_session_leader(identity: &ProcessIdentity) -> Result<()> {
@@ -110,8 +110,9 @@ pub fn verify_session_leader(identity: &ProcessIdentity) -> Result<()> {
     Ok(())
 }
 
-fn process_system() -> System {
+fn process_system() -> Result<System> {
     System::new_with_specifics(RefreshKind::nothing().with_processes(process_refresh_kind()))
+        .context("failed to read the process table")
 }
 
 fn process_refresh_kind() -> ProcessRefreshKind {
@@ -149,23 +150,21 @@ fn identity_from(system: &System, pid: u32) -> Result<ProcessIdentity> {
     })
 }
 
-fn verified_session_members(identity: &ProcessIdentity) -> (Vec<ProcessIdentity>, bool) {
-    let members = session_members(identity);
+fn verified_session_members(identity: &ProcessIdentity) -> Result<(Vec<ProcessIdentity>, bool)> {
+    let members = session_members(identity)?;
     let leader_conflict = members
         .iter()
         .any(|member| member.pid == identity.pid && member.started_at != identity.started_at);
 
-    (members, leader_conflict)
+    Ok((members, leader_conflict))
 }
 
-fn signal_session(identity: &ProcessIdentity, signal: libc::c_int) -> bool {
-    let (members, conflict) = verified_session_members(identity);
-    if conflict {
-        true
-    } else {
+fn signal_session(identity: &ProcessIdentity, signal: libc::c_int) -> Result<bool> {
+    let (members, conflict) = verified_session_members(identity)?;
+    if !conflict {
         signal_members(&members, signal);
-        false
     }
+    Ok(conflict)
 }
 
 fn signal_members(members: &[ProcessIdentity], signal: libc::c_int) {
