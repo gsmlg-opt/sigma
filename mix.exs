@@ -34,11 +34,16 @@ defmodule Sigma.MixProject do
       setup: [
         "deps.get",
         fn _args -> build_command_helper() end,
+        "backplane.mcp.stdio.build",
         &build_code_mode_runner/1,
         "assets.setup",
         "assets.build"
       ],
-      "phx.server": [fn _args -> build_command_helper() end, "phx.server"],
+      "phx.server": [
+        fn _args -> build_command_helper() end,
+        "backplane.mcp.stdio.build",
+        "phx.server"
+      ],
       "sigma.run": ["phx.server"],
       "sigma.rel-build": ["assets.build", &build_release/1],
       "sigma.rel-run": ["sigma.rel-build", &run_release/1],

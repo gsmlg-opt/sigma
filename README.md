@@ -36,7 +36,7 @@ The original TypeScript `pi` project is [earendil-works/pi](https://github.com/e
 - Elixir `~> 1.18` (CI uses 1.18.4)
 - Erlang/OTP 28 (CI uses 28.5)
 - Rust (`rustc` / `cargo`) for the terminal helper in `native/sigma_terminal_helper`
-- A C compiler for Backplane's LocalCommand session helper (`mix backplane.command.build`, required on macOS)
+- A C compiler for Backplane's command helper and plugin MCP stdio guardian
 - Node.js or Bun for web assets (`mix assets.setup`)
 - API credentials for Anthropic or an OpenAI-compatible provider
 
@@ -47,7 +47,7 @@ mix setup
 mix phx.server
 ```
 
-`mix setup` runs `deps.get`, `backplane.command.build`, the public `backplane.code_mode.build` task, `assets.setup`, and `assets.build`. On macOS, `mix phx.server` and its alias `mix sigma.run` also build Backplane's LocalCommand session helper into the dependency's `priv/bin` before starting Phoenix.
+`mix setup` fetches dependencies and builds the platform command helper, plugin MCP stdio guardian, Code Mode runner, and web assets. `mix phx.server` and its alias `mix sigma.run` prepare the command helper and stdio guardian before starting Phoenix so installed plugins can start their local MCP servers.
 
 `mix sigma.rel-run` builds the frontend assets, overwrites the `sigma` release for the current Mix environment, and runs it in the foreground.
 
