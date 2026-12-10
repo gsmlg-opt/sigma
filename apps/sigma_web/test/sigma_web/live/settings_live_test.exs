@@ -293,7 +293,12 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert [%{"name" => "GitHub Token"}] = grid_rows(view, "credentials-table")
       grid_query(view, "credentials-table", %{"filters" => []})
 
-      render_click(view, "add_credential")
+      assert %{
+               "showTotal" => "range",
+               "toolbarActions" => [%{"name" => "add_credential", "primary" => true}]
+             } = grid_snapshot(view, "credentials-table")
+
+      grid_toolbar_action(view, "credentials-table", "add_credential")
 
       new_credential_html = render(view)
 
@@ -604,7 +609,13 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert html =~ "MCP Servers"
       assert html =~ Sigma.Session.ConfigManager.mcp_file()
 
-      render_click(view, "new_mcp_server")
+      assert %{
+               "emptyMessage" => "No MCP servers configured",
+               "rows" => [],
+               "toolbarActions" => [%{"name" => "new_mcp_server", "primary" => true}]
+             } = grid_snapshot(view, "mcp-servers-table")
+
+      grid_toolbar_action(view, "mcp-servers-table", "new_mcp_server")
 
       new_server_html = render(view)
 

@@ -18,8 +18,8 @@ function rowActions(row, prefix, edit, remove) {
   const action = (name, label, event, icon, color) => h(Button, {
     id: `${prefix}-${name}-${row.id}`,
     type: "button",
-    size: "sm",
-    shape: "circle",
+    size: "xs",
+    shape: "square",
     appearance: "ghost",
     className: "p-0",
     color,
@@ -27,13 +27,17 @@ function rowActions(row, prefix, edit, remove) {
     "aria-label": label,
     "phx-click": event,
     "phx-value-id": row.id,
-  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: `#settings-grid-icon-${icon}` })))
+  }, gridIcon(`settings-grid-icon-${icon}`))
 
-  return h("div", { className: "flex flex-wrap gap-2" },
+  return h("div", { className: "data-grid-row-actions" },
     action("edit", "Edit", edit, "pencil-outline"),
     action("delete", "Delete", remove, "delete-outline", "error"),
   )
+}
+
+function gridIcon(id) {
+  return h("svg", { width: 16, height: 16, viewBox: "0 0 24 24", "aria-hidden": true },
+    h("use", { href: `#${id}` }))
 }
 
 function selectionCheckbox(selected, label, attributes) {
@@ -141,10 +145,10 @@ function pluginActions(_, row) {
   if (!row.upgrade) return null
 
   const label = "Install latest release"
-  return h(Button, {
+  return h("div", { className: "data-grid-row-actions" }, h(Button, {
     type: "button",
-    size: "sm",
-    shape: "circle",
+    size: "xs",
+    shape: "square",
     appearance: "ghost",
     className: "p-0",
     disabled: row.busy,
@@ -153,8 +157,7 @@ function pluginActions(_, row) {
     "phx-click": "install_plugin_release",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
-  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: "#plugin-download-icon" })))
+  }, gridIcon("plugin-download-icon")))
 }
 
 function sourceBadge(value, row) {
@@ -189,8 +192,8 @@ function marketplaceActions(_, row) {
   const editButton = h(Button, {
     id: `marketplace-edit-${row.id}`,
     type: "button",
-    size: "sm",
-    shape: "circle",
+    size: "xs",
+    shape: "square",
     appearance: "ghost",
     className: "p-0",
     title: editLabel,
@@ -198,19 +201,18 @@ function marketplaceActions(_, row) {
     "phx-click": "edit_marketplace",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
-  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: "#marketplace-edit-icon" })))
+  }, gridIcon("marketplace-edit-icon"))
 
   if (row.builtin) {
-    return h("div", { className: "flex flex-wrap gap-2" }, editButton)
+    return h("div", { className: "data-grid-row-actions" }, editButton)
   }
 
   const deleteLabel = "Delete marketplace"
   const deleteButton = h(Button, {
     id: `marketplace-delete-${row.id}`,
     type: "button",
-    size: "sm",
-    shape: "circle",
+    size: "xs",
+    shape: "square",
     appearance: "ghost",
     className: "p-0",
     color: "error",
@@ -219,10 +221,9 @@ function marketplaceActions(_, row) {
     "phx-click": "delete_marketplace",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
-  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: "#marketplace-delete-icon" })))
+  }, gridIcon("marketplace-delete-icon"))
 
-  return h("div", { className: "flex flex-wrap gap-2" }, editButton, deleteButton)
+  return h("div", { className: "data-grid-row-actions" }, editButton, deleteButton)
 }
 
 function mcpActions(_, row) {
@@ -262,6 +263,7 @@ function skillDescription(value, row) {
 
 export const SettingsDataGrid = createDuskmoonDataGrid({
   mountRoot: mountGrid,
+  actionIcons: { plus: gridIcon("settings-grid-icon-plus") },
   renderers: {
     code: (value) => h("code", { className: "break-all text-xs" }, value),
     credentialActions: (_, row) => rowActions(row, "credential", "edit_credential", "confirm_delete_credential"),

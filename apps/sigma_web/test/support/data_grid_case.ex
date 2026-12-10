@@ -28,6 +28,16 @@ defmodule Sigma.Web.DataGridCase do
     query = Map.merge(grid_snapshot(view, id)["query"], changes)
     request = System.unique_integer([:monotonic, :positive])
 
+    grid_event(view, id, "query", query, request)
+
+    request
+  end
+
+  def grid_toolbar_action(view, id, action) do
+    grid_event(view, id, "toolbar", %{"action" => action}, 1)
+  end
+
+  defp grid_event(view, id, type, value, request) do
     [target] =
       view
       |> element("#" <> id)
@@ -39,12 +49,10 @@ defmodule Sigma.Web.DataGridCase do
     |> with_target(target)
     |> render_hook("data_grid.event", %{
       "id" => id,
-      "type" => "query",
+      "type" => type,
       "instanceId" => "test-grid",
       "requestId" => request,
-      "value" => query
+      "value" => value
     })
-
-    request
   end
 end

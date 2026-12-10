@@ -67,6 +67,20 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   @impl true
+  def handle_info(
+        {:settings_grid_action, "credentials-table", "add_credential"},
+        %{assigns: %{live_action: :credentials}} = socket
+      ),
+      do: handle_event("add_credential", %{}, socket)
+
+  def handle_info(
+        {:settings_grid_action, "mcp-servers-table", "new_mcp_server"},
+        %{assigns: %{live_action: :mcp}} = socket
+      ),
+      do: handle_event("new_mcp_server", %{}, socket)
+
+  def handle_info({:settings_grid_action, _, _}, socket), do: {:noreply, socket}
+
   def handle_info({:settings_grid_search, "skills-table", nil, keyword}, socket) do
     if socket.assigns.live_action == :skills do
       {:noreply, assign(socket, :skills_query, keyword)}
@@ -584,7 +598,7 @@ defmodule Sigma.Web.SettingsLive do
     ~H"""
     <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
       <defs>
-        <.dm_mdi :for={icon <- ~w(pencil-outline delete-outline)} id={"settings-grid-icon-#{icon}"} name={icon} width="24" height="24" />
+        <.dm_mdi :for={icon <- ~w(plus pencil-outline delete-outline)} id={"settings-grid-icon-#{icon}"} name={icon} width="24" height="24" />
       </defs>
     </svg>
     """
@@ -611,44 +625,29 @@ defmodule Sigma.Web.SettingsLive do
       SettingsDataGrid.column(:name, "Name", minWidth: 240),
       SettingsDataGrid.column(:id, "Credential ID", width: 200, renderer: "code"),
       SettingsDataGrid.column(:preview, "Secret Key", searchable: false, renderer: "code"),
-      SettingsDataGrid.column(:actions, "Actions",
-        searchable: false,
-        renderer: "credentialActions"
-      )
+      SettingsDataGrid.action_column("credentialActions", 96)
     ]
 
     assigns = assign(assigns, rows: rows, columns: columns)
 
     ~H"""
     <div class="space-y-6">
-      <div class="flex justify-between items-center text-on-surface">
-        <h2 class="text-2xl font-bold font-display">API Credentials</h2>
-        <.dm_btn
-          id="credential-new-btn"
-          phx-click="add_credential"
-          variant="primary"
-          size="sm"
-        >
-          <:prefix><.dm_mdi name="plus" /></:prefix>
-          Add Key
-        </.dm_btn>
-      </div>
+      <h2 class="text-2xl font-bold font-display text-on-surface">API Credentials</h2>
 
-      <div
-        :if={@rows == []}
-        class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
-      >
-        <.dm_mdi name="key-off-outline" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
-        <p class="font-semibold text-on-surface">No credentials configured</p>
-      </div>
-
-      <.grid_action_icons :if={@rows != []} />
+      <.grid_action_icons />
       <.live_component
-        :if={@rows != []}
         module={SettingsDataGrid}
         id="credentials-table"
         columns={@columns}
         rows={@rows}
+        empty_message="No credentials configured"
+        toolbar_action={%{
+          name: "add_credential",
+          label: "Add Key",
+          description: "Add an API credential.",
+          icon: "plus",
+          primary: true
+        }}
       />
 
       <.dm_modal :if={@form} id="credential-settings-modal" phx-hook="ModalHook" size="md" hide_close={true}>
@@ -1041,7 +1040,7 @@ defmodule Sigma.Web.SettingsLive do
         wrap: true
       ),
       SettingsDataGrid.column(:linked_values, "Linked Values", width: 150),
-      SettingsDataGrid.column(:actions, "Actions", searchable: false, renderer: "mcpActions")
+      SettingsDataGrid.action_column("mcpActions", 128)
     ]
 
     assigns =
@@ -1054,32 +1053,25 @@ defmodule Sigma.Web.SettingsLive do
 
     ~H"""
     <div class="space-y-6">
-      <div class="flex justify-between items-center text-on-surface">
-        <div>
-          <h2 class="text-2xl font-bold font-display">MCP Servers</h2>
-          <p class="text-sm text-on-surface-variant font-mono mt-1">{@file}</p>
-        </div>
-        <.dm_btn id="mcp-new-server-btn" phx-click="new_mcp_server" variant="primary" size="sm">
-          <:prefix><.dm_mdi name="plus" /></:prefix>
-          New Server
-        </.dm_btn>
+      <div class="text-on-surface">
+        <h2 class="text-2xl font-bold font-display">MCP Servers</h2>
+        <p class="text-sm text-on-surface-variant font-mono mt-1">{@file}</p>
       </div>
 
-      <div
-        :if={@rows == []}
-        class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
-      >
-        <.dm_mdi name="server-network-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
-        <p class="font-semibold text-on-surface">No MCP servers configured</p>
-      </div>
-
-      <.grid_action_icons :if={@rows != []} />
+      <.grid_action_icons />
       <.live_component
-        :if={@rows != []}
         module={SettingsDataGrid}
         id="mcp-servers-table"
         columns={@columns}
         rows={@rows}
+        empty_message="No MCP servers configured"
+        toolbar_action={%{
+          name: "new_mcp_server",
+          label: "New Server",
+          description: "Add an MCP server.",
+          icon: "plus",
+          primary: true
+        }}
       />
 
       <.dm_modal :if={@form} id="mcp-server-modal" phx-hook="ModalHook" size="xl" hide_close={true}>

@@ -110,11 +110,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
             width: 104,
             renderer: "marketplaceEnabled"
           ),
-          SettingsDataGrid.column(:actions, "Actions",
-            width: 96,
-            searchable: false,
-            renderer: "marketplaceActions"
-          )
+          SettingsDataGrid.action_column("marketplaceActions", 96)
         ]
       )
 
@@ -195,11 +191,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
             renderer: "pluginEnabled",
             sort: %{directions: ["asc", "desc"]}
           ),
-          SettingsDataGrid.column(:actions, "Actions",
-            width: 86,
-            searchable: false,
-            renderer: "pluginActions"
-          )
+          SettingsDataGrid.action_column("pluginActions", 86)
         ]
       )
 

@@ -36,6 +36,10 @@ defmodule Sigma.Web.SettingsDataGrid do
     column(field, label, Keyword.merge(opts, valueType: "enum", filter: filter))
   end
 
+  def action_column(renderer, width) do
+    column(:actions, "Actions", renderer: renderer, width: width, pin: "right", searchable: false)
+  end
+
   def search(query), do: Map.take(query, ["keyword", "filters"])
 
   def selection_column(id) do
@@ -77,6 +81,8 @@ defmodule Sigma.Web.SettingsDataGrid do
       |> assign(:reset_key, assigns[:reset_key])
       |> assign(:selection_target, assigns[:selection_target])
       |> assign(:track_search, assigns[:track_search] || false)
+      |> assign(:toolbar_action, assigns[:toolbar_action])
+      |> assign(:empty_message, assigns[:empty_message])
 
     socket =
       cond do
@@ -99,10 +105,13 @@ defmodule Sigma.Web.SettingsDataGrid do
         columns={@page_columns}
         rows={@page_rows}
         row_count={@row_count}
-        show_total={true}
+        show_total="range"
         query={@query}
         mode="server"
         density="compact"
+        font_size={13}
+        empty_message={empty_message(@rows, @empty_message)}
+        toolbar_actions={if @toolbar_action, do: [@toolbar_action]}
         selectable={false}
         row_actions={false}
         target={@myself}
@@ -111,7 +120,19 @@ defmodule Sigma.Web.SettingsDataGrid do
     """
   end
 
+  defp empty_message([], message), do: message
+  defp empty_message(_rows, _message), do: nil
+
   @impl true
+  def handle_event(
+        "data_grid.event",
+        %{"id" => id, "type" => "toolbar", "value" => %{"action" => action}},
+        %{assigns: %{id: id, toolbar_action: %{name: action}}} = socket
+      ) do
+    send(self(), {:settings_grid_action, id, action})
+    {:noreply, socket}
+  end
+
   def handle_event(
         "data_grid.event",
         %{"id" => id, "instanceId" => instance, "requestId" => request, "type" => type} = token,
@@ -134,7 +155,8 @@ defmodule Sigma.Web.SettingsDataGrid do
         end
 
         socket =
-          if search_changed? and match?(%Phoenix.LiveComponent.CID{}, socket.assigns.selection_target) do
+          if search_changed? and
+               match?(%Phoenix.LiveComponent.CID{}, socket.assigns.selection_target) do
             send_update(socket.assigns.selection_target, clear_selection: true)
             update(socket, :rows, fn rows -> Enum.map(rows, &Map.put(&1, :selected, false)) end)
           else
@@ -375,6 +397,7 @@ defmodule Sigma.Web.SettingsDataGrid do
           query: assigns.query,
           rows: assigns.page_rows,
           rowCount: assigns.row_count,
+          emptyMessage: empty_message(assigns.rows, assigns.empty_message),
           loading: false
         },
         props
