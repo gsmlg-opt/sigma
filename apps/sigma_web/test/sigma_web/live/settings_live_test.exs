@@ -488,7 +488,7 @@ defmodule Sigma.Web.SettingsLiveTest do
 
       {:ok, view, html} = live(conn, "/settings/skills")
 
-      assert html =~ "Loading settings data"
+      refute html =~ "Loading settings data"
 
       html = render_async(view, 500)
 

@@ -25,6 +25,12 @@ defmodule Sigma.Web.SkillInventory do
     :exit, {_reason, {GenServer, :call, _args}} -> {:error, :inventory_unavailable}
   end
 
+  def cached(key) do
+    GenServer.call(__MODULE__, {:cached, key})
+  catch
+    :exit, {_reason, {GenServer, :call, _args}} -> :miss
+  end
+
   defp ensure_started do
     if Process.whereis(__MODULE__) do
       :ok
@@ -42,6 +48,8 @@ defmodule Sigma.Web.SkillInventory do
   def init(nil), do: {:ok, %{entries: [], loading: %{}}}
 
   @impl true
+  def handle_call({:cached, key}, _from, state), do: {:reply, lookup_entry(state, key), state}
+
   def handle_call({:fetch, key, load, refresh?}, from, state) do
     case {state.loading[key], lookup_entry(state, key), refresh?} do
       {{ref, waiters}, _, _} ->
@@ -76,18 +84,40 @@ defmodule Sigma.Web.SkillInventory do
   defp complete(state, ref, reply) do
     case Enum.find(state.loading, fn {_key, {pending_ref, _waiters}} -> pending_ref == ref end) do
       {key, {^ref, waiters}} ->
+        {reply, entries} = snapshot(state.entries, key, reply)
         Enum.each(waiters, &GenServer.reply(&1, reply))
-        entries = List.keydelete(state.entries, key, 0)
-        %{state | loading: Map.delete(state.loading, key), entries: remember(entries, key, reply)}
+        %{state | loading: Map.delete(state.loading, key), entries: entries}
 
       nil ->
         state
     end
   end
 
-  defp remember(entries, {_agent_dir, :remote, _source}, {:ok, %{diagnostics: [_ | _]}}),
-    do: entries
+  defp snapshot(entries, key, {:ok, %{catalog_complete?: false} = partial}) do
+    case List.keyfind(entries, key, 0) do
+      {^key, previous} ->
+        remote = Enum.reject(previous.skills, &match?(%{source: :plugin}, &1))
+        plugins = Enum.filter(partial.skills, &match?(%{source: :plugin}, &1))
 
-  defp remember(entries, key, {:ok, result}), do: Enum.take([{key, result} | entries], @capacity)
-  defp remember(entries, _key, {:error, _reason}), do: entries
+        stale =
+          Map.merge(previous, %{
+            stale?: true,
+            skills: remote ++ plugins,
+            diagnostics: partial.diagnostics
+          })
+
+        {{:ok, stale}, List.keyreplace(entries, key, 0, {key, stale})}
+
+      nil ->
+        {{:ok, partial}, entries}
+    end
+  end
+
+  defp snapshot(entries, key, {:ok, result}) do
+    result = Map.put(result, :cached_at, DateTime.utc_now(:second))
+    entries = [{key, result} | List.keydelete(entries, key, 0)]
+    {{:ok, result}, Enum.take(entries, @capacity)}
+  end
+
+  defp snapshot(entries, _key, {:error, _reason} = error), do: {error, entries}
 end

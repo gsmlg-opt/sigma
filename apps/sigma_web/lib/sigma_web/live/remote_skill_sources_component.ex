@@ -29,7 +29,9 @@ defmodule Sigma.Web.RemoteSkillSourcesComponent do
           <.dm_badge variant="ghost" size="sm">{if @configuration.mode == "local", do: "Local", else: "Remote"}</.dm_badge>
         </div>
         <div class="flex flex-wrap gap-2">
-          <.dm_btn id="refresh-skills" type="button" variant="ghost" phx-click="refresh_skills">Refresh</.dm_btn>
+          <.dm_btn id="refresh-skills" type="button" variant="ghost" phx-click="refresh_skills" disabled={@refreshing}>
+            {if @refreshing, do: "Refreshing…", else: "Refresh"}
+          </.dm_btn>
           <.dm_btn id="configure-skills" type="button" variant="outline" phx-click="configure_skills" phx-target={@myself}>
             Configure
           </.dm_btn>

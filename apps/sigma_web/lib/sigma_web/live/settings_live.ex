@@ -124,6 +124,23 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   @impl true
+  def handle_async(
+        {:skills_inventory, key},
+        reply,
+        %{assigns: %{skills_inventory_key: key}} = socket
+      ) do
+    inventory =
+      case reply do
+        {:ok, {:ok, result}} -> AsyncResult.ok(result)
+        _ -> AsyncResult.failed(socket.assigns.skills_inventory, :inventory_unavailable)
+      end
+
+    {:noreply, assign(socket, :skills_inventory, inventory)}
+  end
+
+  def handle_async({:skills_inventory, _old_key}, _reply, socket), do: {:noreply, socket}
+
+  @impl true
   def render(assigns) do
     nav_action =
       if general_settings_action?(assigns.live_action), do: :general, else: assigns.live_action
@@ -201,15 +218,19 @@ defmodule Sigma.Web.SettingsLive do
                     id="skill-source-settings"
                     configuration={@skills_source}
                     revision={@skills_config_revision}
+                    refreshing={!!@skills_inventory.loading}
                   />
-                  <.settings_async_result :let={data} assign={@skills_inventory}>
-                    <.render_skills
-                      skills={current_skills(assigns)}
-                      diagnostics={data.diagnostics}
-                      query={@skills_query}
-                      selected_skill_ids={@selected_skill_ids}
-                    />
-                  </.settings_async_result>
+                  <p :if={@skills_inventory.failed} role="alert">Could not refresh skills. Try Refresh again.</p>
+                  <.render_skills
+                    :if={@skills_inventory.ok?}
+                    skills={current_skills(assigns)}
+                    diagnostics={@skills_inventory.result.diagnostics}
+                    query={@skills_query}
+                    selected_skill_ids={@selected_skill_ids}
+                  />
+                  <p :if={@skills_inventory.result && @skills_inventory.result[:stale?]} role="status">
+                    Showing the list cached at {@skills_inventory.result[:cached_at]}.
+                  </p>
                 </div>
               <% :mcp -> %>
                 <.settings_async_result :let={data} assign={@settings_data}>
@@ -1834,7 +1855,13 @@ defmodule Sigma.Web.SettingsLive do
       {Map.delete(source, :disabled_skill_keys), :crypto.hash(:sha256, credential), plugin_fp}
 
     {{ConfigManager.agent_dir(), :remote, connection},
-     fn -> merge_plugin_skills(RemoteAdapter.inventory([source]), PluginInventory.skills()) end}
+     fn ->
+       catalog = RemoteAdapter.inventory([source])
+
+       catalog
+       |> merge_plugin_skills(PluginInventory.skills())
+       |> Map.put(:catalog_complete?, catalog.diagnostics == [])
+     end}
   end
 
   defp skill_inventory_request(%{mode: "local"}) do
@@ -1858,16 +1885,30 @@ defmodule Sigma.Web.SettingsLive do
   defp disabled_local_skills("remote"), do: MapSet.new()
 
   defp load_skill_inventory(socket, key, load, refresh?) do
-    socket
-    |> cancel_async(:skills_inventory)
-    |> assign(:skills_inventory_key, key)
-    |> assign(:skills_inventory, AsyncResult.loading())
-    |> assign_async(:skills_inventory, fn ->
-      case SkillInventory.fetch(key, load, refresh?) do
-        {:ok, result} -> {:ok, %{skills_inventory: result}}
-        {:error, reason} -> {:error, reason}
+    previous_key = socket.assigns.skills_inventory_key
+    socket = assign(socket, :skills_inventory_key, key)
+
+    socket =
+      if previous_key != key,
+        do: cancel_async(socket, {:skills_inventory, previous_key}),
+        else: socket
+
+    cached = SkillInventory.cached(key)
+
+    inventory =
+      case cached do
+        {:ok, result} -> AsyncResult.ok(result)
+        :miss when previous_key == key -> socket.assigns.skills_inventory
+        :miss -> AsyncResult.loading()
       end
-    end)
+
+    if refresh? or cached == :miss do
+      socket
+      |> assign(:skills_inventory, AsyncResult.loading(inventory))
+      |> start_async({:skills_inventory, key}, fn -> SkillInventory.fetch(key, load, refresh?) end)
+    else
+      assign(socket, :skills_inventory, inventory)
+    end
   end
 
   defp current_skills(%{

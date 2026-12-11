@@ -397,7 +397,9 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
       end
     end)
 
-    assert conn |> get("/settings/skills") |> html_response(200) =~ "Loading settings data"
+    html = conn |> get("/settings/skills") |> html_response(200)
+    refute html =~ "Loading settings data"
+    refute html =~ "No skills found"
     refute Process.whereis(Sigma.Web.SkillInventory)
 
     {:ok, view, _} = live(conn, "/settings/skills")
@@ -419,21 +421,25 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
         send(owner, {:catalog_load, URI.parse(request.url).path, self()})
 
         receive do
-          :finish_catalog -> :ok
+          :finish_catalog ->
+            {:ok,
+             %{
+               status: 200,
+               body:
+                 ~s({"protocol_version":"1","data":[{"skill_id":"cached","name":"Cached Skill","publication_status":"ready"}],"next_cursor":null})
+             }}
+
+          :catalog_unavailable ->
+            {:ok, %{status: 503, body: ""}}
         after
           3000 -> flunk("catalog fixture was not released")
         end
-
-        {:ok,
-         %{
-           status: 200,
-           body:
-             ~s({"protocol_version":"1","data":[{"skill_id":"cached","name":"Cached Skill","publication_status":"ready"}],"next_cursor":null})
-         }}
       end
     )
 
-    {:ok, first, _} = live(conn, "/settings/skills")
+    {:ok, first, cold} = live(conn, "/settings/skills")
+    refute cold =~ "Loading settings data"
+    refute cold =~ "No skills found"
     assert_receive {:catalog_load, "/skill-protocol/v1/catalog", task}, 1000
     {:ok, concurrent, _} = live(conn, "/settings/skills")
     refute_receive {:catalog_load, _, _}
@@ -442,17 +448,26 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     assert render_async(concurrent, 2000) =~ "Cached Skill"
 
     html = conn |> get("/settings/skills") |> html_response(200)
-    assert html =~ "Loading settings data"
-    refute html =~ "Cached Skill"
+    refute html =~ "Loading settings data"
+    assert html =~ "Cached Skill"
 
-    {:ok, second, _} = live(conn, "/settings/skills")
-    assert render_async(second, 2000) =~ "Cached Skill"
+    {:ok, second, connected} = live(conn, "/settings/skills")
+    assert connected =~ "Cached Skill"
     refute_receive {:catalog_load, _, _}
 
     second |> element("#refresh-skills") |> render_click()
     assert_receive {:catalog_load, "/skill-protocol/v1/catalog", task}, 1000
-    send(task, :finish_catalog)
-    assert render_async(second, 2000) =~ "Cached Skill"
+    assert find_skill(second, "Cached Skill")
+    assert conn |> get("/settings/skills") |> html_response(200) =~ "Cached Skill"
+    send(task, :catalog_unavailable)
+    html = render_async(second, 2000)
+
+    assert html =~ "Some skills could not be loaded"
+
+    assert find_skill(second, "Cached Skill")
+    reopened = conn |> get("/settings/skills") |> html_response(200)
+    assert reopened =~ "Cached Skill"
+    assert reopened =~ "Showing the list cached at"
     refute_receive {:catalog_load, _, _}
   end
 
