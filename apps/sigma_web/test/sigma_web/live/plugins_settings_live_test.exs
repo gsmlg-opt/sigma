@@ -11,7 +11,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
   @moduletag :tmp_dir
 
-  setup %{tmp_dir: dir} do
+  setup %{tmp_dir: dir} = context do
     previous = Application.fetch_env(:sigma_session, :agent_dir)
     previous_builtin = Application.fetch_env(:sigma_session, :builtin_plugin_marketplaces)
     previous_global_skills = Application.fetch_env(:sigma_session, :global_skills_dir)
@@ -53,6 +53,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
         "---\r\nname: example\r\ndescription: Installed example\r\n---\r\n  精确原文\r\n"
     }
 
+    files = Map.merge(files, Map.get(context, :extra_files, %{}))
     assert {:ok, artifact} = Archive.pack(files)
     File.write!(Path.join(dir, "artifact.tgz"), artifact)
 
@@ -276,6 +277,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     [first, second] = grid_rows(view, "marketplace-plugins")
     assert first["enabled"] == "Disabled"
     assert second["enabled"] == "Enabled"
+    refute second["busy"]
     toggle_plugin(view, second)
     assert {:ok, []} = enabled_plugins()
     assert [%{"status" => "installed"}] = installations(c)
@@ -819,6 +821,162 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
            ] = grid_rows(view, "plugin-marketplaces-grid")
   end
 
+  test "marketplace diagnostics belong to the installed release and survive grid queries", c do
+    configure!(c)
+    other = c.base_url <> "/other"
+    assert :ok = ConfigManager.add_plugin_marketplace(other, "")
+
+    assert {:ok, installed} =
+             PluginInstallations.set_enabled(
+               c.base_url,
+               "plugin-example",
+               "release-example",
+               true
+             )
+
+    missing = Path.join(c.dir, "absent-plugin")
+    File.rename!(installed["root"], missing)
+    release_file = Path.join(c.dir, "release.json")
+
+    latest =
+      release_file |> File.read!() |> Formata.JSON.decode!() |> Map.put("release_id", "next")
+
+    File.write!(release_file, Formata.JSON.encode!(latest))
+
+    {:ok, view, _} = live(c.conn, "/settings/plugins")
+    settle_async(view)
+    [affected, unaffected] = grid_rows(view, "marketplace-plugins")
+    assert affected["marketplace"] == c.base_url
+    assert affected["upgrade"]
+    assert affected["release"] == "next"
+
+    assert [
+             %{
+               "message" => "installed plugin content could not be read",
+               "plugin_name" => _,
+               "path" => _
+             }
+           ] = affected["diagnostics"]
+
+    assert unaffected["marketplace"] == other
+    assert unaffected["plugin_id"] == affected["plugin_id"]
+    assert unaffected["diagnostics"] == []
+
+    assert Enum.any?(
+             grid_snapshot(view, "marketplace-plugins")["columns"],
+             &(&1["id"] == "name" and &1["renderer"] == "pluginName")
+           )
+
+    before = File.read!(c.log)
+    File.rename!(missing, installed["root"])
+    grid_query(view, "marketplace-plugins", %{"keyword" => "Example tools", "pageSize" => 1})
+    [row] = grid_rows(view, "marketplace-plugins")
+    assert row["diagnostics"] == affected["diagnostics"]
+    select_plugin(view, row)
+    assert [selected] = grid_rows(view, "marketplace-plugins")
+    assert selected["selected"]
+    assert selected["diagnostics"] == affected["diagnostics"]
+
+    grid_query(view, "marketplace-plugins", %{"pageIndex" => 1})
+
+    assert [%{"marketplace" => ^other, "diagnostics" => []}] =
+             grid_rows(view, "marketplace-plugins")
+
+    grid_query(view, "marketplace-plugins", %{"pageIndex" => 0})
+    assert [^selected] = grid_rows(view, "marketplace-plugins")
+    assert File.read!(c.log) == before
+
+    view |> element("#refresh-plugin-catalogs") |> render_click()
+    settle_async(view)
+    assert [%{"diagnostics" => []}] = grid_rows(view, "marketplace-plugins")
+  end
+
+  @tag extra_files: %{
+         "skills/expected-name/SKILL.md" =>
+           "---\nname: declared-name\ndescription: Valid description\n---\nBody"
+       }
+  test "Skills and Plugins show both names for a mismatched installed skill", c do
+    configure!(c)
+
+    assert {:ok, _} =
+             PluginInstallations.set_enabled(c.base_url, "plugin-example", "release-example", true)
+
+    {:ok, skills, _} = live(c.conn, "/settings/skills")
+    render_async(skills, 5_000)
+    [warning] = Enum.filter(grid_rows(skills, "skills-table"), & &1["diagnostic_only"])
+
+    {:ok, plugins, _} = live(c.conn, "/settings/plugins")
+    settle_async(plugins)
+    [plugin] = grid_rows(plugins, "marketplace-plugins")
+
+    for row <- [warning, plugin] do
+      assert %{"field" => "name", "message" => message} =
+               Enum.find(row["diagnostics"], &(&1["path"] == "skills/expected-name/SKILL.md"))
+
+      assert message =~ "declared-name"
+      assert message =~ "expected-name"
+    end
+  end
+
+  test "a warm Skills page retains the remote catalog and its installed plugin warning", c do
+    configure!(c)
+
+    assert {:ok, _} =
+             PluginInstallations.set_enabled(
+               c.base_url,
+               "plugin-example",
+               "release-example",
+               true
+             )
+
+    [installed] = installations(c)
+    File.rename!(installed["root"], Path.join(c.dir, "unavailable-plugin"))
+
+    {:ok, config} =
+      ConfigManager.add_provider(%{
+        "name" => "Skills registry",
+        "credential_id" => "",
+        "kind" => "backplane",
+        "api_type" => "openai",
+        "service_origin" => c.base_url
+      })
+
+    [provider_id] = Map.keys(config["providers"])
+    :ok = ConfigManager.configure_skill_source("remote", "backplane", provider_id)
+
+    {:ok, cold, _} = live(c.conn, "/settings/skills")
+    cold_html = render_async(cold, 5_000)
+    assert_plugin_skill_warning(cold_html)
+    requests_after_cold = catalog_request_count(c)
+    assert requests_after_cold > 0
+
+    conn = get(c.conn, "/settings/skills")
+    initial_html = html_response(conn, 200)
+    {:ok, warm, _} = live(conn)
+    render_async(warm, 5_000)
+
+    assert_plugin_skill_warning(initial_html)
+    assert catalog_request_count(c) == requests_after_cold
+
+    [warning] = Enum.filter(grid_rows(warm, "skills-table"), & &1["diagnostic_only"])
+    render_click(warm, "preview_skill", %{"key" => warning["id"]})
+    refute has_element?(warm, "#skill-preview")
+  end
+
+  defp assert_plugin_skill_warning(html) do
+    rows = grid_rows(html, "skills-table")
+    assert Enum.any?(rows, &(&1["name"] == "Remote Review"))
+
+    assert [
+             %{
+               "selectable" => false,
+               "diagnostics" => [%{"message" => "installed plugin content could not be read"}]
+             }
+           ] = Enum.filter(rows, & &1["diagnostic_only"])
+
+    refute html =~ "Some skills could not be loaded"
+  end
+
   test "enabled plugin skills, MCP servers, and hooks are labeled with plugin source across UI pages",
        c do
     plugin_files = %{
@@ -1186,7 +1344,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     |> with_target(to_string(row["target"]))
     |> render_click("toggle_plugin", %{"id" => row["id"]})
 
-    render_async(view, 5_000)
+    settle_async(view)
   end
 
   defp select_plugin(view, row) do
@@ -1250,6 +1408,9 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
                 if (directory/'break-refresh').exists(): (root/'requests.json').write_text('{')
                 body=(directory/'artifact.tgz').read_bytes()
                 if failure.exists() and failure.read_text() == 'digest': body=b'changed package'
+            elif path == '/skill-protocol/v1/catalog':
+                skill={'skill_id':'review','name':'Remote Review','publication_status':'ready'}
+                body=json.dumps({'protocol_version':'1','data':[skill],'next_cursor':None}).encode()
             elif path.endswith('/catalog'):
                 item=json.loads((directory/'release.json').read_bytes())
                 body=json.dumps({'data':[dict(item,name='Example tools')],'next_cursor':None}).encode()

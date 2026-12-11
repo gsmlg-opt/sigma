@@ -4,7 +4,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
   alias Sigma.Agent.PluginInventory
   alias Sigma.Session.{RepoManager, Skills}
   alias Sigma.Session.Skills.Facade
-  alias Sigma.Web.{SettingsDataGrid, SkillSelection}
+  alias Sigma.Web.{SettingsDataGrid, SkillDiagnosticRows, SkillSelection}
   import Sigma.Web.ProjectSidebar
 
   @impl true
@@ -108,20 +108,6 @@ defmodule Sigma.Web.ProjectSkillsLive do
             </ul>
           </div>
 
-          <div
-            :if={!Enum.empty?(@skills_result.diagnostics)}
-            class="mt-4 rounded-2xl border border-warning/30 bg-warning/10 p-4 text-warning"
-          >
-            <div class="flex items-center gap-2 font-bold mb-2">
-              <.dm_mdi name="alert-outline" class="w-5 h-5" />
-              <span>Some skills could not be loaded</span>
-            </div>
-            <ul class="space-y-1 text-sm">
-              <li :for={diagnostic <- @skills_result.diagnostics}>
-                {diagnostic.message}
-              </li>
-            </ul>
-          </div>
         </div>
       </main>
     </div>
@@ -207,7 +193,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
     </div>
 
     <div
-      :if={Enum.empty?(@skills_result.skills)}
+      :if={@rows == []}
       class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
     >
       <.dm_mdi name="auto-fix-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
@@ -239,7 +225,12 @@ defmodule Sigma.Web.ProjectSkillsLive do
     selected_skill_ids = assigns[:selected_skill_ids] || MapSet.new()
     skills = assigns.skills_result.skills
 
-    rows = skill_grid_rows(skills, selected_skill_ids)
+    scope = if assigns.tab == :project, do: "Repository", else: "Local"
+
+    rows =
+      SkillDiagnosticRows.rows(assigns.skills_result.diagnostics, scope) ++
+        skill_grid_rows(skills, selected_skill_ids)
+
     columns = skill_grid_columns()
 
     assign(assigns,
@@ -405,8 +396,8 @@ defmodule Sigma.Web.ProjectSkillsLive do
   defp skill_grid_columns do
     [
       SettingsDataGrid.selection_column("project-skills-select-all"),
-      SettingsDataGrid.column(:name, "Name", width: 210, wrap: true),
-      SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled"],
+      SettingsDataGrid.column(:name, "Name", width: 210, renderer: "pluginName", wrap: true),
+      SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled", "Unavailable"],
         width: 120,
         renderer: "skillEnabled"
       ),

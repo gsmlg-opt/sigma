@@ -4,7 +4,7 @@ defmodule Sigma.Web.SettingsLive do
   alias Sigma.Agent.{ContextBuilder, PluginInventory}
   alias Sigma.Session.{ConfigEvents, ConfigManager, Providers, Skills}
   alias Sigma.Session.Skills.RemoteAdapter
-  alias Sigma.Web.{SettingsDataGrid, SkillInventory, SkillSelection}
+  alias Sigma.Web.{SettingsDataGrid, SkillDiagnosticRows, SkillInventory, SkillSelection}
   alias Sigma.Web.SkillPreview
   alias Phoenix.LiveView.{AsyncResult, JS}
 
@@ -906,7 +906,10 @@ defmodule Sigma.Web.SettingsLive do
     selected_skill_ids = assigns[:selected_skill_ids] || MapSet.new()
     skills = assigns.skills
 
-    rows = skill_grid_rows(skills, selected_skill_ids)
+    rows =
+      SkillDiagnosticRows.rows(assigns.diagnostics, "Local") ++
+        skill_grid_rows(skills, selected_skill_ids)
+
     columns = skill_grid_columns()
 
     assigns =
@@ -983,17 +986,6 @@ defmodule Sigma.Web.SettingsLive do
         track_search={true}
       />
 
-      <div :if={@diagnostics != []} class="rounded-2xl border border-warning/30 bg-warning/10 p-4 text-warning">
-        <div class="flex items-center gap-2 font-bold mb-2">
-          <.dm_mdi name="alert-outline" class="w-5 h-5" />
-          <span>Some skills could not be loaded</span>
-        </div>
-        <ul class="space-y-1 text-sm">
-          <li :for={diagnostic <- @diagnostics}>
-            {diagnostic.message}
-          </li>
-        </ul>
-      </div>
     </div>
     """
   end

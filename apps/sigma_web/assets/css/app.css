@@ -236,6 +236,19 @@ input[type="radio"].radio-lg {
   white-space: pre-wrap;
 }
 
+.settings-grid-diagnostics[popover] {
+  width: max-content;
+  max-width: min(28rem, calc(100vw - 2rem));
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.settings-grid-diagnostics[popover] .popover-body {
+  max-height: min(24rem, 60dvh);
+  white-space: pre-wrap;
+}
+
 .sigma-session-shell {
   height: calc(100dvh - 64px);
   min-width: 0;

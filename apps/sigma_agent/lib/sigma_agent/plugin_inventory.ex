@@ -68,13 +68,27 @@ defmodule Sigma.Agent.PluginInventory do
   end
 
   @doc "Returns all valid skills provided by currently enabled installed plugins."
-  def skills do
-    {packages, package_diagnostics} = load_packages()
+  def skills, do: skill_inventory(:all)
+
+  @doc "Returns diagnostics attributable to enabled installations in the selected marketplace."
+  def skill_diagnostics(registry_url) when is_binary(registry_url) do
+    skill_inventory(registry_url).diagnostics |> Enum.filter(&Map.has_key?(&1, :plugin_id))
+  end
+
+  defp skill_inventory(scope) do
+    {packages, package_diagnostics} = load_packages(scope)
 
     {skills, skill_diagnostics} =
       Enum.reduce(packages, {[], []}, fn pkg, {acc_skills, acc_diags} ->
         {parsed, diags} = extract_skills(pkg)
-        {acc_skills ++ parsed, acc_diags ++ pkg.package.diagnostics ++ diags}
+
+        owned =
+          Enum.map(
+            pkg.package.diagnostics ++ diags,
+            &attribute_diagnostic(&1, pkg.record, pkg.plugin_name)
+          )
+
+        {acc_skills ++ parsed, acc_diags ++ owned}
       end)
 
     %{
@@ -176,10 +190,10 @@ defmodule Sigma.Agent.PluginInventory do
     end)
   end
 
-  defp load_packages do
+  defp load_packages(scope \\ :all) do
     config = apply(ConfigManager, :get_plugin_config, []) || %{}
 
-    case PluginResources.enabled_installations(config) do
+    case PluginResources.enabled_installations(config, scope) do
       {:ok, records} ->
         Enum.reduce(records, {[], []}, fn record, {pkgs, diags} ->
           with :ok <- PluginSkills.verify(record),
@@ -194,21 +208,26 @@ defmodule Sigma.Agent.PluginInventory do
             {pkgs ++ [pkg], diags}
           else
             {:error, %{message: message}} ->
-              {pkgs, diags ++ [%{path: record["plugin_id"] || ".", message: message}]}
+              diagnostic = %{path: record["plugin_id"] || ".", message: message}
+              {pkgs, diags ++ [attribute_diagnostic(diagnostic, record)]}
 
             {:error, diagnostics} when is_list(diagnostics) ->
-              msg =
-                diagnostics
-                |> Enum.map(&Map.get(&1, :message, inspect(&1)))
-                |> Enum.join("; ")
-
-              {pkgs, diags ++ [%{path: record["plugin_id"] || ".", message: msg}]}
+              {pkgs, diags ++ Enum.map(diagnostics, &attribute_diagnostic(&1, record))}
           end
         end)
 
       {:error, %{message: message}} ->
-        {[], [%{path: ".", message: message}]}
+        {[], [%{source: :plugins, path: ".", message: message}]}
     end
+  end
+
+  defp attribute_diagnostic(diagnostic, record, name \\ nil) do
+    Map.merge(diagnostic, %{
+      plugin_id: record["plugin_id"],
+      plugin_name: name || record["plugin_name"] || record["plugin_id"],
+      registry_url: record["registry_url"],
+      release_id: record["release_id"]
+    })
   end
 
   defp source_id(record) do

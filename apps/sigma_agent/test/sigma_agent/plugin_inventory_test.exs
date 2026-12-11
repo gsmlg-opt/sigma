@@ -9,7 +9,7 @@ defmodule Sigma.Agent.PluginInventoryTest do
 
   @moduletag :tmp_dir
 
-  setup %{tmp_dir: dir} do
+  setup %{tmp_dir: dir} = context do
     previous_agent = Application.fetch_env(:sigma_session, :agent_dir)
     previous_builtin = Application.fetch_env(:sigma_session, :builtin_plugin_marketplaces)
 
@@ -57,6 +57,7 @@ defmodule Sigma.Agent.PluginInventoryTest do
         })
     }
 
+    plugin_files = Map.merge(plugin_files, Map.get(context, :extra_plugin_files, %{}))
     assert {:ok, artifact} = Archive.pack(plugin_files)
     File.write!(Path.join(dir, "artifact.tgz"), artifact)
 
@@ -167,6 +168,80 @@ defmodule Sigma.Agent.PluginInventoryTest do
     assert PluginInventory.hooks() == []
     assert PluginInventory.hook_specs() == []
     assert PluginInventory.active_plugin_count() == 0
+  end
+
+  @tag extra_plugin_files: %{
+         "skills/expected-name/SKILL.md" =>
+           "---\nname: declared-name\ndescription: Valid description\n---\nBody",
+         "skills/no-description/SKILL.md" => "---\nname: no-description\n---\nBody",
+         "skills/bad-flag/SKILL.md" =>
+           "---\nname: bad-flag\ndescription: Valid description\ndisable-model-invocation: not-boolean\n---\nBody",
+         "skills/bad-extension/SKILL.md" =>
+           "---\nname: bad-extension\ndescription: Valid description\nbackplane: invalid\n---\nBody"
+       }
+  test "skill diagnostics preserve the protocol findings and identify the installed release", c do
+    assert :ok = ConfigManager.add_plugin_marketplace(c.url, "")
+
+    assert {:ok, installed} =
+             PluginInstallations.set_enabled(c.url, "plugin-atlas", "release-atlas", true)
+
+    assert %{skills: [%{name: "atlas-check"}], diagnostics: diagnostics} =
+             PluginInventory.skills()
+
+    assert length(diagnostics) == 4
+
+    assert Enum.all?(diagnostics, fn diagnostic ->
+             Map.take(diagnostic, [:plugin_id, :plugin_name, :registry_url, :release_id]) ==
+               %{
+                 plugin_id: "plugin-atlas",
+                 plugin_name: "atlas-tools",
+                 registry_url: c.url,
+                 release_id: "release-atlas"
+               }
+           end)
+
+    by_path = Map.new(diagnostics, &{&1.path, &1})
+    assert {:ok, package} = Backplane.PluginProtocol.load_directory(installed["root"])
+    assert Enum.any?(package.diagnostics, &(&1.path == "skills/expected-name/SKILL.md"))
+
+    for finding <- package.diagnostics do
+      assert Map.take(by_path[finding.path], Map.keys(finding)) == finding
+    end
+
+    assert %{
+             field: "name",
+             reason: :name_directory_mismatch,
+             context: %{declared_name: "declared-name", expected_name: "expected-name"}
+           } = by_path["skills/expected-name/SKILL.md"]
+
+    assert by_path["skills/bad-flag/SKILL.md"].field == "disable-model-invocation"
+    assert by_path["skills/bad-extension/SKILL.md"].message == "backplane metadata is invalid"
+    assert PluginInventory.skill_diagnostics(c.url) == diagnostics
+    assert PluginInventory.skill_diagnostics("https://other.example/marketplace") == []
+  end
+
+  test "verification failures keep the installation identity when no package name is available",
+       c do
+    assert :ok = ConfigManager.add_plugin_marketplace(c.url, "")
+
+    assert {:ok, installed} =
+             PluginInstallations.set_enabled(c.url, "plugin-atlas", "release-atlas", true)
+
+    File.write!(Path.join(installed["root"], "changed.txt"), "changed")
+
+    assert [
+             %{
+               plugin_id: "plugin-atlas",
+               plugin_name: "plugin-atlas",
+               registry_url: url,
+               release_id: "release-atlas",
+               path: "plugin-atlas",
+               message: "installed plugin content changed"
+             }
+           ] =
+             PluginInventory.skill_diagnostics(c.url)
+
+    assert url == c.url
   end
 
   test "active_plugin_count counts distinct active plugins rather than contributed skills (3-skill plugin = 1, MCP-only plugin = 1)",

@@ -378,8 +378,18 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
 
     {:ok, view, _} = live(conn, "/settings/skills")
     html = render_async(view, 2000)
-    assert html =~ "Some skills could not be loaded"
-    assert html =~ "Error source"
+
+    assert [
+             %{
+               "name" => "Error source",
+               "selectable" => false,
+               "diagnostic_only" => true,
+               "diagnostics" => [%{"message" => message}]
+             }
+           ] = grid_rows(html, "skills-table")
+
+    assert is_binary(message) and message != ""
+    refute html =~ "Some skills could not be loaded"
     refute html =~ "never-in-dom"
     assert length(ConfigManager.skill_sources()) == 1
   end
@@ -462,12 +472,17 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     send(task, :catalog_unavailable)
     html = render_async(second, 2000)
 
-    assert html =~ "Some skills could not be loaded"
+    assert Enum.any?(
+             grid_rows(html, "skills-table"),
+             &(&1["diagnostic_only"] && &1["diagnostics"] != [])
+           )
 
     assert find_skill(second, "Cached Skill")
     reopened = conn |> get("/settings/skills") |> html_response(200)
     assert reopened =~ "Cached Skill"
     assert reopened =~ "Showing the list cached at"
+    refute reopened =~ "Some skills could not be loaded"
+    assert Enum.any?(grid_rows(reopened, "skills-table"), & &1["diagnostic_only"])
     refute_receive {:catalog_load, _, _}
   end
 

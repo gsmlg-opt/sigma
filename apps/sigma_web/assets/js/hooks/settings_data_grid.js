@@ -1,4 +1,4 @@
-import { cloneElement, createElement as h, Fragment } from "react"
+import { cloneElement, createElement as h, Fragment, useId } from "react"
 import { createRoot } from "react-dom/client"
 import { Button } from "@duskmoon-dev/components/button"
 import { createDuskmoonDataGrid } from "duskmoon_phoenix/react-data-grid"
@@ -234,6 +234,61 @@ function mcpActions(_, row) {
   return rowActions(row, "mcp-server", "edit_mcp_server", "confirm_delete_mcp_server")
 }
 
+function DiagnosticsButton({ name, diagnostics }) {
+  const id = useId()
+  const label = `Show diagnostics for ${name}`
+
+  return h(Fragment, null,
+    h(Button, {
+      type: "button",
+      appearance: "ghost",
+      size: "xs",
+      shape: "square",
+      color: "warning",
+      className: "shrink-0 p-0",
+      title: label,
+      "aria-label": label,
+      popoverTarget: id,
+      onClick: (event) => event.stopPropagation(),
+    }, h("svg", {
+      width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+      strokeWidth: 2, strokeLinejoin: "round", strokeLinecap: "round", "aria-hidden": true,
+    }, h("path", { d: "M12 3 22 21H2z M12 9v5 M12 17v.1" }))),
+    h("div", {
+      id,
+      popover: "auto",
+      className: "popover popover-bottom popover-start settings-grid-diagnostics",
+      onClick: (event) => event.stopPropagation(),
+    }, h("ul", { className: "popover-body space-y-3" },
+      diagnostics.map(({ plugin_name, path, field, message }, index) =>
+        h("li", { key: index },
+          plugin_name && h("div", { className: "font-medium" }, plugin_name),
+          path && h("code", { className: "text-xs" }, path),
+          field && h("div", { className: "text-xs" }, "Field ", h("code", null, field)),
+          h("div", null, message),
+        )),
+    )),
+  )
+}
+
+function nameWithDiagnostics(row, content) {
+  if (!row.diagnostics?.length) return content
+  return h("div", { className: "flex items-center gap-1" },
+    content, h(DiagnosticsButton, { name: row.name, diagnostics: row.diagnostics }),
+  )
+}
+
+function skillName(value, row) {
+  const name = row.diagnostic_only ? value : rowButton(
+    `skill-name-${row.id}`,
+    value,
+    "preview_skill",
+    { "phx-value-key": row.id },
+    "cursor-pointer text-left font-medium text-primary hover:underline focus-visible:outline",
+  )
+  return nameWithDiagnostics(row, name)
+}
+
 function skillDescription(value, row) {
   if (!value) return null
 
@@ -278,12 +333,7 @@ export const SettingsDataGrid = createDuskmoonDataGrid({
     pluginEnabled,
     pluginActions,
     skillDescription,
-    skillName: (value, row) => rowButton(
-      `skill-name-${row.id}`,
-      value,
-      "preview_skill",
-      { "phx-value-key": row.id },
-      "cursor-pointer text-left font-medium text-primary hover:underline focus-visible:outline",
-    ),
+    skillName,
+    pluginName: (value, row) => nameWithDiagnostics(row, value),
   },
 })

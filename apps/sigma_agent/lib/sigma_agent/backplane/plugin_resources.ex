@@ -617,9 +617,13 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     enabled_installations(apply(ConfigManager, :get_plugin_config, []) || %{})
   end
 
-  def enabled_installations(config) when is_map(config) do
+  def enabled_installations(config) when is_map(config), do: enabled_installations(config, :all)
+  def enabled_installations(_), do: {:ok, []}
+
+  def enabled_installations(config, registry_url) when is_map(config) do
     config
     |> then(&apply(ConfigManager, :enabled_plugin_marketplaces, [&1]))
+    |> Enum.filter(&(registry_url == :all or &1["registryUrl"] == registry_url))
     |> Enum.reduce_while({:ok, []}, fn source, {:ok, accumulated} ->
       root =
         (source["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins"))
@@ -651,8 +655,6 @@ defmodule Sigma.Agent.Backplane.PluginResources do
       error -> error
     end
   end
-
-  def enabled_installations(_), do: {:ok, []}
 
   def install_marketplace(host, plugin_id, release_id) do
     with {:ok, items} <- installed(host) do

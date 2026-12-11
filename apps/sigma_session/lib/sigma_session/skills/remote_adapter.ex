@@ -64,9 +64,14 @@ defmodule Sigma.Session.Skills.RemoteAdapter do
         end
 
       diagnostics =
-        if error,
-          do: [%{message: source.name <> ": " <> error.message} | acc.diagnostics],
-          else: acc.diagnostics
+        if error do
+          [
+            %{source_id: source.source_id, source_name: source.name, message: error.message}
+            | acc.diagnostics
+          ]
+        else
+          acc.diagnostics
+        end
 
       %{skills: Enum.reverse(skills, acc.skills), diagnostics: diagnostics}
     end)

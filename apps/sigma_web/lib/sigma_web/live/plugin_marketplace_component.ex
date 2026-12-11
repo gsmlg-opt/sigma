@@ -1,7 +1,7 @@
 defmodule Sigma.Web.PluginMarketplaceComponent do
   use Sigma.Web, :live_component
 
-  alias Sigma.Agent.PluginInstallations
+  alias Sigma.Agent.{PluginInstallations, PluginInventory}
   alias Sigma.Session.ConfigManager
   alias Sigma.Web.SettingsDataGrid
 
@@ -171,6 +171,8 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           SettingsDataGrid.plugin_selection_column("plugins-select-all"),
           SettingsDataGrid.column(:name, "Plugin",
             minWidth: 180,
+            renderer: "pluginName",
+            wrap: true,
             sort: %{directions: ["asc", "desc"]}
           ),
           SettingsDataGrid.column(:marketplace, "Marketplace",
@@ -216,7 +218,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       </p>
       <p :if={@activation_error} id="plugin-activation-error" role="alert" class="whitespace-pre-line break-words text-error">{@activation_error}</p>
       <p :if={@catalog_error} id="plugin-catalog-error" role="alert" class="whitespace-pre-line break-words text-error">{@catalog_error}</p>
-      <p :for={{url, _entries, error} <- @catalogs} :if={error} role="alert" class="break-all text-error">
+      <p :for={{url, _entries, _diagnostics, error} <- @catalogs} :if={error} role="alert" class="break-all text-error">
         {url} · {catalog_error(error)}
       </p>
       <.live_component module={SettingsDataGrid} id="marketplace-plugins" rows={@rows} columns={@columns} selection_target={@myself} />
@@ -412,7 +414,11 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
     {:noreply,
      socket
      |> assign(busy: mode, activation_error: nil)
-     |> start_async(:activation, fn -> Enum.map(rows, &{&1, action.(&1)}) end)}
+     |> start_async(:activation, fn ->
+       results = Enum.map(rows, &{&1, action.(&1)})
+       updated = for {row, {:ok, _}} <- results, uniq: true, do: row.marketplace
+       {results, Map.new(updated, &{&1, diagnostics_by_release(&1)})}
+     end)}
   end
 
   @impl true
@@ -424,14 +430,14 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       {:noreply,
        assign(socket, loading: false, catalog_error: "Plugin catalogs could not be loaded.")}
 
-  def handle_async(:activation, {:ok, results}, socket) do
+  def handle_async(:activation, {:ok, {results, updated_diagnostics}}, socket) do
     releases =
       for {row, {:ok, %{"release_id" => release}}} <- results,
           into: %{},
           do: {{row.marketplace, row.plugin_id}, release}
 
     catalogs =
-      Enum.map(socket.assigns.catalogs, fn {url, entries, error} ->
+      Enum.map(socket.assigns.catalogs, fn {url, entries, diagnostics, error} ->
         entries =
           Enum.map(entries, fn entry ->
             case Map.fetch(releases, {url, entry["plugin_id"]}) do
@@ -440,7 +446,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
             end
           end)
 
-        {url, entries, error}
+        {url, entries, Map.get(updated_diagnostics, url, diagnostics), error}
       end)
 
     failures =
@@ -500,16 +506,31 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       |> assign(loading: true, catalog_error: nil)
       |> start_async(:catalogs, fn ->
         sources
-        |> Task.async_stream(&PluginInstallations.marketplace/1,
+        |> Task.async_stream(
+          fn source ->
+            {entries, error} = PluginInstallations.marketplace(source)
+            {entries, diagnostics_by_release(source["registryUrl"]), error}
+          end,
           timeout: 60_000,
           on_timeout: :kill_task
         )
         |> Enum.zip_with(sources, fn
-          {:ok, {entries, error}}, source -> {source["registryUrl"], entries, error}
-          {:exit, _}, source -> {source["registryUrl"], [], :marketplace_unavailable}
+          {:ok, {entries, diagnostics, error}}, source ->
+            {source["registryUrl"], entries, diagnostics, error}
+
+          {:exit, _}, source ->
+            {source["registryUrl"], [], %{}, :marketplace_unavailable}
         end)
       end)
     end
+  end
+
+  defp diagnostics_by_release(url) do
+    PluginInventory.skill_diagnostics(url)
+    |> Enum.group_by(
+      &{&1.plugin_id, &1.release_id},
+      &Map.take(&1, [:plugin_name, :path, :field, :message])
+    )
   end
 
   defp reload_sources(socket) do
@@ -530,7 +551,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
   defp plugin_rows(assigns) do
     config = assigns.config || %{}
 
-    for {url, entries, _error} <- assigns.catalogs, entry <- entries do
+    for {url, entries, diagnostics, _error} <- assigns.catalogs, entry <- entries do
       plugin_id = entry["plugin_id"]
       row_id = Base.url_encode64(url <> "\0" <> plugin_id, padding: false)
       installed = entry["installed_release"]
@@ -544,6 +565,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
         selectable: assigns.busy == nil and not assigns.loading,
         plugin_id: plugin_id,
         name: entry["name"],
+        diagnostics: Map.get(diagnostics, {plugin_id, installed}, []),
         marketplace: url,
         version: entry["upstream_version"] || entry["release_id"] || installed,
         release: entry["release_id"],
