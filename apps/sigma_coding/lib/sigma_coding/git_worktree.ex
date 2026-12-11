@@ -11,6 +11,7 @@ defmodule Sigma.Coding.GitWorktree do
 
   @default_timeout_ms 10_000
   @max_symlink_hops 16
+  @ownership_marker_file "sigma-worktree-instance"
 
   @type origin :: :sigma_created | :user_attached | :inherited | :unknown | :none
 
@@ -108,7 +109,8 @@ defmodule Sigma.Coding.GitWorktree do
          {:ok, wt_status} <- GitWorkspace.worktree_status(expanded_cwd, opts),
          :ok <- validate_wt_status(wt_status),
          {:ok, entries} <- list_worktrees(repo_root, opts),
-         main_entry when is_map(main_entry) <- Enum.find(entries, & &1.main?) || {:error, :not_git_repo} do
+         main_entry when is_map(main_entry) <-
+           Enum.find(entries, & &1.main?) || {:error, :not_git_repo} do
       case Enum.find(entries, fn entry -> entry.canonical_path == canonical_cwd end) do
         nil ->
           {:error, :not_registered_worktree}
@@ -167,7 +169,11 @@ defmodule Sigma.Coding.GitWorktree do
 
     with {:ok, resolved_head} <- GitWorkspace.resolve_ref(expanded, head_sha, opts),
          {:ok, resolved_target} <- GitWorkspace.resolve_ref(expanded, target_branch, opts) do
-      case run_git(expanded, ["merge-base", "--is-ancestor", resolved_head, resolved_target], opts) do
+      case run_git(
+             expanded,
+             ["merge-base", "--is-ancestor", resolved_head, resolved_target],
+             opts
+           ) do
         {:ok, _output, 0} -> {:ok, true}
         {:ok, _output, 1} -> {:ok, false}
         {:ok, output, _code} -> {:error, {:ancestor_check_failed, String.trim(output)}}
@@ -204,6 +210,155 @@ defmodule Sigma.Coding.GitWorktree do
   end
 
   @doc """
+  Creates and marks the linked worktree before publishing it at the chosen path.
+  Git moves it into the existing parent and refuses a colliding basename.
+  """
+  def create_owned_worktree(repo, destination, branch) do
+    parent = Path.dirname(destination)
+    nonce = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+    staging = Path.join(parent, ".sigma-create-#{nonce}")
+    staged_tree = Path.join(staging, Path.basename(destination))
+
+    with {:error, :enoent} <- File.lstat(destination),
+         :ok <- File.mkdir(staging) do
+      try do
+        with :ok <- File.chmod(staging, 0o700),
+             {:ok, _, 0} <-
+               run_git(repo, ["worktree", "add", staged_tree, branch], timeout_ms: :infinity),
+             {:ok, id} <- record_instance_ownership(staged_tree) do
+          publish_created_worktree(repo, staged_tree, destination, id)
+        else
+          {:ok, output, _code} -> {:error, String.trim(output)}
+          {:error, reason} -> {:error, reason}
+        end
+      after
+        File.rmdir(staging)
+      end
+      |> case do
+        {:ok, _id} = created ->
+          created
+
+        {:error, reason} ->
+          kept =
+            if File.exists?(staged_tree),
+              do: " Worktree files preserved at #{staged_tree}.",
+              else: ""
+
+          {:error, "Failed to create worktree: #{inspect(reason)}." <> kept}
+      end
+    else
+      _ -> {:error, "Invalid worktree path"}
+    end
+  end
+
+  defp publish_created_worktree(repo, staged_tree, destination, id) do
+    case move_into(repo, staged_tree, Path.dirname(destination), []) do
+      :ok ->
+        with :ok <- verify_instance_ownership(destination, id), do: {:ok, id}
+
+      {:error, _} = failure ->
+        # Leave dirty or unrecognized directories available for recovery.
+        with :ok <- verify_instance_ownership(staged_tree, id) do
+          remove_worktree(repo, staged_tree)
+        end
+
+        failure
+    end
+  end
+
+  @doc """
+  Records a random instance ownership marker inside a linked worktree's dedicated
+  Git admin directory (`<git_dir>/sigma-worktree-instance`) so ownership is bound
+  to this exact worktree instance rather than just its path or branch name.
+  """
+  @spec record_instance_ownership(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def record_instance_ownership(worktree_cwd, opts \\ []) when is_binary(worktree_cwd) do
+    with {:ok, git_dir} <- linked_worktree_git_dir(worktree_cwd, opts) do
+      instance_id = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      marker_path = Path.join(git_dir, @ownership_marker_file)
+
+      with :ok <- File.write(marker_path, instance_id <> "\n", [:exclusive]) do
+        {:ok, instance_id}
+      end
+    end
+  end
+
+  @doc """
+  Verifies that `worktree_cwd`'s dedicated Git admin directory contains the exact
+  `expected_instance_id` recorded when Sigma created the worktree.
+  """
+  @spec verify_instance_ownership(String.t(), String.t() | nil, keyword()) ::
+          :ok | {:error, term()}
+  def verify_instance_ownership(worktree_cwd, expected_instance_id, opts \\ [])
+
+  def verify_instance_ownership(_worktree_cwd, expected, _opts)
+      when not is_binary(expected) or expected == "" do
+    {:error, :missing_worktree_instance_id}
+  end
+
+  def verify_instance_ownership(worktree_cwd, expected_instance_id, opts)
+      when is_binary(worktree_cwd) do
+    with {:ok, git_dir} <- linked_worktree_git_dir(worktree_cwd, opts) do
+      marker_path = Path.join(git_dir, @ownership_marker_file)
+
+      case File.read(marker_path) do
+        {:ok, raw} ->
+          if raw == expected_instance_id <> "\n" do
+            :ok
+          else
+            {:error, :worktree_instance_mismatch}
+          end
+
+        {:error, :enoent} ->
+          {:error, :worktree_instance_unverified}
+
+        {:error, reason} ->
+          {:error, {:worktree_instance_read_failed, reason}}
+      end
+    end
+  end
+
+  defp linked_worktree_git_dir(worktree_cwd, opts) do
+    expanded = Path.expand(worktree_cwd)
+
+    with true <- File.dir?(expanded) || {:error, :missing_directory},
+         {:ok, git_dir_out, 0} <- run_git(expanded, ["rev-parse", "--git-dir"], opts),
+         {:ok, common_dir_out, 0} <- run_git(expanded, ["rev-parse", "--git-common-dir"], opts) do
+      git_dir = canonical_path(Path.expand(String.trim(git_dir_out), expanded))
+      common_dir = canonical_path(Path.expand(String.trim(common_dir_out), expanded))
+
+      cond do
+        is_nil(git_dir) or is_nil(common_dir) ->
+          {:error, :invalid_worktree_git_dir}
+
+        git_dir == common_dir ->
+          {:error, :main_worktree}
+
+        not File.dir?(git_dir) ->
+          {:error, :invalid_worktree_git_dir}
+
+        not String.starts_with?(git_dir, common_dir <> "/") ->
+          {:error, :invalid_worktree_git_dir}
+
+        true ->
+          {:ok, git_dir}
+      end
+    else
+      {:ok, _out, _code} -> {:error, :not_git_repo}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc "Moves a worktree into an existing directory under its original basename."
+  def move_into(repo_root, source, parent, opts) do
+    case run_git(repo_root, ["worktree", "move", source, parent], opts) do
+      {:ok, _, 0} -> :ok
+      {:ok, output, code} -> {:error, {:git_worktree_move_failed, code, String.trim(output)}}
+      error -> error
+    end
+  end
+
+  @doc """
   Removes `worktree_cwd` using Git's standard `git worktree remove` command
   (never `--force`).
   """
@@ -212,10 +367,6 @@ defmodule Sigma.Coding.GitWorktree do
       when is_binary(repo_root) and is_binary(worktree_cwd) do
     expanded_repo = Path.expand(repo_root)
     expanded_wt = Path.expand(worktree_cwd)
-
-    if hook = Keyword.get(opts, :before_remove_hook) do
-      if is_function(hook, 0), do: hook.()
-    end
 
     case run_git(expanded_repo, ["worktree", "remove", expanded_wt], opts) do
       {:ok, _output, 0} ->

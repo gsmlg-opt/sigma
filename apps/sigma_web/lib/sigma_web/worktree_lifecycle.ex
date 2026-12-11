@@ -9,7 +9,7 @@ defmodule Sigma.Web.WorktreeLifecycle do
   Worktree cleanup is a separate, explicit action that re-verifies:
     1. Explicit `"sigma_created"` ownership (rejecting user-attached, inherited,
        and legacy `worktree: true` unknown-origin sessions),
-    2. Git linked-worktree identity belonging to the repository,
+    2. Registered linked-worktree identity and the creation marker in its Git admin directory,
     3. Zero other sessions referencing the same canonical worktree path,
     4. Zero active/unconfirmed terminal resources referencing the worktree,
     5. Clean working tree (no staged, unstaged, or untracked files),
@@ -43,11 +43,12 @@ defmodule Sigma.Web.WorktreeLifecycle do
       other_sessions = other_referencing_sessions(sessions_dir, session_id, cwd)
       terminal_check = check_terminals(workdir, [session_id | other_sessions], opts)
 
-      {eligible?, blockers, verified_identity, head_contained?} =
+      {eligible?, blockers, verified_identity, instance_verified?, head_contained?} =
         evaluate_cleanup_eligibility(
           workdir,
           cwd,
           origin,
+          meta["worktree_instance_id"],
           git_status,
           other_sessions,
           terminal_check,
@@ -68,6 +69,7 @@ defmodule Sigma.Web.WorktreeLifecycle do
          git_status: git_status[:status],
          is_worktree: git_status[:is_worktree] == true or meta["worktree"] == true,
          git_linked_worktree?: verified_identity == :ok,
+         worktree_instance_verified?: instance_verified?,
          clean: git_status[:clean],
          upstream: git_status[:upstream],
          ahead: git_status[:ahead],
@@ -170,9 +172,16 @@ defmodule Sigma.Web.WorktreeLifecycle do
   def cleanup_worktree(workdir, session_id, sessions_dir, opts \\ [])
       when is_binary(workdir) and is_binary(session_id) and is_binary(sessions_dir) do
     with :ok <- require_valid_session_id(session_id) do
-      with_idle_session(workdir, session_id, fn ->
-        do_cleanup_worktree(workdir, session_id, sessions_dir, opts)
-      end)
+      # Archived sessions may have no Agent to serialize concurrent cleanup clicks.
+      :global.trans(
+        {{__MODULE__, Path.expand(sessions_dir), session_id}, self()},
+        fn ->
+          with_idle_session(workdir, session_id, fn ->
+            do_cleanup_worktree(workdir, session_id, sessions_dir, opts)
+          end)
+        end,
+        [node()]
+      )
     end
   end
 
@@ -180,14 +189,34 @@ defmodule Sigma.Web.WorktreeLifecycle do
 
   defp do_cleanup_worktree(workdir, session_id, sessions_dir, opts) do
     with {:ok, meta} <- read_session_meta(sessions_dir, session_id),
-         {:ok, cwd} <- resolve_session_cwd(workdir, sessions_dir, session_id, meta) do
+         {:ok, cwd} <- resolve_session_cwd(workdir, sessions_dir, session_id, meta),
+         :ok <- recover_cleanup(workdir, cwd, meta["worktree_cleanup"], opts) do
       now = now_iso8601(opts)
       origin = GitWorktree.normalize_origin(meta)
       target_branch = resolve_target_branch(workdir, meta, opts)
 
-      case verify_all_preconditions(workdir, session_id, sessions_dir, cwd, origin, target_branch, opts) do
+      case verify_all_preconditions(
+             workdir,
+             session_id,
+             sessions_dir,
+             cwd,
+             origin,
+             meta["worktree_instance_id"],
+             target_branch,
+             opts
+           ) do
         {:ok, %{head_sha: head_sha, target_branch: resolved_target}} ->
-          execute_removal(workdir, session_id, sessions_dir, cwd, head_sha, resolved_target, now, opts)
+          execute_removal(
+            workdir,
+            session_id,
+            sessions_dir,
+            cwd,
+            head_sha,
+            resolved_target,
+            meta["worktree_instance_id"],
+            now,
+            opts
+          )
 
         {:refuse, code, message} ->
           record = %{
@@ -206,52 +235,242 @@ defmodule Sigma.Web.WorktreeLifecycle do
     end
   end
 
-  defp verify_all_preconditions(workdir, session_id, sessions_dir, cwd, origin, target_branch, opts) do
+  defp verify_all_preconditions(
+         workdir,
+         session_id,
+         sessions_dir,
+         cwd,
+         origin,
+         instance_id,
+         target_branch,
+         opts
+       ) do
     with :ok <- check_origin(origin),
          {:ok, %{status: wt_status}} <- check_git_identity(workdir, cwd, opts),
          :ok <- check_other_sessions(sessions_dir, session_id, cwd),
          :ok <- check_terminal_references(workdir, session_id, opts),
          :ok <- check_clean_working_tree(cwd, opts),
-         {:ok, resolved_target} <- check_target_contains_head(workdir, wt_status, target_branch, opts) do
+         {:ok, resolved_target} <-
+           check_target_contains_head(workdir, wt_status, target_branch, opts),
+         :ok <- before_remove(opts),
+         :ok <- check_instance_ownership(cwd, instance_id, opts) do
       {:ok, %{head_sha: wt_status.head_sha, target_branch: resolved_target}}
     end
   end
 
-  defp execute_removal(workdir, session_id, sessions_dir, cwd, head_sha, target_branch, now, opts) do
-    case GitWorktree.remove_worktree(workdir, cwd, opts) do
-      :ok ->
-        record = %{
-          "status" => "removed",
-          "at" => now,
-          "cwd" => cwd,
-          "head_sha" => head_sha,
-          "target_branch" => target_branch,
-          "reason" => nil,
-          "message" => "Worktree removed via git worktree remove.",
-          "retryable" => false
-        }
+  defp before_remove(opts) do
+    if hook = Keyword.get(opts, :before_remove_hook), do: hook.()
+    :ok
+  end
 
-        case persist_cleanup_record(sessions_dir, session_id, record) do
-          :ok -> {:ok, %{session_id: session_id, removed: true, record: record}}
-          {:error, reason} -> {:error, {:cleanup_record_persistence_failed, record, reason}}
-        end
+  defp check_instance_ownership(cwd, instance_id, opts) do
+    case GitWorktree.verify_instance_ownership(cwd, instance_id, opts) do
+      :ok ->
+        :ok
+
+      {:error, :missing_worktree_instance_id} ->
+        {:refuse, :missing_worktree_instance_id,
+         "Session metadata does not identify a verified Sigma worktree instance. Keeping directory."}
+
+      {:error, :worktree_instance_unverified} ->
+        {:refuse, :worktree_instance_unverified,
+         "Worktree does not carry Sigma's instance ownership marker (it may have been recreated manually). Keeping directory."}
+
+      {:error, :worktree_instance_mismatch} ->
+        {:refuse, :worktree_instance_mismatch,
+         "Worktree instance identity does not match the Sigma-created worktree recorded for this session. Keeping directory."}
 
       {:error, reason} ->
-        details = format_remove_error(reason)
+        {:refuse, :worktree_instance_check_failed,
+         "Could not verify Sigma worktree instance ownership (#{inspect(reason)}). Keeping directory."}
+    end
+  end
 
-        record = %{
-          "status" => "failed",
-          "at" => now,
-          "cwd" => cwd,
-          "head_sha" => head_sha,
-          "target_branch" => target_branch,
-          "reason" => "git_worktree_remove_failed",
-          "message" => details,
-          "retryable" => true
-        }
+  defp execute_removal(
+         workdir,
+         session_id,
+         sessions_dir,
+         cwd,
+         head_sha,
+         target_branch,
+         instance_id,
+         now,
+         opts
+       ) do
+    nonce = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+    holding = holding_path(cwd, nonce)
 
-        _ = persist_cleanup_record(sessions_dir, session_id, record)
-        {:error, %{code: :remove_failed, message: details, retryable: true, record: record}}
+    record = %{
+      "status" => "removing",
+      "at" => now,
+      "cwd" => cwd,
+      "head_sha" => head_sha,
+      "target_branch" => target_branch,
+      "holding_id" => nonce,
+      "retryable" => true,
+      "message" =>
+        "Cleanup in progress. Any moved worktree is preserved at #{holding} until removal completes."
+    }
+
+    # Persist the holding location before the first Git move so a restarted
+    # process can restore the directory before rechecking every precondition.
+    parent = Path.dirname(holding)
+
+    with :ok <- File.mkdir(parent) do
+      try do
+        with :ok <- persist_cleanup_record(sessions_dir, session_id, record) do
+          result =
+            case GitWorktree.move_into(workdir, cwd, parent, opts) do
+              :ok ->
+                remove_or_restore(workdir, cwd, holding, instance_id, target_branch, opts)
+
+              {:error, reason} = error ->
+                if File.lstat(holding) == {:error, :enoent}, do: error, else: {:preserved, reason}
+            end
+
+          finish_removal(sessions_dir, session_id, record, result)
+        end
+      after
+        File.rmdir(parent)
+      end
+    end
+  end
+
+  defp remove_or_restore(workdir, cwd, holding, instance_id, target_branch, opts) do
+    # The original cwd may already refer to a completely different tree.
+    # Only remove the instance now held under our unique directory.
+    case remove_held(workdir, holding, instance_id, target_branch, opts) do
+      :ok ->
+        :ok
+
+      failure ->
+        case restore_held(workdir, cwd, holding, opts) do
+          :ok -> failure
+          {:error, reason} -> {:preserved, reason}
+        end
+    end
+  end
+
+  defp remove_held(workdir, holding, instance_id, target_branch, opts) do
+    with :ok <- check_instance_ownership(holding, instance_id, opts),
+         {:ok, %{status: wt_status}} <- check_git_identity(workdir, holding, opts),
+         {:ok, _} <- check_target_contains_head(workdir, wt_status, target_branch, opts) do
+      GitWorktree.remove_worktree(workdir, holding, opts)
+    end
+  end
+
+  defp holding_path(cwd, nonce) do
+    Path.join([Path.dirname(cwd), ".sigma-cleanup-#{nonce}", Path.basename(cwd)])
+  end
+
+  defp recover_cleanup(
+         workdir,
+         cwd,
+         %{"status" => status, "cwd" => cwd, "holding_id" => nonce},
+         opts
+       )
+       when status in ["removing", "recovery_required"] and is_binary(nonce) do
+    if Regex.match?(~r/\A[0-9a-f]{32}\z/, nonce) do
+      holding = holding_path(cwd, nonce)
+
+      case File.lstat(holding) do
+        {:ok, %File.Stat{type: :directory}} ->
+          case restore_held(workdir, cwd, holding, opts) do
+            :ok ->
+              File.rmdir(Path.dirname(holding))
+              :ok
+
+            {:error, reason} ->
+              {:error,
+               %{
+                 code: :recovery_required,
+                 message: preserve_message(holding, reason),
+                 retryable: true
+               }}
+          end
+
+        {:error, :enoent} ->
+          if File.dir?(cwd) do
+            File.rmdir(Path.dirname(holding))
+            :ok
+          else
+            {:error,
+             %{
+               code: :cleanup_outcome_unknown,
+               retryable: true,
+               message:
+                 "Neither the original directory nor #{holding} is available to confirm the cleanup outcome."
+             }}
+          end
+
+        other ->
+          {:error,
+           %{code: :recovery_required, message: preserve_message(holding, other), retryable: true}}
+      end
+    else
+      {:error, :invalid_worktree_cleanup_record}
+    end
+  end
+
+  defp recover_cleanup(_workdir, _cwd, _previous, _opts), do: :ok
+
+  defp restore_held(workdir, cwd, holding, opts) do
+    # Git computes parent/basename(holding) itself. If cwd is occupied, never
+    # pass it as a destination directory, which would nest one tree in another.
+    with {:error, :enoent} <- File.lstat(cwd),
+         {:ok, _} <- GitWorktree.verify_linked_worktree(workdir, holding, opts) do
+      GitWorktree.move_into(workdir, holding, Path.dirname(cwd), opts)
+    else
+      {:ok, %File.Stat{}} -> {:error, :original_path_occupied}
+      error -> error
+    end
+  end
+
+  defp preserve_message(holding, reason),
+    do:
+      "Cleanup stopped. Check #{holding} and the original directory before retrying (#{inspect(reason)})."
+
+  defp finish_removal(sessions_dir, session_id, record, :ok) do
+    removed =
+      record
+      |> Map.drop(["holding_id"])
+      |> Map.merge(%{
+        "status" => "removed",
+        "retryable" => false,
+        "reason" => nil,
+        "message" => "Worktree removed via git worktree remove."
+      })
+
+    case persist_cleanup_record(sessions_dir, session_id, removed) do
+      :ok -> {:ok, %{session_id: session_id, removed: true, record: removed}}
+      {:error, reason} -> {:error, {:cleanup_record_persistence_failed, removed, reason}}
+    end
+  end
+
+  defp finish_removal(sessions_dir, session_id, record, failure) do
+    {code, status, message} =
+      case failure do
+        {:refuse, code, message} ->
+          {code, "refused", message}
+
+        {:preserved, reason} ->
+          path = holding_path(record["cwd"], record["holding_id"])
+          {:recovery_required, "recovery_required", preserve_message(path, reason)}
+
+        {:error, reason} ->
+          {:remove_failed, "failed", format_remove_error(reason)}
+      end
+
+    failed =
+      Map.merge(record, %{
+        "status" => status,
+        "reason" => Atom.to_string(code),
+        "message" => message
+      })
+
+    case persist_cleanup_record(sessions_dir, session_id, failed) do
+      :ok -> {:error, %{code: code, message: message, retryable: true, record: failed}}
+      {:error, reason} -> {:error, {:cleanup_record_persistence_failed, failed, reason}}
     end
   end
 
@@ -383,6 +602,7 @@ defmodule Sigma.Web.WorktreeLifecycle do
          workdir,
          cwd,
          origin,
+         instance_id,
          git_status,
          other_sessions,
          terminal_check,
@@ -405,6 +625,16 @@ defmodule Sigma.Web.WorktreeLifecycle do
         {:error, reason} ->
           {:refuse, code, msg} = check_git_identity_error(reason)
           {{:error, reason}, blockers ++ [%{code: code, message: msg}]}
+      end
+
+    {instance_verified?, blockers} =
+      if origin == :sigma_created and verified_identity == :ok do
+        case check_instance_ownership(cwd, instance_id, opts) do
+          :ok -> {true, blockers}
+          {:refuse, code, msg} -> {false, blockers ++ [%{code: code, message: msg}]}
+        end
+      else
+        {false, blockers}
       end
 
     blockers =
@@ -516,7 +746,7 @@ defmodule Sigma.Web.WorktreeLifecycle do
         end
       end
 
-    {blockers == [], blockers, verified_identity, head_contained?}
+    {blockers == [], blockers, verified_identity, instance_verified?, head_contained?}
   end
 
   defp check_git_identity_error(:missing_directory),

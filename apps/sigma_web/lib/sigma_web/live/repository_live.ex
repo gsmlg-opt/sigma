@@ -299,8 +299,9 @@ defmodule Sigma.Web.RepositoryLive do
                     </.dm_btn>
                     <.dm_btn
                       :if={
-                        s.worktree_status != nil and s.worktree_status.exists and
-                          get_in(s.worktree_cleanup || %{}, ["status"]) != "removed"
+                        (s.worktree_status != nil and s.worktree_status.exists and
+                           get_in(s.worktree_cleanup || %{}, ["status"]) != "removed") or
+                          get_in(s.worktree_cleanup || %{}, ["status"]) in ["removing", "recovery_required"]
                       }
                       id={"cleanup-worktree-#{s.session_id}"}
                       phx-click="open_cleanup_worktree"

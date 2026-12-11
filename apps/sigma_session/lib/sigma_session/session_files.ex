@@ -159,7 +159,7 @@ defmodule Sigma.Session.SessionFiles do
   Adopts a session into a validated replacement working directory.
 
   Conversation bytes are copied unchanged. Structural sidecar metadata is
-  preserved with only `cwd` replaced, and cross-directory publication rolls
+  preserved, with directory ownership cleared when `cwd` changes. Cross-directory publication rolls
   back if source cleanup cannot complete.
   """
   def adopt_inside(source_sessions_dir, target_sessions_dir, id, replacement_cwd, opts \\ []) do
@@ -526,7 +526,19 @@ defmodule Sigma.Session.SessionFiles do
     do: {:error, :invalid_session_metadata}
 
   defp adopted_metadata(%{data: data}, replacement_cwd) when is_map(data) do
-    Sigma.Ai.JSON.encode(Map.put(data, "cwd", replacement_cwd), pretty: true)
+    metadata =
+      if data["cwd"] == replacement_cwd do
+        data
+      else
+        Map.drop(data, [
+          "worktree_origin",
+          "worktree_instance_id",
+          "worktree_target_branch",
+          "worktree_cleanup"
+        ])
+      end
+
+    Sigma.Ai.JSON.encode(Map.put(metadata, "cwd", replacement_cwd), pretty: true)
   end
 
   defp adopted_metadata(%{exists?: false}, replacement_cwd) do
@@ -815,13 +827,20 @@ defmodule Sigma.Session.SessionFiles do
   defp normalize_fork_worktree_ownership(data, opts) do
     cond do
       is_binary(Keyword.get(opts, :rewrite_cwd)) ->
-        Map.drop(data, ["worktree_origin", "worktree_target_branch"])
+        Map.drop(data, [
+          "worktree_origin",
+          "worktree_instance_id",
+          "worktree_target_branch",
+          "worktree_cleanup"
+        ])
 
       data["worktree_origin"] == "sigma_created" ->
-        Map.put(data, "worktree_origin", "inherited")
+        data
+        |> Map.put("worktree_origin", "inherited")
+        |> Map.drop(["worktree_instance_id", "worktree_cleanup"])
 
       true ->
-        data
+        Map.drop(data, ["worktree_instance_id", "worktree_cleanup"])
     end
   end
 

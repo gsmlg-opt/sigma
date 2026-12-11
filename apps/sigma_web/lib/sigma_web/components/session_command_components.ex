@@ -174,8 +174,9 @@ defmodule Sigma.Web.SessionCommandComponents do
               </.dm_btn>
               <.dm_btn
                 :if={
-                  @worktree_lifecycle.is_worktree and @worktree_lifecycle.exists and
-                    get_in(@worktree_lifecycle.worktree_cleanup || %{}, ["status"]) != "removed"
+                  (@worktree_lifecycle.is_worktree and @worktree_lifecycle.exists and
+                     get_in(@worktree_lifecycle.worktree_cleanup || %{}, ["status"]) != "removed") or
+                    get_in(@worktree_lifecycle.worktree_cleanup || %{}, ["status"]) in ["removing", "recovery_required"]
                 }
                 id="status-cleanup-worktree-btn"
                 type="button"

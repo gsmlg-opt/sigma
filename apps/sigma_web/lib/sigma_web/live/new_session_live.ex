@@ -587,6 +587,13 @@ defmodule Sigma.Web.NewSessionLive do
             base
           end
         end)
+        |> then(fn base ->
+          if is_binary(worktree_meta[:instance_id]) and worktree_meta[:instance_id] != "" do
+            Map.put(base, :worktree_instance_id, worktree_meta[:instance_id])
+          else
+            base
+          end
+        end)
 
       case create_session_files(
              sessions_dir,
@@ -601,7 +608,12 @@ defmodule Sigma.Web.NewSessionLive do
            )}
 
         {:error, _reason} ->
-          {:noreply, put_flash(socket, :error, "Could not create session.")}
+          message =
+            if worktree_meta[:instance_id],
+              do: "Could not create session. The new worktree is preserved at #{cwd}.",
+              else: "Could not create session."
+
+          {:noreply, put_flash(socket, :error, message)}
       end
     else
       nil ->
@@ -642,12 +654,17 @@ defmodule Sigma.Web.NewSessionLive do
     with :ok <- validate_worktree_branch(socket, workdir, branch),
          true <- valid_worktree_name?(dir_name),
          {:ok, worktree_path} <- resolve_worktree_path(workdir, dir_name),
-         {:ok, worktree_path} <- reserve_worktree_path(worktree_path),
-         {:ok, worktree_path} <- create_worktree(workdir, worktree_path, branch) do
+         {:ok, instance_id} <-
+           Sigma.Coding.GitWorktree.create_owned_worktree(workdir, worktree_path, branch) do
       target_branch = Sigma.Coding.GitWorktree.default_target_branch(workdir)
 
       {:ok, worktree_path, true,
-       %{origin: "sigma_created", branch: branch, target_branch: target_branch}}
+       %{
+         origin: "sigma_created",
+         branch: branch,
+         target_branch: target_branch,
+         instance_id: instance_id
+       }}
     else
       false -> {:error, "Invalid worktree name"}
       {:error, message} -> {:error, message}
@@ -747,13 +764,6 @@ defmodule Sigma.Web.NewSessionLive do
     end
   end
 
-  defp reserve_worktree_path(worktree_path) do
-    case File.mkdir(worktree_path) do
-      :ok -> {:ok, worktree_path}
-      {:error, _reason} -> {:error, "Invalid worktree path"}
-    end
-  end
-
   defp ensure_worktree_root(trees_root) do
     case File.lstat(trees_root) do
       {:ok, %File.Stat{type: :directory}} ->
@@ -772,19 +782,6 @@ defmodule Sigma.Web.NewSessionLive do
 
       {:error, _reason} ->
         {:error, "Invalid worktree root"}
-    end
-  end
-
-  defp create_worktree(workdir, worktree_path, branch) do
-    case System.cmd("git", ["-C", workdir, "worktree", "add", worktree_path, branch],
-           stderr_to_stdout: true
-         ) do
-      {_output, 0} ->
-        {:ok, worktree_path}
-
-      {output, _status} ->
-        File.rmdir(worktree_path)
-        {:error, "Failed to create worktree: #{String.trim(output)}"}
     end
   end
 

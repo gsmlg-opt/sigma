@@ -45,6 +45,15 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
 
       assert sigma_meta["worktree"] == true
       assert sigma_meta["worktree_origin"] == "sigma_created"
+      assert is_binary(sigma_meta["worktree_instance_id"])
+      assert sigma_meta["worktree_instance_id"] != ""
+
+      assert :ok ==
+               GitWorktree.verify_instance_ownership(
+                 sigma_meta["cwd"],
+                 sigma_meta["worktree_instance_id"]
+               )
+
       assert sigma_meta["branch"] == "sigma-branch"
 
       # 2. Attach existing user worktree via NewSessionLive
@@ -91,6 +100,95 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
     end)
   end
 
+  test "a new session never adopts a worktree placed at its destination after git add", %{
+    conn: conn
+  } do
+    root = short_tmp_root!("wt-create-race")
+    on_exit(fn -> File.rm_rf!(root) end)
+    repo = Path.join(root, "repo")
+    init_git_repo!(repo)
+    git!(repo, ["branch", "topic"])
+    final_path = Path.join([repo, ".trees", "chosen"])
+
+    # Interleave another client's Git operation after the actual add command exits.
+    # The wrapper delegates every Git command to the installed Git executable.
+    wrapper = Path.join(root, "git")
+    real_git = System.find_executable("git")
+
+    File.write!(wrapper, """
+    #!/bin/sh
+    set -eu
+    "$WT_REAL_GIT" "$@"
+    for arg in "$@"; do
+      if [ "$arg" = worktree ]; then break; fi
+      shift
+    done
+    if [ "${1:-}" = worktree ] && [ "${2:-}" = add ]; then
+      if [ -f "$WT_FINAL/.git" ]; then
+        "$WT_REAL_GIT" -C "$WT_REPO" worktree move "$WT_FINAL" "$WT_REPO/../earlier"
+      fi
+      "$WT_REAL_GIT" -C "$WT_REPO" worktree add --detach "$WT_FINAL" HEAD
+      echo 'in progress' > "$WT_FINAL/user.txt"
+      if [ -f "$WT_REPO/../edit-staged-checkout" ]; then
+        echo 'staged work' > "$3/keep.txt"
+      fi
+    fi
+    """)
+
+    File.chmod!(wrapper, 0o755)
+
+    with_agent_dir(Path.join(root, "agent"), fn ->
+      {:ok, _} = RepoManager.add_repo(repo, name: "Repo")
+      encoded = Base.url_encode64(repo, padding: false)
+      {:ok, view, _} = live(conn, "/repository/#{encoded}/sessions/new")
+      render_async(view, 2_000)
+      render_click(view, "set_mode", %{"mode" => "create_worktree"})
+      render_change(view, "select_branch", %{"branch" => "topic"})
+      render_change(view, "update_worktree_name", %{"worktree_name" => "chosen"})
+
+      previous_path = System.fetch_env!("PATH")
+
+      fixture_env = %{
+        "WT_REAL_GIT" => real_git,
+        "WT_REPO" => repo,
+        "WT_FINAL" => final_path,
+        "PATH" => root <> ":" <> previous_path
+      }
+
+      previous = Map.new(fixture_env, fn {key, _} -> {key, System.get_env(key)} end)
+      System.put_env(fixture_env)
+
+      try do
+        response = render_click(view, "create_session")
+        assert File.read!(Path.join(final_path, "user.txt")) == "in progress\n"
+        assert is_binary(response)
+        assert response =~ "Failed to create worktree"
+        assert [] == Path.wildcard(Path.join(ConfigManager.sessions_dir(repo), "*.meta.json"))
+        assert {:ok, [_, _]} = GitWorktree.list_worktrees(repo)
+
+        assert {:error, :worktree_instance_unverified} =
+                 GitWorktree.verify_instance_ownership(final_path, "unused")
+
+        # Repeat with pending files in the staged checkout. Git must preserve both directories.
+        git!(repo, ["worktree", "move", final_path, Path.join(root, "user-copy")])
+        File.touch!(Path.join(root, "edit-staged-checkout"))
+        response = render_click(view, "create_session")
+        assert response =~ "Worktree files preserved at"
+        assert {:ok, trees} = GitWorktree.list_worktrees(repo)
+        staged = Enum.find(trees, &(&1.branch == "topic")).path
+        assert response =~ staged
+        assert File.read!(Path.join(staged, "keep.txt")) == "staged work\n"
+        assert File.read!(Path.join(final_path, "user.txt")) == "in progress\n"
+        assert [] == Path.wildcard(Path.join(ConfigManager.sessions_dir(repo), "*.meta.json"))
+      after
+        Enum.each(previous, fn
+          {key, nil} -> System.delete_env(key)
+          {key, value} -> System.put_env(key, value)
+        end)
+      end
+    end)
+  end
+
   test "enforces ownership, legacy unknown, fork sharing, terminal refs, untracked files, unmerged commits, post-check races, and retryable removal" do
     root = short_tmp_root!("wt-rules")
     on_exit(fn -> File.rm_rf!(root) end)
@@ -113,6 +211,8 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
     git!(workdir, ["worktree", "add", user_wt, "feat-user"])
     git!(workdir, ["worktree", "add", legacy_wt, "feat-legacy"])
 
+    {:ok, sigma_instance_id} = GitWorktree.record_instance_ownership(sigma_wt)
+
     # Session 1: Sigma-created worktree
     :ok =
       SessionFiles.create(
@@ -123,6 +223,7 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
           branch: "feat-sigma",
           worktree: true,
           worktree_origin: "sigma_created",
+          worktree_instance_id: sigma_instance_id,
           worktree_target_branch: "main"
         },
         sigma_wt
@@ -334,6 +435,7 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
     init_git_repo!(workdir)
     git!(workdir, ["branch", "ui-branch"])
     git!(workdir, ["worktree", "add", sigma_wt, "ui-branch"])
+    {:ok, ui_instance_id} = GitWorktree.record_instance_ownership(sigma_wt)
 
     with_agent_dir(Path.join(root, "agent"), fn ->
       {:ok, _} = RepoManager.add_repo(workdir, name: "Repo")
@@ -348,6 +450,7 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
             branch: "ui-branch",
             worktree: true,
             worktree_origin: "sigma_created",
+            worktree_instance_id: ui_instance_id,
             worktree_target_branch: "main"
           },
           sigma_wt
@@ -378,9 +481,26 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
       assert html =~ "uncommitted or untracked"
       assert File.dir?(sigma_wt)
 
-      # Clean up dirty file and retry via confirm button
       File.rm!(dirty)
-      html = render_click(view, "confirm_cleanup_worktree")
+
+      assert :interrupted =
+               catch_throw(
+                 WorktreeLifecycle.cleanup_worktree(workdir, "ui-wt-session", sessions_dir,
+                   git_runner: fn dir, args ->
+                     case args do
+                       ["worktree", "remove", _holding] -> throw(:interrupted)
+                       _ -> run_git(dir, args)
+                     end
+                   end
+                 )
+               )
+
+      refute File.dir?(sigma_wt)
+
+      {:ok, reloaded, _html} = live(conn, "/repository/#{encoded}")
+      render_async(reloaded, 2_000)
+      reloaded |> element("#cleanup-worktree-ui-wt-session") |> render_click()
+      html = reloaded |> element("#confirm-cleanup-worktree-btn") |> render_click()
       assert html =~ "Worktree removed safely."
       refute File.dir?(sigma_wt)
 
@@ -395,7 +515,255 @@ defmodule Sigma.Web.WorktreeLifecycleTest do
     end)
   end
 
+  test "refuses cleanup when user deletes and manually recreates a clean merged worktree at the same path and branch" do
+    root = short_tmp_root!("wt-recreated")
+    on_exit(fn -> File.rm_rf!(root) end)
+    workdir = Path.join(root, "repo")
+    reused_wt = Path.join(root, "wt-reused")
+    sessions_dir = Path.join(root, "sessions")
+    File.mkdir_p!(sessions_dir)
+
+    init_git_repo!(workdir)
+    git!(workdir, ["branch", "feat-reused"])
+    git!(workdir, ["worktree", "add", reused_wt, "feat-reused"])
+    {:ok, original_instance_id} = GitWorktree.record_instance_ownership(reused_wt)
+
+    :ok =
+      SessionFiles.create(
+        sessions_dir,
+        "sess-reused",
+        %{
+          cwd: reused_wt,
+          branch: "feat-reused",
+          worktree: true,
+          worktree_origin: "sigma_created",
+          worktree_instance_id: original_instance_id,
+          worktree_target_branch: "main"
+        },
+        reused_wt
+      )
+
+    # Originally eligible before user replaces the worktree
+    assert {:ok, initial_status} = WorktreeLifecycle.status(workdir, "sess-reused", sessions_dir)
+    assert initial_status.cleanup_eligible? == true
+    assert initial_status.worktree_instance_verified? == true
+
+    # User manually deletes the original worktree and recreates a clean, merged worktree
+    # at the EXACT SAME path and with the EXACT SAME branch name!
+    assert {:error, %{code: :worktree_instance_unverified}} =
+             WorktreeLifecycle.cleanup_worktree(workdir, "sess-reused", sessions_dir,
+               git_runner: fn repo, args ->
+                 if match?(["worktree", "move", ^reused_wt, _], args) do
+                   git!(workdir, ["worktree", "remove", reused_wt])
+                   git!(workdir, ["worktree", "add", reused_wt, "feat-reused"])
+                 end
+
+                 run_git(repo, args)
+               end
+             )
+
+    # Status must report ineligible and cleanup MUST refuse and preserve the user's directory
+    assert {:ok, after_recreate} = WorktreeLifecycle.status(workdir, "sess-reused", sessions_dir)
+    assert after_recreate.git_linked_worktree? == true
+    assert after_recreate.clean == true
+    assert after_recreate.head_contained_in_target? == true
+    assert after_recreate.worktree_instance_verified? == false
+    assert after_recreate.cleanup_eligible? == false
+    assert Enum.any?(after_recreate.cleanup_blockers, &(&1.code == :worktree_instance_unverified))
+
+    assert {:error, %{code: :worktree_instance_unverified}} =
+             WorktreeLifecycle.cleanup_worktree(workdir, "sess-reused", sessions_dir)
+
+    assert File.dir?(reused_wt)
+
+    # Even if another Sigma-created worktree is later placed at the same path (different marker), refuse!
+    {:ok, _other_instance_id} = GitWorktree.record_instance_ownership(reused_wt)
+
+    assert {:error, %{code: :worktree_instance_mismatch}} =
+             WorktreeLifecycle.cleanup_worktree(workdir, "sess-reused", sessions_dir)
+
+    assert File.dir?(reused_wt)
+  end
+
+  test "removal targets the held instance when the original directory is reused during git remove" do
+    {repo, cwd, sessions, _id} = owned_tree!()
+
+    assert {:ok, %{removed: true}} =
+             WorktreeLifecycle.cleanup_worktree(repo, "owner", sessions,
+               git_runner: fn dir, args ->
+                 case args do
+                   ["worktree", "remove", held] ->
+                     refute held == cwd
+                     git!(repo, ["worktree", "add", "--detach", cwd, "HEAD"])
+                     File.write!(Path.join(cwd, "user.txt"), "work in progress")
+
+                   _ ->
+                     :ok
+                 end
+
+                 run_git(dir, args)
+               end
+             )
+
+    assert File.read!(Path.join(cwd, "user.txt")) == "work in progress"
+    assert {:ok, _} = GitWorktree.verify_linked_worktree(repo, cwd)
+  end
+
+  test "an interrupted cleanup preserves both trees when the original path is occupied, then restores before retrying" do
+    {repo, cwd, sessions, id} = owned_tree!()
+
+    assert {:stop, held} =
+             catch_throw(
+               WorktreeLifecycle.cleanup_worktree(repo, "owner", sessions,
+                 git_runner: fn dir, args ->
+                   case args do
+                     ["worktree", "remove", held] -> throw({:stop, held})
+                     _ -> run_git(dir, args)
+                   end
+                 end
+               )
+             )
+
+    assert read_meta!(sessions, "owner")["worktree_cleanup"]["status"] == "removing"
+    assert :ok = GitWorktree.verify_instance_ownership(held, id)
+    File.write!(Path.join(held, "kept.txt"), "held work")
+    git!(repo, ["worktree", "add", "--detach", cwd, "HEAD"])
+    File.write!(Path.join(cwd, "user.txt"), "new work")
+
+    assert {:error, %{code: :recovery_required, message: message}} =
+             WorktreeLifecycle.cleanup_worktree(repo, "owner", sessions)
+
+    assert message =~ held
+    assert File.read!(Path.join(held, "kept.txt")) == "held work"
+    assert File.read!(Path.join(cwd, "user.txt")) == "new work"
+
+    other = cwd <> "-user"
+    git!(repo, ["worktree", "move", cwd, other])
+
+    assert {:error, %{code: :dirty_worktree}} =
+             WorktreeLifecycle.cleanup_worktree(repo, "owner", sessions)
+
+    assert :ok = GitWorktree.verify_instance_ownership(cwd, id)
+    assert File.read!(Path.join(cwd, "kept.txt")) == "held work"
+    assert File.read!(Path.join(other, "user.txt")) == "new work"
+  end
+
+  test "an occupied holding destination leaves the original worktree and destination intact" do
+    {repo, cwd, sessions, id} = owned_tree!()
+    caller = self()
+
+    assert {:error, %{code: :recovery_required}} =
+             WorktreeLifecycle.cleanup_worktree(repo, "owner", sessions,
+               git_runner: fn dir, args ->
+                 case args do
+                   ["worktree", "move", ^cwd, parent] ->
+                     occupied = Path.join(parent, Path.basename(cwd))
+                     File.mkdir!(occupied)
+                     File.write!(Path.join(occupied, "keep.txt"), "existing")
+                     send(caller, {:occupied, occupied})
+
+                   _ ->
+                     :ok
+                 end
+
+                 run_git(dir, args)
+               end
+             )
+
+    assert_receive {:occupied, occupied}
+    assert File.read!(Path.join(occupied, "keep.txt")) == "existing"
+    assert :ok = GitWorktree.verify_instance_ownership(cwd, id)
+  end
+
+  test "adopt replacing cwd discards old sigma_created worktree ownership so cleanup is refused" do
+    root = short_tmp_root!("wt-adopt")
+    on_exit(fn -> File.rm_rf!(root) end)
+    workdir = Path.join(root, "repo")
+    orig_wt = Path.join(root, "wt-orig")
+    replacement_wt = Path.join(root, "wt-replacement")
+    sessions_dir = Path.join(root, "sessions")
+    File.mkdir_p!(sessions_dir)
+
+    init_git_repo!(workdir)
+    git!(workdir, ["branch", "feat-orig"])
+    git!(workdir, ["branch", "feat-replacement"])
+    git!(workdir, ["worktree", "add", orig_wt, "feat-orig"])
+    git!(workdir, ["worktree", "add", replacement_wt, "feat-replacement"])
+    {:ok, orig_instance_id} = GitWorktree.record_instance_ownership(orig_wt)
+
+    :ok =
+      SessionFiles.create(
+        sessions_dir,
+        "sess-adopt",
+        %{
+          cwd: orig_wt,
+          branch: "feat-orig",
+          worktree: true,
+          worktree_origin: "sigma_created",
+          worktree_instance_id: orig_instance_id,
+          worktree_target_branch: "main"
+        },
+        orig_wt
+      )
+
+    assert :ok = SessionFiles.adopt_inside(sessions_dir, sessions_dir, "sess-adopt", orig_wt)
+    assert read_meta!(sessions_dir, "sess-adopt")["worktree_instance_id"] == orig_instance_id
+
+    # Adopt replaces cwd with a clean, merged linked worktree
+    assert :ok =
+             SessionFiles.adopt_inside(sessions_dir, sessions_dir, "sess-adopt", replacement_wt)
+
+    meta = read_meta!(sessions_dir, "sess-adopt")
+    assert meta["cwd"] == replacement_wt
+    refute Map.has_key?(meta, "worktree_origin")
+    refute Map.has_key?(meta, "worktree_instance_id")
+
+    assert {:ok, status} = WorktreeLifecycle.status(workdir, "sess-adopt", sessions_dir)
+    assert status.origin == :unknown
+    assert status.cleanup_eligible? == false
+
+    assert {:error, %{code: :unknown_worktree_origin}} =
+             WorktreeLifecycle.cleanup_worktree(workdir, "sess-adopt", sessions_dir)
+
+    assert File.dir?(replacement_wt)
+  end
+
   # --- Helpers ---
+
+  defp run_git(cwd, args) do
+    {out, code} =
+      System.cmd("git", args, cd: cwd, env: [{"GIT_OPTIONAL_LOCKS", "0"}], stderr_to_stdout: true)
+
+    {:ok, out, code}
+  end
+
+  defp owned_tree! do
+    root = short_tmp_root!("wt-handoff")
+    on_exit(fn -> File.rm_rf!(root) end)
+    repo = Path.join(root, "repo")
+    cwd = Path.join(root, "owned")
+    sessions = Path.join(root, "sessions")
+    init_git_repo!(repo)
+    File.mkdir_p!(sessions)
+    git!(repo, ["worktree", "add", "-b", "owned", cwd])
+    {:ok, id} = GitWorktree.record_instance_ownership(cwd)
+
+    :ok =
+      SessionFiles.create(
+        sessions,
+        "owner",
+        %{
+          cwd: cwd,
+          worktree: true,
+          worktree_origin: "sigma_created",
+          worktree_instance_id: id,
+          worktree_target_branch: "main"
+        },
+        cwd
+      )
+
+    {repo, cwd, sessions, id}
+  end
 
   defp short_tmp_root!(prefix) do
     {base, 0} = System.cmd("/bin/pwd", ["-P"], cd: System.tmp_dir!())
