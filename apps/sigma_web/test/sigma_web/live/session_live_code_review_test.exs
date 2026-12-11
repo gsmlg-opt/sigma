@@ -269,11 +269,79 @@ defmodule Sigma.Web.SessionLiveCodeReviewTest do
     assert wait_for_element(view, "#review-cancel-btn")
 
     # Parent session continues working while standalone review is in flight!
+    parent_agent = Sigma.Agent.Runtime.lookup(repo, sid, :agent)
+    :ok = Sigma.Agent.subscribe(parent_agent)
     render_hook(view, "send_prompt", %{"value" => "Parent normal message"})
-    assert_receive {:live_review_provider_call, _, _}, 5_000
+    assert_receive {:turn_completed, _}, 5_000
+    assert_receive {:agent_end, messages}, 5_000
+    assert inspect(List.last(messages).content) =~ "parent ok"
 
     # Cancel running review
     view |> element("#review-cancel-btn") |> render_click()
     assert wait_for_element(view, "#review-cancelled-state")
+  end
+
+  test "legacy review history shows observed workspace changes without attributing them to the reviewer",
+       %{conn: conn, repo: repo} do
+    sid = "rev_legacy_#{System.unique_integer([:positive])}"
+    transcript = Path.join(ConfigManager.sessions_dir(repo), "#{sid}.jsonl")
+    sidecar = Sigma.Agent.CodeReview.Store.path(transcript)
+
+    record = %{
+      "review_id" => "old_review",
+      "status" => "completed",
+      "verdict" => "clean",
+      "workspace_mutated" => true,
+      "findings" => [],
+      "target" => %{"type" => "uncommitted", "label" => "Past review"},
+      "snapshot" => %{"snapshot_id" => "old"}
+    }
+
+    File.mkdir_p!(Path.dirname(sidecar))
+    File.write!(sidecar, Formata.JSON.encode!(%{"version" => 1, "reviews" => [record]}))
+    view = open_session(conn, repo, sid)
+    view |> element("#session-review-open-btn") |> render_click()
+    assert has_element?(view, "#review-detail-pane", "Past review")
+    assert has_element?(view, "#review-drift-banner")
+    refute has_element?(view, "#review-zero-findings")
+    refute render(view) =~ "Read-only violation"
+    refute render(view) =~ "Read-only verified"
+  end
+
+  test "user editing workspace during review keeps read-only verification, zero findings, and drift display accurate",
+       %{conn: conn, repo: repo} do
+    test_pid = self()
+    sid = "rev_edit_during_#{System.unique_integer([:positive])}"
+    view = open_session(conn, repo, sid)
+
+    Application.put_env(:sigma_web, :live_review_handler, fn _params ->
+      send(test_pid, {:review_started_for_edit, self()})
+
+      receive do
+        :finish ->
+          LiveReviewProvider.json_reply(%{
+            "overall_correctness" => "patch is correct",
+            "overall_explanation" => "Zero defects found.",
+            "findings" => []
+          })
+      after
+        5_000 ->
+          LiveReviewProvider.json_reply(%{"findings" => []})
+      end
+    end)
+
+    render_hook(view, "send_prompt", %{"value" => "/review uncommitted"})
+    assert_receive {:review_started_for_edit, provider_pid}, 5_000
+
+    # User edits workspace while review is in progress
+    File.write!(Path.join(repo, "concurrent_user_edit.ex"), "defmodule UserEdit do end\n")
+    send(provider_pid, :finish)
+
+    assert wait_for_element(view, "#review-zero-findings")
+    html = render(view)
+    assert html =~ "Read-only verified"
+    assert html =~ "0 findings"
+    assert has_element?(view, "#review-drift-banner")
+    refute html =~ "Read-only violation"
   end
 end

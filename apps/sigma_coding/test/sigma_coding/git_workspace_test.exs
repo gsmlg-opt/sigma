@@ -247,4 +247,105 @@ defmodule Sigma.Coding.GitWorkspaceTest do
     assert move.additions == 1 and move.deletions == 1
     assert del.action == "delete" and del.path == "lib/dead.ex"
   end
+
+  test "file_patch uses literal pathspecs for glob-like filenames across staged, unstaged, and renames",
+       %{base: base} do
+    repo = init_repo!(Path.join(base, "literal_pathspec_repo"))
+    File.mkdir_p!(Path.join(repo, "pages"))
+    File.write!(Path.join(repo, "pages/[id].tsx"), "export const id = 1;\n")
+    File.write!(Path.join(repo, "pages/i.tsx"), "export const i = 1;\n")
+    File.write!(Path.join(repo, "pages/d.tsx"), "export const d = 1;\n")
+    git!(repo, ["add", "."])
+    git!(repo, ["commit", "-m", "initial pages"])
+
+    # Unstaged edits to both pages/[id].tsx and pages/i.tsx + pages/d.tsx
+    File.write!(Path.join(repo, "pages/[id].tsx"), "export const id = 2;\n")
+    File.write!(Path.join(repo, "pages/i.tsx"), "export const i = 2;\n")
+    File.write!(Path.join(repo, "pages/d.tsx"), "export const d = 2;\n")
+
+    assert {:ok, unstaged_patch} = GitWorkspace.file_patch(repo, :unstaged, "pages/[id].tsx")
+    assert unstaged_patch.status == :ok
+    assert unstaged_patch.patch =~ "pages/[id].tsx"
+    assert unstaged_patch.patch =~ "+export const id = 2;"
+    refute unstaged_patch.patch =~ "pages/i.tsx"
+    refute unstaged_patch.patch =~ "pages/d.tsx"
+
+    # Stage all and verify staged literal pathspec
+    git!(repo, ["add", "pages/[id].tsx", "pages/i.tsx", "pages/d.tsx"])
+
+    assert {:ok, staged_patch} = GitWorkspace.file_patch(repo, :staged, "pages/[id].tsx")
+    assert staged_patch.status == :ok
+    assert staged_patch.patch =~ "pages/[id].tsx"
+    assert staged_patch.patch =~ "+export const id = 2;"
+    refute staged_patch.patch =~ "pages/i.tsx"
+    refute staged_patch.patch =~ "pages/d.tsx"
+
+    # Commit, then rename pages/[id].tsx -> pages/[slug].tsx while editing pages/i.tsx and pages/s.tsx
+    git!(repo, ["commit", "-m", "update pages"])
+    File.write!(Path.join(repo, "pages/s.tsx"), "export const s = 1;\n")
+    git!(repo, ["add", "pages/s.tsx"])
+    git!(repo, ["commit", "-m", "add s"])
+
+    git!(repo, ["mv", "pages/[id].tsx", "pages/[slug].tsx"])
+    File.write!(Path.join(repo, "pages/i.tsx"), "export const i = 3;\n")
+    File.write!(Path.join(repo, "pages/s.tsx"), "export const s = 2;\n")
+    git!(repo, ["add", "pages/i.tsx", "pages/s.tsx"])
+
+    assert {:ok, rename_patch} =
+             GitWorkspace.file_patch(repo, :staged, "pages/[slug].tsx",
+               old_path: "pages/[id].tsx"
+             )
+
+    assert rename_patch.status == :ok
+    assert rename_patch.patch =~ "rename from pages/[id].tsx"
+    assert rename_patch.patch =~ "rename to pages/[slug].tsx"
+    refute rename_patch.patch =~ "pages/i.tsx"
+    refute rename_patch.patch =~ "pages/s.tsx"
+  end
+
+  test "review_input keeps untracked symlinks within repository semantics and never reads symlink targets",
+       %{base: base} do
+    repo = init_repo!(Path.join(base, "symlink_review_repo"))
+    File.write!(Path.join(repo, "tracked.ex"), "defmodule Tracked do end\n")
+    git!(repo, ["add", "."])
+    git!(repo, ["commit", "-m", "base"])
+
+    # External file outside repository
+    external_secret = Path.join(base, "outside_shared_config.txt")
+    File.write!(external_secret, "TOP_SECRET_OUTSIDE_REPO_CONTENT\n")
+
+    # 1. Untracked symlink pointing outside repository
+    File.ln_s!(external_secret, Path.join(repo, "shared_link.txt"))
+    # 2. Broken/dangling untracked symlink
+    File.ln_s!("/nonexistent/dangling/target.conf", Path.join(repo, "broken_link.txt"))
+    # 3. Regular untracked file
+    File.write!(
+      Path.join(repo, "regular_new.ex"),
+      "defmodule RegularNew do\n  def ok, do: :ok\nend\n"
+    )
+
+    assert {:ok, summary} = GitWorkspace.summary(repo)
+    assert Enum.find(summary.untracked, &(&1.path == "shared_link.txt")).file_type == :symlink
+    assert Enum.find(summary.untracked, &(&1.path == "broken_link.txt")).file_type == :symlink
+    assert Enum.find(summary.untracked, &(&1.path == "regular_new.ex")).file_type == :regular
+
+    assert {:ok, prepared} = GitWorkspace.review_input(repo, %{"type" => "uncommitted"})
+    assert prepared.snapshot["input_complete"] == true
+
+    # External symlink target content MUST NOT be leaked into review input
+    refute prepared.content =~ "TOP_SECRET_OUTSIDE_REPO_CONTENT"
+
+    # Git symlink semantics (mode 120000 + link target path) MUST be shown for both valid & broken links
+    assert prepared.content =~ "shared_link.txt"
+    assert prepared.content =~ "new file mode 120000"
+    assert prepared.content =~ "+#{external_secret}"
+    assert prepared.content =~ "broken_link.txt"
+    assert prepared.content =~ "+/nonexistent/dangling/target.conf"
+    # Regular untracked file content IS included
+    assert prepared.content =~ "defmodule RegularNew"
+
+    assert {:ok, before_edit} = GitWorkspace.mutation_snapshot(repo)
+    File.write!(external_secret, "shared configuration updated outside the repository")
+    assert {:ok, ^before_edit} = GitWorkspace.mutation_snapshot(repo)
+  end
 end

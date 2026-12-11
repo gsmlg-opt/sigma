@@ -258,11 +258,11 @@ defmodule Sigma.Web.SessionReviewComponents do
                   <div class="flex flex-wrap items-center gap-2">
                     <h3 class="text-sm font-semibold">{get_in(@selected, ["target", "label"])}</h3>
                     <.dm_badge size="sm" variant={status_variant(@selected)}>{status_label(@selected)}</.dm_badge>
-                    <.dm_badge :if={@selected["workspace_mutated"] == false and @selected["status"] != "running"} size="sm" variant="success">
+                    <.dm_badge :if={Map.has_key?(@selected, "workspace_changed_during_review") and @selected["workspace_mutated"] == false and @selected["status"] in ["completed", "partial_input"]} size="sm" variant="success">
                       Read-only verified
                     </.dm_badge>
-                    <.dm_badge :if={@selected["workspace_mutated"] == true} size="sm" variant="error">
-                      Workspace changed during review
+                    <.dm_badge :if={Map.has_key?(@selected, "workspace_changed_during_review") and @selected["workspace_mutated"] == true} size="sm" variant="error">
+                      Read-only violation
                     </.dm_badge>
                   </div>
                   <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs text-on-surface-variant">
@@ -333,7 +333,7 @@ defmodule Sigma.Web.SessionReviewComponents do
               </div>
 
               <div
-                :if={@selected["status"] in ["completed", "partial_input"] and (@selected["findings"] || []) == []}
+                :if={@selected["status"] in ["completed", "partial_input"] and @selected["workspace_mutated"] != true and (@selected["findings"] || []) == []}
                 id="review-zero-findings"
                 class="flex items-center gap-2 rounded-lg border border-success/30 bg-success/10 p-4 text-sm text-success"
               >
@@ -386,6 +386,14 @@ defmodule Sigma.Web.SessionReviewComponents do
     """
   end
 
+  # Older records combined observed drift with reviewer activity.
+  defp workspace_drifted?(%{"workspace_mutated" => true} = record, _cur_fp, _cur_head)
+       when not is_map_key(record, "workspace_changed_during_review"),
+       do: true
+
+  defp workspace_drifted?(%{"workspace_changed_during_review" => true}, _cur_fp, _cur_head),
+    do: true
+
   defp workspace_drifted?(
          %{"target" => %{"type" => "uncommitted"}, "snapshot" => %{"fingerprint" => fp}},
          cur_fp,
@@ -414,6 +422,10 @@ defmodule Sigma.Web.SessionReviewComponents do
   defp format_location(%{"file" => file}), do: file
 
   defp status_label(%{"status" => "running"}), do: "Running"
+
+  defp status_label(%{"status" => "completed", "workspace_mutated" => true}),
+    do: "Workspace changed"
+
   defp status_label(%{"status" => "completed", "verdict" => "clean"}), do: "0 findings"
 
   defp status_label(%{"status" => "completed", "findings" => findings}) when is_list(findings),
@@ -426,6 +438,7 @@ defmodule Sigma.Web.SessionReviewComponents do
   defp status_label(rev), do: to_string(rev["status"] || "Unknown")
 
   defp status_variant(%{"status" => "running"}), do: "primary"
+  defp status_variant(%{"status" => "completed", "workspace_mutated" => true}), do: "warning"
   defp status_variant(%{"status" => "completed", "verdict" => "clean"}), do: "success"
   defp status_variant(%{"status" => "completed"}), do: "warning"
   defp status_variant(%{"status" => "partial_input"}), do: "warning"

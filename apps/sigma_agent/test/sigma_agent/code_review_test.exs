@@ -451,4 +451,237 @@ defmodule Sigma.Agent.CodeReviewTest do
     reconciled = Enum.find(loaded, &(&1["review_id"] == "rev_orphan_123"))
     assert reconciled["status"] == "unknown"
   end
+
+  test "excludes shell tools, exercises read-only inspection tools, tolerates concurrent user edits, and protects symlink boundaries",
+       %{base: base, repo: repo, transcript: transcript} do
+    parent = self()
+
+    # External file outside repo + untracked symlink + broken symlink + normal file
+    outside = Path.join(base, "external_secret.txt")
+    File.write!(outside, "OUTSIDE_REPO_SECRET_DO_NOT_LEAK\n")
+    File.ln_s!(outside, Path.join(repo, "ext_link.txt"))
+    File.ln_s!("/no/such/target", Path.join(repo, "dangling.txt"))
+    File.write!(Path.join(repo, "added.ex"), "defmodule Added do\n  def val, do: 42\nend\n")
+
+    step_counter = start_supervised!({Elixir.Agent, fn -> 0 end})
+
+    Application.put_env(:sigma_agent, :review_test_handler, fn params ->
+      step = Elixir.Agent.get_and_update(step_counter, fn n -> {n + 1, n + 1} end)
+
+      if step == 1 do
+        declared = Enum.map(params.context.tools || [], & &1.name)
+        inspection = ~w(review_read_file review_list_files review_search_files review_git_inspect)
+        assert inspection -- declared == []
+        assert declared -- (inspection ++ ~w(clock::curr_time get_context_remaining)) == []
+
+        # Verify model prompt does not contain external symlink target contents
+        prompt_text = inspect(params.context.messages)
+        refute prompt_text =~ "OUTSIDE_REPO_SECRET_DO_NOT_LEAK"
+        assert prompt_text =~ "ext_link.txt"
+        assert prompt_text =~ "dangling.txt"
+        assert prompt_text =~ "defmodule Added"
+
+        # Simulate user continuing to edit the workspace WHILE review is running
+        File.write!(Path.join(repo, "user_edit_during_review.txt"), "user work in progress\n")
+
+        # Exercise all 4 read-only inspection tools (including attempting to read the symlink!)
+        calls = [
+          %{
+            type: :tool_call,
+            id: "tc_read_regular",
+            name: "review_read_file",
+            arguments: %{"path" => "app.ex"}
+          },
+          %{
+            type: :tool_call,
+            id: "tc_read_symlink",
+            name: "review_read_file",
+            arguments: %{"path" => "ext_link.txt"}
+          },
+          %{
+            type: :tool_call,
+            id: "tc_list",
+            name: "review_list_files",
+            arguments: %{}
+          },
+          %{
+            type: :tool_call,
+            id: "tc_search",
+            name: "review_search_files",
+            arguments: %{"query" => "def ok"}
+          },
+          %{
+            type: :tool_call,
+            id: "tc_git",
+            name: "review_git_inspect",
+            arguments: %{"operation" => "log", "limit" => 5}
+          }
+        ]
+
+        msg = %{
+          role: :assistant,
+          content: calls,
+          model: "review-model",
+          provider: "review-provider",
+          api: "mock-api",
+          usage: %{
+            input: 10,
+            output: 10,
+            cache_read: 0,
+            cache_write: 0,
+            total_tokens: 20,
+            cost: %{total: 0.0}
+          },
+          stop_reason: :tool_use,
+          timestamp: System.system_time(:millisecond)
+        }
+
+        [{:start, %{msg | content: []}}, {:done, :tool_use, msg}]
+      else
+        results =
+          for %{role: :tool_result} = message <- params.context.messages, into: %{} do
+            refute message.is_error
+            {message.tool_call_id, Enum.map_join(message.content, & &1.text)}
+          end
+
+        assert results["tc_read_regular"] =~ "defmodule App"
+        assert results["tc_read_symlink"] =~ "Symlink ext_link.txt"
+        refute results["tc_read_symlink"] =~ "OUTSIDE_REPO_SECRET_DO_NOT_LEAK"
+        assert results["tc_list"] =~ "added.ex"
+        assert results["tc_search"] =~ "app.ex:2"
+        assert results["tc_git"] =~ " base"
+
+        ReviewTestProvider.default_json_response(%{
+          "overall_correctness" => "patch is correct",
+          "overall_explanation" => "Verified with read-only tools; zero defects found.",
+          "overall_confidence_score" => 0.98,
+          "findings" => []
+        })
+      end
+    end)
+
+    assert {:ok, initial} =
+             CodeReview.start(
+               parent_session_id: "parent-ro",
+               transcript_path: transcript,
+               cwd: repo,
+               target: %{"type" => "uncommitted"},
+               provider: ReviewTestProvider,
+               model: %{id: "review-model", api: "mock", provider: "mock"},
+               provider_options: [],
+               on_update: &send(parent, {:review_update, &1})
+             )
+
+    final = await_terminal(initial["review_id"])
+    assert final["status"] == "completed"
+    assert final["verdict"] == "clean"
+    assert final["findings"] == []
+    # Reviewer did not mutate workspace; user edit is tracked separately as workspace drift
+    assert final["workspace_mutated"] == false
+    assert final["workspace_changed_during_review"] == true
+    assert File.read!(Path.join(repo, "user_edit_during_review.txt")) == "user work in progress\n"
+  end
+
+  test "concurrent reviews persist independently without clobbering and write failures never publish completion",
+       %{repo: repo, transcript: transcript} do
+    parent = self()
+
+    Application.put_env(:sigma_agent, :review_test_handler, fn _params ->
+      send(parent, {:review_ready, self()})
+
+      receive do
+        :finish_parallel_review -> :ok
+      after
+        5_000 -> flunk("Parallel review did not finish")
+      end
+
+      ReviewTestProvider.default_json_response(%{
+        "overall_correctness" => "patch is correct",
+        "overall_explanation" => "Parallel review clean.",
+        "findings" => []
+      })
+    end)
+
+    # Launch 4 parallel reviews against the same parent session
+    started =
+      for i <- 1..4 do
+        {:ok, rec} =
+          CodeReview.start(
+            parent_session_id: "parent-parallel",
+            transcript_path: transcript,
+            cwd: repo,
+            target: %{
+              "type" => "custom",
+              "instructions" => "Parallel focus #{i}",
+              "scope" => %{"type" => "uncommitted"}
+            },
+            provider: ReviewTestProvider,
+            model: %{id: "review-model", api: "mock", provider: "mock"},
+            provider_options: [],
+            on_update: &send(parent, {:review_update, &1})
+          )
+
+        rec["review_id"]
+      end
+
+    providers =
+      for _id <- started do
+        assert_receive {:review_ready, pid}, 5_000
+        pid
+      end
+
+    Enum.each(providers, &send(&1, :finish_parallel_review))
+    finals = Enum.map(started, &await_terminal/1)
+    assert Enum.all?(finals, &(&1["status"] == "completed"))
+
+    saved_ids = CodeReview.list(transcript) |> Enum.map(& &1["review_id"]) |> MapSet.new()
+    assert MapSet.subset?(MapSet.new(started), saved_ids)
+
+    # Simulate terminal write failure: block review file replacement by turning its path into a directory
+    Application.put_env(:sigma_agent, :review_test_handler, fn _params ->
+      send(parent, {:write_fail_provider_started, self()})
+
+      receive do
+        :proceed ->
+          ReviewTestProvider.default_json_response(%{
+            "overall_correctness" => "patch is correct",
+            "overall_explanation" => "Should not publish when persistence fails.",
+            "findings" => []
+          })
+      after
+        5_000 ->
+          ReviewTestProvider.default_json_response(%{"findings" => []})
+      end
+    end)
+
+    {:ok, wf_rec} =
+      CodeReview.start(
+        parent_session_id: "parent-writefail",
+        transcript_path: transcript,
+        cwd: repo,
+        target: %{"type" => "uncommitted"},
+        provider: ReviewTestProvider,
+        model: %{id: "review-model", api: "mock", provider: "mock"},
+        provider_options: [],
+        on_update: &send(parent, {:review_update, &1})
+      )
+
+    wf_id = wf_rec["review_id"]
+    assert_receive {:write_fail_provider_started, provider_pid}, 5_000
+
+    # Replace the target review file with a non-empty directory so File.rename fails with :eisdir
+    review_file = Store.review_path(transcript, wf_id)
+    File.rm!(review_file)
+    File.mkdir_p!(Path.join(review_file, "blocker"))
+    File.write!(Path.join([review_file, "blocker", "keep"]), "block")
+
+    [{runner, _}] = Registry.lookup(Sigma.Agent.CodeReview.Registry, {:review, wf_id})
+    ref = Process.monitor(runner)
+    send(provider_pid, :proceed)
+    assert_receive {:DOWN, ^ref, :process, ^runner, :normal}, 5_000
+
+    # Terminal completion update MUST NOT be published when persistence fails
+    refute_receive {:review_update, %{"review_id" => ^wf_id, "status" => "completed"}}, 0
+    File.rm_rf!(review_file)
+  end
 end

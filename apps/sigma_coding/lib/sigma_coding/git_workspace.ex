@@ -17,6 +17,8 @@ defmodule Sigma.Coding.GitWorkspace do
 
   @type scope :: :staged | :unstaged | :untracked
 
+  @type file_type :: :regular | :symlink | :other
+
   @type file_entry :: %{
           scope: scope(),
           path: String.t(),
@@ -27,7 +29,8 @@ defmodule Sigma.Coding.GitWorkspace do
           deletions: non_neg_integer() | nil,
           binary: boolean(),
           large: boolean(),
-          byte_size: non_neg_integer() | nil
+          byte_size: non_neg_integer() | nil,
+          file_type: file_type()
         }
 
   @type diff_line :: %{
@@ -451,11 +454,9 @@ defmodule Sigma.Coding.GitWorkspace do
         |> Enum.uniq()
         |> Enum.sort()
         |> Map.new(fn rel ->
-          full = Path.join(repo.repo_root, rel)
-
           digest =
-            case File.read(full) do
-              {:ok, data} -> :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)
+            case read_worktree_entry(repo.repo_root, rel, :eof) do
+              {:ok, _type, data} -> :crypto.hash(:sha256, data) |> Base.encode16(case: :lower)
               _ -> :missing_or_unreadable
             end
 
@@ -860,43 +861,115 @@ defmodule Sigma.Coding.GitWorkspace do
   defp read_review_untracked_files(repo_root, entries, max_bytes, omitted) do
     {parts, _used, omitted} =
       Enum.reduce(entries, {[], 0, omitted}, fn entry, {acc, used, omit_acc} ->
-        full = Path.join(repo_root, entry.path)
+        remaining = max(max_bytes - used, 0)
 
-        cond do
-          entry.binary ->
-            {acc, used, ["Untracked binary file skipped: #{entry.path}" | omit_acc]}
+        case review_entry_content(repo_root, entry, remaining) do
+          {:ok, heading, fence, content} ->
+            {clipped, truncated?} = clip_bytes_cleanly(content, remaining)
+            suffix = if truncated?, do: " (truncated)", else: ""
+            section = "### #{heading}#{suffix}\n```#{fence}\n#{clipped}\n```"
 
-          used >= max_bytes ->
-            {acc, used,
-             ["Untracked file omitted (review input budget exceeded): #{entry.path}" | omit_acc]}
-
-          true ->
-            remaining = max_bytes - used
-
-            case read_prefix(full, remaining + 1) do
-              {:ok, data} ->
-                if byte_size(data) > remaining do
-                  {clipped, _} = clip_bytes_cleanly(data, remaining)
-                  section = "### Untracked file: #{entry.path} (truncated)\n```\n#{clipped}\n```"
-
-                  {[section | acc], max_bytes,
-                   ["Untracked file truncated: #{entry.path}" | omit_acc]}
-                else
-                  section = "### Untracked file: #{entry.path}\n```\n#{data}\n```"
-                  {[section | acc], used + byte_size(data), omit_acc}
-                end
-
-              {:error, reason} ->
-                {acc, used,
-                 [
-                   "Could not read untracked file #{entry.path}: #{format_error(reason)}"
-                   | omit_acc
-                 ]}
+            if truncated? do
+              {[section | acc], max_bytes, ["Untracked file truncated: #{entry.path}" | omit_acc]}
+            else
+              {[section | acc], used + byte_size(content), omit_acc}
             end
+
+          {:omit, reason} ->
+            {acc, used, [reason | omit_acc]}
         end
       end)
 
     {parts |> Enum.reverse() |> Enum.join("\n\n"), omitted}
+  end
+
+  defp review_entry_content(_root, entry, 0),
+    do: {:omit, "Untracked file omitted (review input budget exceeded): #{entry.path}"}
+
+  defp review_entry_content(root, entry, remaining) do
+    case read_worktree_entry(root, entry.path, remaining + 1) do
+      {:ok, :symlink, target} ->
+        {:ok, "Untracked symlink: #{entry.path}", "diff",
+         untracked_symlink_diff(entry.path, target)}
+
+      {:ok, :regular, data} ->
+        if entry.file_type == :regular and not entry.binary and
+             :binary.match(data, <<0>>) == :nomatch do
+          {:ok, "Untracked file: #{entry.path}", "", data}
+        else
+          {:omit, "Untracked file skipped (binary or type changed during capture): #{entry.path}"}
+        end
+
+      {:error, reason} ->
+        {:omit, "Could not read untracked file #{entry.path}: #{format_error(reason)}"}
+    end
+  end
+
+  defp untracked_symlink_diff(path, target) do
+    "diff --git a/#{path} b/#{path}\nnew file mode 120000\n--- /dev/null\n+++ b/#{path}\n@@ -0,0 +1 @@\n+#{target}\n"
+  end
+
+  @doc false
+  def read_worktree_entry(root, relative, limit) do
+    full = Path.join(root, relative)
+
+    with true <- safe_relative_path?(relative) and parent_within_root?(root, full),
+         {:ok, stat} <- File.lstat(full) do
+      read_entry(full, stat, root, limit)
+    else
+      false -> {:error, :outside_repository}
+      error -> error
+    end
+  end
+
+  defp read_entry(path, %File.Stat{type: :symlink}, _root, _limit) do
+    with {:ok, target} <- File.read_link(path), do: {:ok, :symlink, target}
+  end
+
+  defp read_entry(path, %File.Stat{type: :regular} = stat, root, limit) do
+    with {:ok, io} <- File.open(path, [:read, :binary]) do
+      try do
+        # Pin the observed inode before reading so a concurrent replacement
+        # cannot change a regular-file read into a read of a symlink target.
+        with {:ok, info} <- :file.read_file_info(io),
+             true <-
+               same_regular_file?(stat, File.Stat.from_record(info)) and
+                 parent_within_root?(root, path) do
+          case IO.binread(io, limit) do
+            :eof -> {:ok, :regular, ""}
+            data when is_binary(data) -> {:ok, :regular, data}
+            {:error, _} = error -> error
+          end
+        else
+          false -> {:error, :file_changed}
+          error -> error
+        end
+      after
+        File.close(io)
+      end
+    end
+  end
+
+  defp read_entry(_path, _stat, _root, _limit), do: {:error, :not_regular_file}
+
+  defp same_regular_file?(
+         %File.Stat{type: :regular, major_device: major, minor_device: minor, inode: inode},
+         %File.Stat{type: :regular, major_device: major, minor_device: minor, inode: inode}
+       ),
+       do: true
+
+  defp same_regular_file?(_, _), do: false
+
+  defp parent_within_root?(repo_root, full_path) do
+    canonical_root = canonical_existing_path(repo_root)
+    canonical_parent = canonical_existing_path(Path.dirname(full_path))
+
+    canonical_parent == canonical_root or
+      String.starts_with?(canonical_parent, canonical_root <> "/")
+  end
+
+  defp canonical_existing_path(path) do
+    Sigma.Coding.GitWorktree.canonical_path(path) || Path.expand(path)
   end
 
   defp append_section(acc, _heading, ""), do: acc
@@ -1407,13 +1480,14 @@ defmodule Sigma.Coding.GitWorkspace do
     stat = Map.get(stats_map, entry.path, %{additions: 0, deletions: 0, binary: false})
     full_path = Path.join(repo_root, entry.path)
 
-    byte_size =
+    {byte_size, file_type} =
       case File.lstat(full_path) do
-        {:ok, %File.Stat{type: :regular, size: size}} -> size
-        _ -> nil
+        {:ok, %File.Stat{type: :regular, size: size}} -> {size, :regular}
+        {:ok, %File.Stat{type: :symlink, size: size}} -> {size, :symlink}
+        _ -> {nil, :other}
       end
 
-    large? = is_integer(byte_size) and byte_size > max_file_bytes
+    large? = file_type == :regular and is_integer(byte_size) and byte_size > max_file_bytes
 
     %{
       scope: entry.scope,
@@ -1425,86 +1499,60 @@ defmodule Sigma.Coding.GitWorkspace do
       deletions: stat.deletions,
       binary: stat.binary,
       large: large?,
-      byte_size: byte_size
+      byte_size: byte_size,
+      file_type: file_type
     }
   end
 
   defp enrich_untracked_entry(entry, repo_root, max_file_bytes) do
-    full_path = Path.join(repo_root, entry.path)
+    base =
+      Map.merge(entry, %{
+        status_label: "Untracked",
+        additions: nil,
+        deletions: nil,
+        binary: false,
+        large: false,
+        byte_size: nil,
+        file_type: :other
+      })
 
-    case File.lstat(full_path) do
-      {:ok, %File.Stat{type: :regular, size: size}} when size > max_file_bytes ->
+    case File.lstat(Path.join(repo_root, entry.path)) do
+      {:ok, %File.Stat{type: :symlink, size: size}} ->
         %{
-          scope: :untracked,
-          path: entry.path,
-          old_path: nil,
-          status_code: "?",
-          status_label: "Untracked",
-          additions: nil,
-          deletions: 0,
-          binary: binary_file?(full_path),
-          large: true,
-          byte_size: size
+          base
+          | file_type: :symlink,
+            byte_size: size,
+            status_label: "Untracked symlink",
+            additions: 1,
+            deletions: 0
         }
 
       {:ok, %File.Stat{type: :regular, size: size}} ->
-        if binary_file?(full_path) do
-          %{
-            scope: :untracked,
-            path: entry.path,
-            old_path: nil,
-            status_code: "?",
-            status_label: "Untracked",
-            additions: nil,
-            deletions: nil,
-            binary: true,
-            large: false,
-            byte_size: size
-          }
-        else
-          additions = count_file_lines(full_path)
+        large? = size > max_file_bytes
+        limit = if large?, do: @binary_probe_bytes, else: size + 1
+        regular = %{base | file_type: :regular, byte_size: size, large: large?}
 
-          %{
-            scope: :untracked,
-            path: entry.path,
-            old_path: nil,
-            status_code: "?",
-            status_label: "Untracked",
-            additions: additions,
-            deletions: 0,
-            binary: false,
-            large: false,
-            byte_size: size
-          }
+        case read_worktree_entry(repo_root, entry.path, limit) do
+          {:ok, :regular, data} ->
+            sample = binary_part(data, 0, min(byte_size(data), @binary_probe_bytes))
+            binary? = :binary.match(sample, <<0>>) != :nomatch
+
+            additions =
+              if not binary? and not large? and byte_size(data) <= size, do: count_lines(data)
+
+            %{
+              regular
+              | binary: binary?,
+                additions: additions,
+                deletions: if(binary? and not large?, do: nil, else: 0)
+            }
+
+          _ ->
+            regular
         end
 
-      {:ok, %File.Stat{type: :symlink, size: size}} ->
-        %{
-          scope: :untracked,
-          path: entry.path,
-          old_path: nil,
-          status_code: "?",
-          status_label: "Untracked symlink",
-          additions: 1,
-          deletions: 0,
-          binary: false,
-          large: false,
-          byte_size: size
-        }
-
       _ ->
-        %{
-          scope: :untracked,
-          path: entry.path,
-          old_path: nil,
-          status_code: "?",
-          status_label: "Untracked",
-          additions: nil,
-          deletions: nil,
-          binary: false,
-          large: false,
-          byte_size: nil
-        }
+        base
     end
   end
 
@@ -1550,8 +1598,7 @@ defmodule Sigma.Coding.GitWorkspace do
               _ -> ""
             end
 
-          diff =
-            "diff --git a/#{path} b/#{path}\nnew file mode 120000\n--- /dev/null\n+++ b/#{path}\n@@ -0,0 +1 @@\n+#{target}\n"
+          diff = untracked_symlink_diff(path, target)
 
           {lines, adds, dels} = parse_unified_diff(diff)
 
@@ -1670,9 +1717,9 @@ defmodule Sigma.Coding.GitWorkspace do
 
     pathspecs =
       if is_binary(old_path) and old_path != "" and old_path != path do
-        ["--", old_path, path]
+        ["--", literal_pathspec(old_path), literal_pathspec(path)]
       else
-        ["--", path]
+        ["--", literal_pathspec(path)]
       end
 
     case run_git(repo.repo_root, base_args ++ pathspecs,
@@ -1966,18 +2013,11 @@ defmodule Sigma.Coding.GitWorkspace do
     end
   end
 
-  defp count_file_lines(path) do
-    case File.read(path) do
-      {:ok, <<>>} ->
-        0
+  defp count_lines(""), do: 0
 
-      {:ok, content} ->
-        newlines = content |> :binary.matches("\n") |> length()
-        if String.ends_with?(content, "\n"), do: newlines, else: newlines + 1
-
-      _ ->
-        0
-    end
+  defp count_lines(content) do
+    newlines = content |> :binary.matches("\n") |> length()
+    if String.ends_with?(content, "\n"), do: newlines, else: newlines + 1
   end
 
   defp binary_diff_output?(raw) do
@@ -2042,6 +2082,8 @@ defmodule Sigma.Coding.GitWorkspace do
 
   defp inc(nil), do: nil
   defp inc(n), do: n + 1
+
+  defp literal_pathspec(path) when is_binary(path), do: ":(literal)" <> path
 
   defp safe_relative_path?(path) when is_binary(path) do
     path != "" and

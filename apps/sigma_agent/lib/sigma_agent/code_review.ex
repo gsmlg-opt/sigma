@@ -11,31 +11,29 @@ defmodule Sigma.Agent.CodeReview do
   `Sigma.Agent.CodeReview.Store` and projected back through an optional callback.
   """
 
+  require Logger
+
   alias Sigma.Agent
-  alias Sigma.Agent.CodeReview.Store
+  alias Sigma.Agent.CodeReview.{ReadOnlyTools, Store}
   alias Sigma.Agent.SessionContext
   alias Sigma.Coding.GitWorkspace
 
   @registry Sigma.Agent.CodeReview.Registry
   @supervisor Sigma.Agent.CodeReview.Supervisor
 
-  # Read-only native tool subset: gives the review agent existing codebase
-  # reading capabilities while structurally excluding apply_patch and mutators.
+  # Strictly non-mutating native tool subset: structurally excludes shell execution
+  # (`exec_command`, `write_stdin`), `apply_patch`, and all mutators. Read-only
+  # repository and Git inspection is supplied by `ReadOnlyTools`.
   @readonly_native_tools ~w(
-    exec_command
-    write_stdin
-    view_image
     clock::curr_time
     get_context_remaining
-    skills::list
-    skills::read
   )
 
   @review_rubric """
   You are an independent code reviewer running in a read-only one-shot review session.
 
   Rules:
-  - Do NOT modify files, write to disk, stage changes, or create commits. Only read/inspect if needed.
+  - You have strictly read-only inspection tools (`review_read_file`, `review_list_files`, `review_search_files`, `review_git_inspect`) and cannot modify files, stage changes, or run shell commands.
   - Review ONLY the requested target changes and surrounding context you inspect to verify correctness.
   - Focus on concrete, actionable defects: correctness bugs, race conditions, recovery/state invariants,
     data loss, regressions, missing error handling, and broken edge cases. Ignore style nitpicks.
@@ -193,29 +191,37 @@ defmodule Sigma.Agent.CodeReview do
         "raw_response" => nil,
         "error" => nil,
         "workspace_mutated" => false,
+        "workspace_changed_during_review" => false,
         "started_at" => started_at,
         "finished_at" => nil
       }
 
-      :ok = Store.upsert(transcript_path, initial_record)
-      notify(opts[:on_update], initial_record)
+      case Store.upsert(transcript_path, initial_record) do
+        :ok ->
+          notify(opts[:on_update], initial_record)
 
-      case Task.Supervisor.start_child(@supervisor, fn ->
-             run_review(initial_record, prepared, opts)
-           end) do
-        {:ok, _pid} ->
-          {:ok, initial_record}
+          case Task.Supervisor.start_child(@supervisor, fn ->
+                 run_review(initial_record, prepared, opts)
+               end) do
+            {:ok, _pid} ->
+              {:ok, initial_record}
+
+            {:error, reason} ->
+              failed =
+                finalize_record(initial_record, %{
+                  "status" => "failed",
+                  "error" => "Could not start review task: #{inspect(reason)}"
+                })
+
+              if Store.upsert(transcript_path, failed) == :ok do
+                notify(opts[:on_update], failed)
+              end
+
+              {:error, failed["error"]}
+          end
 
         {:error, reason} ->
-          failed =
-            finalize_record(initial_record, %{
-              "status" => "failed",
-              "error" => "Could not start review task: #{inspect(reason)}"
-            })
-
-          _ = Store.upsert(transcript_path, failed)
-          notify(opts[:on_update], failed)
-          {:error, failed["error"]}
+          {:error, "Could not persist review record: #{inspect(reason)}"}
       end
     end
   end
@@ -271,7 +277,7 @@ defmodule Sigma.Agent.CodeReview do
               system_prompt: nil,
               session_context: session_context,
               messages: [],
-              tools: [],
+              tools: ReadOnlyTools.all(),
               native_tools: true,
               allowed_native_tools: @readonly_native_tools,
               native_plugins: nil,
@@ -336,37 +342,46 @@ defmodule Sigma.Agent.CodeReview do
       end
 
     after_mutation = GitWorkspace.mutation_snapshot(cwd)
-    snapshot_mutated? = mutation_detected?(before_mutation, after_mutation)
+    workspace_changed_during_review? = mutation_detected?(before_mutation, after_mutation)
 
     final_record =
       case result do
         {:completed, text, mutating_tool?} ->
-          build_completed_record(record, text, mutating_tool? or snapshot_mutated?)
+          build_completed_record(record, text, mutating_tool?, workspace_changed_during_review?)
 
         {:cancelled, mutating_tool?} ->
           finalize_record(record, %{
             "status" => "cancelled",
             "error" => "Review was cancelled before completion.",
-            "workspace_mutated" => mutating_tool? or snapshot_mutated?
+            "workspace_mutated" => mutating_tool?,
+            "workspace_changed_during_review" => workspace_changed_during_review?
           })
 
         {:failed, reason, mutating_tool?} ->
           finalize_record(record, %{
             "status" => "failed",
             "error" => reason,
-            "workspace_mutated" => mutating_tool? or snapshot_mutated?
+            "workspace_mutated" => mutating_tool?,
+            "workspace_changed_during_review" => workspace_changed_during_review?
           })
 
         {:unknown, reason, mutating_tool?} ->
           finalize_record(record, %{
             "status" => "unknown",
             "error" => reason,
-            "workspace_mutated" => mutating_tool? or snapshot_mutated?
+            "workspace_mutated" => mutating_tool?,
+            "workspace_changed_during_review" => workspace_changed_during_review?
           })
       end
 
-    _ = Store.upsert(transcript_path, final_record)
-    notify(on_update, final_record)
+    case Store.upsert(transcript_path, final_record) do
+      :ok ->
+        notify(on_update, final_record)
+
+      {:error, reason} ->
+        Logger.warning("Failed to persist terminal review #{review_id}: #{inspect(reason)}")
+        :ok
+    end
   end
 
   defp await_review_completion(agent_pid, acc) do
@@ -387,7 +402,8 @@ defmodule Sigma.Agent.CodeReview do
         {:cancelled, acc.mutating_tool_called}
 
       {:tool_execution_start, _id, name, _args} ->
-        mutating? = acc.mutating_tool_called or name not in @readonly_native_tools
+        allowed_tools = @readonly_native_tools ++ ReadOnlyTools.names()
+        mutating? = acc.mutating_tool_called or name not in allowed_tools
         do_await(agent_pid, ref, %{acc | mutating_tool_called: mutating?})
 
       {:message_end, %{role: :assistant, content: content}} ->
@@ -487,7 +503,19 @@ defmodule Sigma.Agent.CodeReview do
     """
   end
 
-  defp build_completed_record(record, raw_text, workspace_mutated?) do
+  defp build_completed_record(record, raw_text, true, workspace_changed_during_review?) do
+    finalize_record(record, %{
+      "status" => "failed",
+      "verdict" => nil,
+      "error" =>
+        "Review violated read-only invariant by invoking a non-read-only tool and cannot be marked completed.",
+      "raw_response" => raw_text,
+      "workspace_mutated" => true,
+      "workspace_changed_during_review" => workspace_changed_during_review?
+    })
+  end
+
+  defp build_completed_record(record, raw_text, false, workspace_changed_during_review?) do
     case parse_review_output(raw_text, record["cwd"]) do
       {:ok, parsed} ->
         input_complete? = get_in(record, ["snapshot", "input_complete"]) != false
@@ -506,7 +534,8 @@ defmodule Sigma.Agent.CodeReview do
           "overall_confidence_score" => parsed.overall_confidence_score,
           "findings" => parsed.findings,
           "raw_response" => raw_text,
-          "workspace_mutated" => workspace_mutated?
+          "workspace_mutated" => false,
+          "workspace_changed_during_review" => workspace_changed_during_review?
         })
 
       {:error, reason} ->
@@ -514,7 +543,8 @@ defmodule Sigma.Agent.CodeReview do
           "status" => "failed",
           "error" => "Review output could not be parsed as structured findings: #{reason}",
           "raw_response" => raw_text,
-          "workspace_mutated" => workspace_mutated?
+          "workspace_mutated" => false,
+          "workspace_changed_during_review" => workspace_changed_during_review?
         })
     end
   end
