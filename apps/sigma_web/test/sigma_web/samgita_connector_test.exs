@@ -85,6 +85,8 @@ defmodule Sigma.Web.SamgitaConnectorTest do
          generation: 0,
          current_connection_id: nil,
          connections: %{},
+         sessions: %{},
+         session_external_keys: MapSet.new(),
          ws_connects: [],
          rest_connects: [],
          claims: %{},
@@ -173,41 +175,68 @@ defmodule Sigma.Web.SamgitaConnectorTest do
     end
 
     def handle_call({:http, method, path, headers, body}, _from, state) do
-      state = %{state | requests: state.requests ++ [%{method: method, path: path, headers: headers, body: body}]}
+      state = %{
+        state
+        | requests:
+            state.requests ++ [%{method: method, path: path, headers: headers, body: body}]
+      }
+
       {status, resp_body, state} = handle_http(method, path, headers, body, state)
       {:reply, {status, resp_body}, state}
     end
 
     defp issue_connection(state, token, mode) do
       gen = state.generation + 1
-      conn_id = "conn-#{mode}-#{gen}"
+      conn_id = fake_uuid()
 
       conn = %{
         "id" => conn_id,
-        "agent_id" => "agent-sigma-1",
+        "agent_id" => "11111111-1111-4111-8111-111111111111",
         "generation" => gen,
-        "expires_at" => "2027-01-01T00:00:00Z"
+        "state" => "connected",
+        "expires_at" => "2027-01-01T00:00:00Z",
+        "version" => 1
       }
 
       state = %{
         state
         | generation: gen,
           current_connection_id: conn_id,
-          connections: Map.put(state.connections, conn_id, %{token: token, generation: gen, mode: mode})
+          connections:
+            Map.put(state.connections, conn_id, %{token: token, generation: gen, mode: mode})
       }
 
       {conn, state}
     end
 
-    defp handle_http("POST", "/api/agent/connect", headers, _body, state) do
+    # Upstream Samgita.Agents.connect/2 runs through Commands.run/5 and requires a UUID command_id.
+    defp handle_http("POST", "/api/agent/connect", headers, body, state) do
       token = bearer_token(headers)
+      cmd_id = body["command_id"]
 
-      if token == state.rest_token or MapSet.member?(state.trusted_tokens, token) do
-        {conn, state} = issue_connection(state, token, :rest)
-        state = %{state | rest_connects: state.rest_connects ++ [conn]}
-        {201, %{"data" => conn}, state}
-      else
-        {401, %{"errors" => %{"code" => "unauthorized", "detail" => "bad token"}}, state}
+      cond do
+        not (token == state.rest_token or MapSet.member?(state.trusted_tokens, token)) ->
+          {401, %{"errors" => %{"code" => "unauthorized", "detail" => "bad token"}}, state}
+
+        not uuid?(cmd_id) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "command_id must be a UUID"}},
+           state}
+
+        true ->
+          case Map.get(state.receipts, {:connect, cmd_id}) do
+            nil ->
+              {conn, state} = issue_connection(state, token, :rest)
+
+              state =
+                state
+                |> Map.put(:rest_connects, state.rest_connects ++ [conn])
+                |> put_in([:receipts, {:connect, cmd_id}], conn)
+
+              {201, %{"data" => conn}, state}
+
+            cached ->
+              {200, %{"data" => cached}, state}
+          end
       end
     end
 
@@ -221,14 +250,87 @@ defmodule Sigma.Web.SamgitaConnectorTest do
 
         conn_id != state.current_connection_id ->
           {409,
-           %{"errors" => %{"code" => "stale_connection", "detail" => "connection #{conn_id} is stale"}},
-           state}
+           %{
+             "errors" => %{
+               "code" => "stale_connection",
+               "detail" => "connection #{conn_id} is stale"
+             }
+           }, state}
 
         true ->
           route_authenticated(method, String.split(path, "/", trim: true), conn_id, body, state)
       end
     end
 
+    # Upstream Samgita.Agents.open_session/3
+    defp route_authenticated(
+           "POST",
+           ["api", "agent", "projects", project_id, "sessions"],
+           conn_id,
+           body,
+           state
+         ) do
+      cmd_id = body["command_id"]
+      external_id = body["external_id"]
+
+      cond do
+        not uuid?(cmd_id) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "command_id must be a UUID"}},
+           state}
+
+        not is_binary(external_id) or external_id == "" or byte_size(external_id) > 256 ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "external_id required"}}, state}
+
+        true ->
+          case Map.get(state.receipts, {:open_session, cmd_id}) do
+            nil ->
+              ext_key = {project_id, external_id}
+
+              if MapSet.member?(state.session_external_keys, ext_key) do
+                {409, %{"errors" => %{"code" => "conflict", "detail" => "duplicate external_id"}},
+                 state}
+              else
+                session_id = fake_uuid()
+
+                session = %{
+                  id: session_id,
+                  project_id: project_id,
+                  connection_id: conn_id,
+                  external_id: external_id,
+                  state: "open",
+                  version: 1
+                }
+
+                data = %{
+                  "id" => session_id,
+                  "project_id" => project_id,
+                  "agent_id" => "11111111-1111-4111-8111-111111111111",
+                  "connection_id" => conn_id,
+                  "external_id" => external_id,
+                  "state" => "open",
+                  "version" => 1
+                }
+
+                state =
+                  state
+                  |> put_in([:sessions, session_id], session)
+                  |> Map.put(
+                    :session_external_keys,
+                    MapSet.put(state.session_external_keys, ext_key)
+                  )
+                  |> put_in([:receipts, {:open_session, cmd_id}], data)
+
+                {201, %{"data" => data}, state}
+              end
+
+            cached ->
+              {200, %{"data" => cached}, state}
+          end
+      end
+    end
+
+    # Upstream Samgita.Attempts.claim/4: UUID command_id, integer expected_version,
+    # UUID session_id of an open ExecutionSession bound to the current connection.
     defp route_authenticated(
            "POST",
            ["api", "agent", "projects", project_id, "tasks", task_id, "claim"],
@@ -237,43 +339,73 @@ defmodule Sigma.Web.SamgitaConnectorTest do
            state
          ) do
       cmd_id = body["command_id"]
+      session_id = body["session_id"]
 
-      case Map.get(state.receipts, {:claim, cmd_id}) do
-        nil ->
-          attempt_id = "att-#{task_id}-#{map_size(state.attempts) + 1}"
-          proof = "lease-proof-#{attempt_id}"
+      cond do
+        not uuid?(cmd_id) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "command_id must be a UUID"}},
+           state}
 
-          attempt = %{
-            id: attempt_id,
-            project_id: project_id,
-            task_id: task_id,
-            connection_id: conn_id,
-            version: 1,
-            proof: proof,
-            state: "claimed",
-            lease_expired: false,
-            report_count: 0,
-            last_report: nil
-          }
+        not is_integer(body["expected_version"]) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "expected_version required"}},
+           state}
 
-          data = %{
-            "id" => attempt_id,
-            "task_id" => task_id,
-            "version" => 1,
-            "state" => "claimed",
-            "lease_expires_at" => "2027-01-01T00:00:00Z"
-          }
+        not uuid?(session_id) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "session_id must be a UUID"}},
+           state}
 
-          state =
-            state
-            |> put_in([:attempts, attempt_id], attempt)
-            |> put_in([:claims, task_id], (state.claims[task_id] || 0) + 1)
-            |> put_in([:receipts, {:claim, cmd_id}], data)
+        true ->
+          case Map.get(state.receipts, {:claim, cmd_id}) do
+            nil ->
+              case Map.get(state.sessions, session_id) do
+                %{project_id: ^project_id, connection_id: ^conn_id, state: "open"} ->
+                  attempt_id = fake_uuid()
+                  proof = "lease-proof-#{attempt_id}"
 
-          {201, %{"data" => data}, state}
+                  attempt = %{
+                    id: attempt_id,
+                    project_id: project_id,
+                    task_id: task_id,
+                    session_id: session_id,
+                    connection_id: conn_id,
+                    version: 1,
+                    proof: proof,
+                    state: "leased",
+                    lease_expired: false,
+                    report_count: 0,
+                    last_report: nil
+                  }
 
-        cached ->
-          {200, %{"data" => cached}, state}
+                  data = %{
+                    "id" => attempt_id,
+                    "task_id" => task_id,
+                    "session_id" => session_id,
+                    "version" => 1,
+                    "state" => "leased",
+                    "lease_expires_at" => "2027-01-01T00:00:00Z"
+                  }
+
+                  state =
+                    state
+                    |> put_in([:attempts, attempt_id], attempt)
+                    |> put_in([:claims, task_id], (state.claims[task_id] || 0) + 1)
+                    |> put_in([:receipts, {:claim, cmd_id}], data)
+
+                  {201, %{"data" => data}, state}
+
+                _ ->
+                  {422,
+                   %{
+                     "errors" => %{
+                       "code" => "invalid",
+                       "detail" => "session_id not open on current connection"
+                     }
+                   }, state}
+              end
+
+            cached ->
+              {200, %{"data" => cached}, state}
+          end
       end
     end
 
@@ -301,43 +433,98 @@ defmodule Sigma.Web.SamgitaConnectorTest do
       cmd_id = body["command_id"]
       expected_version = body["expected_version"]
       proof = body["proof"]
+      semantic = Map.drop(body, ["command_id", "proof"])
 
-      case Map.get(state.attempts, attempt_id) do
-        nil ->
-          {404, %{"errors" => %{"code" => "not_found"}}, state}
+      cond do
+        not uuid?(cmd_id) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "command_id must be a UUID"}},
+           state}
 
-        att ->
-          case Map.get(state.receipts, {action, attempt_id, cmd_id}) do
-            cached when not is_nil(cached) ->
-              # Idempotent replay of exact command_id!
-              {200, %{"data" => cached}, state}
+        not is_integer(expected_version) ->
+          {422, %{"errors" => %{"code" => "invalid", "detail" => "expected_version required"}},
+           state}
 
+        true ->
+          case Map.get(state.attempts, attempt_id) do
             nil ->
-              cond do
-                att.proof != proof ->
-                  {403, %{"errors" => %{"code" => "invalid_proof", "detail" => "proof mismatch"}}, state}
+              {404, %{"errors" => %{"code" => "not_found"}}, state}
 
-                att.lease_expired ->
-                  {409,
-                   %{"errors" => %{"code" => "lease_expired", "detail" => "attempt lease expired"}},
+            att ->
+              case Map.get(state.receipts, {action, attempt_id, cmd_id}) do
+                %{data: cached, semantic: ^semantic} ->
+                  {200, %{"data" => cached}, state}
+
+                %{data: _} ->
+                  {409, %{"errors" => %{"code" => "conflict", "detail" => "command_id_reused"}},
                    state}
 
-                action != "rebind" and att.connection_id != conn_id ->
-                  {409,
-                   %{"errors" => %{"code" => "stale_connection", "detail" => "attempt bound to #{att.connection_id}"}},
-                   state}
+                nil ->
+                  cond do
+                    att.proof != proof ->
+                      {403,
+                       %{"errors" => %{"code" => "invalid_proof", "detail" => "proof mismatch"}},
+                       state}
 
-                att.version != expected_version ->
-                  {409,
-                   %{
-                     "errors" => %{
-                       "code" => "stale_version",
-                       "detail" => "expected #{att.version}, got #{expected_version}"
-                     }
-                   }, state}
+                    att.lease_expired ->
+                      {409,
+                       %{
+                         "errors" => %{
+                           "code" => "lease_expired",
+                           "detail" => "attempt lease expired"
+                         }
+                       }, state}
 
-                true ->
-                  apply_attempt_action(action, att, conn_id, cmd_id, body, state)
+                    action != "rebind" and att.connection_id != conn_id ->
+                      {409,
+                       %{
+                         "errors" => %{
+                           "code" => "stale_connection",
+                           "detail" => "attempt bound to #{att.connection_id}"
+                         }
+                       }, state}
+
+                    action == "rebind" and att.connection_id == conn_id ->
+                      {409,
+                       %{
+                         "errors" => %{"code" => "conflict", "detail" => "already on connection"}
+                       }, state}
+
+                    att.version != expected_version ->
+                      {409,
+                       %{
+                         "errors" => %{
+                           "code" => "stale_version",
+                           "detail" => "expected #{att.version}, got #{expected_version}"
+                         }
+                       }, state}
+
+                    action == "start" and att.state != "leased" ->
+                      {409,
+                       %{"errors" => %{"code" => "invalid_transition", "detail" => "not leased"}},
+                       state}
+
+                    action == "report" and att.state != "running" ->
+                      {409,
+                       %{
+                         "errors" => %{"code" => "invalid_transition", "detail" => "not running"}
+                       }, state}
+
+                    action == "report" and
+                        (body["outcome"] not in ["succeeded", "failed"] or
+                           not is_map(Map.get(body, "result", %{})) or
+                           not is_boolean(body["effects_resolved"])) ->
+                      {422,
+                       %{
+                         "errors" => %{
+                           "code" => "invalid",
+                           "detail" =>
+                             "outcome string, result map, effects_resolved boolean required"
+                         }
+                       }, state}
+
+                    true ->
+                      apply_attempt_action(action, att, conn_id, cmd_id, body, semantic, state)
+                  end
               end
           end
       end
@@ -347,28 +534,40 @@ defmodule Sigma.Web.SamgitaConnectorTest do
       {404, %{"errors" => %{"code" => "not_found"}}, state}
     end
 
-    defp apply_attempt_action(action, att, conn_id, cmd_id, body, state) do
+    defp apply_attempt_action(action, att, conn_id, cmd_id, body, semantic, state) do
       next_version = att.version + 1
 
-      next_att =
+      {next_att, state} =
         case action do
           "start" ->
-            %{att | version: next_version, state: "running"}
+            {%{att | version: next_version, state: "running"}, state}
 
           "renew" ->
-            %{att | version: next_version}
+            {%{att | version: next_version, proof: "lease-proof-#{fake_uuid()}"}, state}
 
           "rebind" ->
-            %{att | version: next_version, connection_id: conn_id}
+            # Upstream Attempts.rebind also moves the ExecutionSession to the new connection.
+            state =
+              update_in(state.sessions[att.session_id], fn
+                nil -> nil
+                s -> %{s | connection_id: conn_id, version: s.version + 1}
+              end)
+
+            {%{
+               att
+               | version: next_version,
+                 connection_id: conn_id,
+                 proof: "lease-proof-#{fake_uuid()}"
+             }, state}
 
           "report" ->
-            %{
-              att
-              | version: next_version,
-                state: "reported",
-                report_count: att.report_count + 1,
-                last_report: body
-            }
+            {%{
+               att
+               | version: next_version,
+                 state: body["outcome"],
+                 report_count: att.report_count + 1,
+                 last_report: body
+             }, state}
         end
 
       data = %{
@@ -382,13 +581,32 @@ defmodule Sigma.Web.SamgitaConnectorTest do
       state =
         state
         |> put_in([:attempts, att.id], next_att)
-        |> put_in([:receipts, {action, att.id, cmd_id}], data)
+        |> put_in([:receipts, {action, att.id, cmd_id}], %{data: data, semantic: semantic})
 
       if action == "report" do
         send(state.owner, {:platform_attempt_reported, att.id, body})
       end
 
       {200, %{"data" => data}, state}
+    end
+
+    defp uuid?(value) when is_binary(value),
+      do:
+        Regex.match?(~r/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i, value)
+
+    defp uuid?(_), do: false
+
+    defp fake_uuid do
+      <<a::32, b::16, _::4, c::12, _::2, d::62>> = :crypto.strong_rand_bytes(16)
+
+      :io_lib.format("~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b", [
+        a,
+        b,
+        c,
+        Bitwise.bor(0x8000, Bitwise.band(Bitwise.bsr(d, 48), 0x3FFF)),
+        Bitwise.band(d, 0xFFFFFFFFFFFF)
+      ])
+      |> IO.iodata_to_binary()
     end
 
     defp valid_token?(state, token) when is_binary(token) do
@@ -428,7 +646,13 @@ defmodule Sigma.Web.SamgitaConnectorTest do
             {:connected, reply} -> {:push, {:text, Formata.JSON.encode!(reply)}, state}
           end
 
-        {:ok, %{"type" => "request", "method" => "connection/initialize", "id" => id, "correlation_id" => corr}} ->
+        {:ok,
+         %{
+           "type" => "request",
+           "method" => "connection/initialize",
+           "id" => id,
+           "correlation_id" => corr
+         }} ->
           resp = %{
             "schema_version" => "1.0",
             "type" => "response",
@@ -489,7 +713,8 @@ defmodule Sigma.Web.SamgitaConnectorTest do
           text -> Formata.JSON.decode!(text)
         end
 
-      {status, resp} = GenServer.call(platform, {:http, conn.method, conn.request_path, conn.req_headers, body})
+      {status, resp} =
+        GenServer.call(platform, {:http, conn.method, conn.request_path, conn.req_headers, body})
 
       conn
       |> put_resp_content_type("application/json")
@@ -581,7 +806,14 @@ defmodule Sigma.Web.SamgitaConnectorTest do
   # --- Tests ---
 
   test "websocket primary mode bootstraps via agent/connect, reuses connection_id for REST without calling REST connect, and rest_only mode is separate",
-       %{platform: platform, ws_url: ws_url, base_url: base_url, rest_token: rest_token, repo: repo, store_dir: store_dir} do
+       %{
+         platform: platform,
+         ws_url: ws_url,
+         base_url: base_url,
+         rest_token: rest_token,
+         repo: repo,
+         store_dir: store_dir
+       } do
     # Enable pending_first to exercise agent/pending -> operator confirm -> agent/connected
     :ok = FakePlatformState.set_pending_first(platform, true)
 
@@ -629,7 +861,9 @@ defmodule Sigma.Web.SamgitaConnectorTest do
     attempt_id = attempt["attempt_id"]
     assert_receive {:platform_attempt_reported, ^attempt_id, report_body}, 5_000
     assert report_body["effects_resolved"] == true
-    assert report_body["outcome"]["status"] == "succeeded"
+    assert report_body["outcome"] == "succeeded"
+    assert is_map(report_body["result"])
+    assert report_body["result"]["status"] == "succeeded"
 
     # Verify ZERO REST /api/agent/connect calls on the WebSocket connection
     snap = FakePlatformState.snapshot(platform)
@@ -722,7 +956,11 @@ defmodule Sigma.Web.SamgitaConnectorTest do
 
     # Release local provider so the turn finishes while disconnected
     send(provider_pid, :release)
-    wait_until!(fn -> SamgitaConnector.status(connector).attempts[attempt_id]["state"] == "completed_unreported" end)
+
+    wait_until!(fn ->
+      SamgitaConnector.status(connector).attempts[attempt_id]["state"] == "completed_unreported"
+    end)
+
     assert provider_calls() == 1
 
     # Reconnect -> gets new connection generation -> automatically rebinds & reports!
@@ -769,7 +1007,11 @@ defmodule Sigma.Web.SamgitaConnectorTest do
              })
 
     att1_id = att1["attempt_id"]
-    wait_until!(fn -> SamgitaConnector.status(connector).attempts[att1_id]["state"] == "completed_unreported" end)
+
+    wait_until!(fn ->
+      SamgitaConnector.status(connector).attempts[att1_id]["state"] == "completed_unreported"
+    end)
+
     assert provider_calls() == 1
 
     # Attempt report with a stale connection ID -> rejected with 409 stale_connection
@@ -777,7 +1019,9 @@ defmodule Sigma.Web.SamgitaConnectorTest do
              SamgitaConnector.report_attempt(connector, att1_id, connection_id: "conn-stale-999")
 
     assert SamgitaConnector.status(connector).attempts[att1_id]["state"] == "completed_unreported"
-    assert SamgitaConnector.status(connector).attempts[att1_id]["last_error"] == "stale_connection"
+
+    assert SamgitaConnector.status(connector).attempts[att1_id]["last_error"] ==
+             "stale_connection"
 
     # Report on valid connection succeeds
     assert {:ok, reported} = SamgitaConnector.report_attempt(connector, att1_id)
@@ -830,7 +1074,11 @@ defmodule Sigma.Web.SamgitaConnectorTest do
              })
 
     att3_id = att3["attempt_id"]
-    wait_until!(fn -> SamgitaConnector.status(connector).attempts[att3_id]["state"] == "completed_unreported" end)
+
+    wait_until!(fn ->
+      SamgitaConnector.status(connector).attempts[att3_id]["state"] == "completed_unreported"
+    end)
+
     calls_before_restart = provider_calls()
 
     # Flip auto_report on disk to true (simulating normal attempt that finished before crash/restart)
@@ -972,6 +1220,544 @@ defmodule Sigma.Web.SamgitaConnectorTest do
     assert snap.claims["task-joint-1"] == 1
     assert snap.rest_connects == []
     assert provider_calls() == 1
+  end
+
+  test "upstream contract: execution session is registered before claim and report carries string outcome with sibling result",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    {:ok, connector} = start_supervised({SamgitaConnector, name: nil, store_dir: store_dir})
+    connect_ws!(connector, ws_url, base_url, repo)
+
+    assert {:ok, attempt} =
+             SamgitaConnector.execute_task(connector, %{
+               "project_id" => "proj-contract",
+               "task_id" => "task-contract",
+               "expected_version" => 1,
+               "repository" => repo,
+               "prompt" => "contract"
+             })
+
+    attempt_id = attempt["attempt_id"]
+    assert_receive {:platform_attempt_reported, ^attempt_id, body}, 5_000
+    assert body["outcome"] == "succeeded"
+    assert is_boolean(body["effects_resolved"])
+    assert %{"summary" => _, "status" => "succeeded", "reference" => _} = body["result"]
+
+    snap = FakePlatformState.snapshot(platform)
+    paths = Enum.map(snap.requests, & &1.path)
+    session_idx = Enum.find_index(paths, &String.ends_with?(&1, "/sessions"))
+    claim_idx = Enum.find_index(paths, &String.ends_with?(&1, "/claim"))
+    assert session_idx < claim_idx
+    assert Map.has_key?(snap.sessions, Enum.at(snap.requests, claim_idx).body["session_id"])
+  end
+
+  # A disposable Samgita project with one open task assigned to this worker.
+  # The fixture file holds base_url, token, project_id, task_id and expected_version.
+  # A successful run consumes that task. No remote account is used by default.
+  unless System.get_env("SIGMA_SAMGITA_TEST_FIXTURE") do
+    @tag skip: "requires a disposable Samgita management controller and assigned task"
+  end
+
+  test "real management controller accepts connect, session, claim, start, renew, rebind and report",
+       %{repo: repo, store_dir: store_dir} do
+    fixture =
+      System.fetch_env!("SIGMA_SAMGITA_TEST_FIXTURE") |> File.read!() |> Formata.JSON.decode!()
+
+    test_pid = self()
+    Agent.update(:c4_provider_gate, fn _ -> {:block, test_pid} end)
+    connector = start_supervised!({SamgitaConnector, name: nil, store_dir: store_dir})
+
+    assert {:ok, _} =
+             SamgitaConnector.configure(connector, %{
+               "enabled" => true,
+               "mode" => "rest_only",
+               "base_url" => fixture["base_url"],
+               "token" => fixture["token"],
+               "default_repository" => repo,
+               "lease_renew_interval_ms" => 0
+             })
+
+    assert {:ok, first} = SamgitaConnector.start_connector(connector)
+    spec = Map.take(fixture, ~w(project_id task_id expected_version))
+
+    assert {:ok, %{"state" => "running", "attempt_id" => id}} =
+             SamgitaConnector.execute_task(connector, spec)
+
+    assert_receive {:c4_provider_blocked, provider}, 5_000
+    assert {:error, :outcome_not_terminal} = SamgitaConnector.report_attempt(connector, id)
+    assert {:ok, _} = SamgitaConnector.renew_lease(connector, id)
+    assert {:ok, _} = SamgitaConnector.stop_connector(connector)
+    send(provider, :release)
+
+    wait_until!(fn ->
+      SamgitaConnector.status(connector).attempts[id]["state"] == "completed_unreported"
+    end)
+
+    assert {:ok, second} = SamgitaConnector.reconnect(connector)
+    assert second.connection_id != first.connection_id
+
+    assert %{"state" => "reported", "outcome" => %{"status" => "succeeded"}} =
+             second.attempts[id]
+
+    assert provider_calls() == 1
+  end
+
+  test "rest_only connect sends a UUID command_id",
+       %{
+         platform: platform,
+         base_url: base_url,
+         rest_token: rest_token,
+         repo: repo,
+         store_dir: store_dir
+       } do
+    {:ok, connector} = start_supervised({SamgitaConnector, name: nil, store_dir: store_dir})
+
+    assert {:ok, _} =
+             SamgitaConnector.configure(connector, %{
+               "enabled" => true,
+               "mode" => "rest_only",
+               "base_url" => base_url,
+               "token" => rest_token,
+               "default_repository" => repo,
+               "lease_renew_interval_ms" => 0
+             })
+
+    assert {:ok, %{status: :connected}} = SamgitaConnector.start_connector(connector)
+    snap = FakePlatformState.snapshot(platform)
+    connect_req = Enum.find(snap.requests, &(&1.path == "/api/agent/connect"))
+    assert connect_req.body["command_id"] =~ ~r/\A[0-9a-f-]{36}\z/
+  end
+
+  test "outbound WebSocket supports project/event.report",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    {:ok, connector} = start_supervised({SamgitaConnector, name: nil, store_dir: store_dir})
+    connect_ws!(connector, ws_url, base_url, repo)
+
+    event = %{
+      "schema_version" => "1.0",
+      "event_id" => "evt-outbound-report-1",
+      "delivery_attempt_id" => "deliv-out-1",
+      "created_at" => "2026-12-07T09:00:00Z",
+      "correlation_id" => "corr-out-1",
+      "type" => "note.recorded",
+      "payload" => %{"disposition" => "record_only", "summary" => "await report"}
+    }
+
+    push_request!(
+      platform,
+      "out-req-1",
+      "project/event.receive",
+      %{"event" => event},
+      "out-cmd-1"
+    )
+
+    assert_receive {:platform_ws_reply,
+                    %{"id" => "out-req-1", "result" => %{"acceptance" => "durable"}}},
+                   5_000
+
+    push_request!(platform, "out-req-2", "project/event.status", %{
+      "event_id" => "evt-outbound-report-1"
+    })
+
+    assert_receive {:platform_ws_reply,
+                    %{"id" => "out-req-2", "result" => %{"decision_id" => decision_id}}},
+                   5_000
+
+    push_request!(
+      platform,
+      "out-req-3",
+      "project/event.report",
+      %{
+        "event_id" => "evt-outbound-report-1",
+        "decision_id" => decision_id,
+        "status" => "completed",
+        "decision" => %{"action" => "external_handled"},
+        "result" => %{"summary" => "handled"}
+      },
+      "out-cmd-3"
+    )
+
+    assert_receive {:platform_ws_reply,
+                    %{"id" => "out-req-3", "result" => %{"report_status" => "recorded"}}},
+                   5_000
+
+    push_request!(platform, "out-req-4", "project/event.status", %{
+      "event_id" => "evt-outbound-report-1"
+    })
+
+    assert_receive {:platform_ws_reply,
+                    %{"id" => "out-req-4", "result" => %{"processing_status" => "completed"}}},
+                   5_000
+  end
+
+  test "crash after durable inbox receipt and before claim recovers and claims exactly once",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    test_pid = self()
+
+    {:ok, crashed} =
+      GenServer.start(SamgitaConnector,
+        store_dir: store_dir,
+        after_event_persisted_hook: fn task_spec ->
+          send(test_pid, {:crash_window, task_spec["claim_command_id"]})
+          Process.exit(self(), :kill)
+        end
+      )
+
+    ref = Process.monitor(crashed)
+    connect_ws!(crashed, ws_url, base_url, repo)
+
+    event = %{
+      "schema_version" => "1.0",
+      "event_id" => "evt-crash-window-1",
+      "delivery_attempt_id" => "deliv-crash-1",
+      "created_at" => "2026-12-07T09:00:00Z",
+      "correlation_id" => "corr-crash-1",
+      "type" => "task.assigned",
+      "payload" => %{
+        "project_id" => "proj-crash",
+        "task_id" => "task-crash-1",
+        "expected_version" => 1,
+        "prompt" => "crash window"
+      }
+    }
+
+    push_request!(
+      platform,
+      "crash-req-1",
+      "project/event.receive",
+      %{"event" => event},
+      "crash-cmd-1"
+    )
+
+    assert_receive {:platform_ws_reply,
+                    %{"id" => "crash-req-1", "result" => %{"acceptance" => "durable"}}},
+                   5_000
+
+    assert_receive {:crash_window, original_claim_cmd}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^crashed, :killed}, 5_000
+
+    assert FakePlatformState.snapshot(platform).claims["task-crash-1"] == nil
+    assert provider_calls() == 0
+    EventInbox.reload()
+
+    assert {:ok,
+            %{
+              "claim_command_id" => ^original_claim_cmd,
+              "repository" => ^repo,
+              "prompt" => "crash window"
+            }} =
+             EventInbox.pending_dispatch(EventInbox, "evt-crash-window-1")
+
+    {:ok, recovered} =
+      start_supervised({SamgitaConnector, name: nil, store_dir: store_dir}, id: :recovered_conn)
+
+    assert {:ok, _} =
+             SamgitaConnector.configure(recovered, %{
+               "default_repository" => Path.join(repo, "different")
+             })
+
+    assert {:ok, %{status: :connected}} = SamgitaConnector.start_connector(recovered)
+    assert_receive {:platform_attempt_reported, attempt_id, %{"outcome" => "succeeded"}}, 5_000
+
+    {:ok, retry_event} = Event.retry(event, "deliv-crash-2")
+
+    push_request!(
+      platform,
+      "crash-req-2",
+      "project/event.receive",
+      %{"event" => retry_event},
+      "crash-cmd-2"
+    )
+
+    assert_receive {:platform_ws_reply, %{"id" => "crash-req-2"}}, 5_000
+    Process.sleep(150)
+
+    snap = FakePlatformState.snapshot(platform)
+    attempt = SamgitaConnector.status(recovered).attempts[attempt_id]
+    assert attempt["repository"] == repo
+
+    {:ok, path} =
+      Sigma.Session.SessionFiles.jsonl_path(attempt["sessions_dir"], attempt["session_id"])
+
+    assert {:ok, entries} = Sigma.Session.Storage.JsonlFile.read(path)
+
+    assert Enum.any?(entries, fn entry ->
+             message = entry["message"] || %{}
+
+             message["role"] == "user" and
+               (message["content"] == "crash window" or
+                  message["content"] == [%{"type" => "text", "text" => "crash window"}])
+           end)
+
+    assert snap.claims["task-crash-1"] == 1
+    assert snap.attempts[attempt_id].report_count == 1
+    assert provider_calls() == 1
+
+    claim_req = Enum.find(snap.requests, &String.ends_with?(&1.path, "/task-crash-1/claim"))
+    assert claim_req.body["command_id"] == original_claim_cmd
+  end
+
+  test "v0.8.0 managed decisions reconcile a known attempt and leave unknown claims pending on redelivery",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    test_pid = self()
+    Agent.update(:c4_provider_gate, fn _ -> {:block, test_pid} end)
+    connector = start_supervised!({SamgitaConnector, name: nil, store_dir: store_dir})
+    connect_ws!(connector, ws_url, base_url, repo)
+
+    for id <- ["unknown", "known"] do
+      event = legacy_event(id)
+
+      assert {:ok, _, _} =
+               EventInbox.receive_event(EventInbox, event,
+                 disposition_fn: fn e ->
+                   {"record_only", "dispatched_via_management_connector",
+                    Map.take(e["payload"], ~w(project_id task_id))}
+                 end
+               )
+    end
+
+    spec = Map.put(legacy_event("known")["payload"], "event_id", "known")
+    assert {:ok, %{"attempt_id" => attempt_id}} = SamgitaConnector.execute_task(connector, spec)
+    assert_receive {:c4_provider_blocked, provider_pid}
+    assert {:ok, _} = SamgitaConnector.stop_connector(connector)
+    send(provider_pid, :release)
+
+    wait_until!(fn ->
+      SamgitaConnector.status(connector).attempts[attempt_id]["state"] == "completed_unreported"
+    end)
+
+    EventInbox.reload()
+    assert {:ok, _} = SamgitaConnector.reconnect(connector)
+    assert_receive {:platform_attempt_reported, ^attempt_id, %{"outcome" => "succeeded"}}, 5_000
+
+    assert {:ok, %{"processing_status" => "completed"}} =
+             EventInbox.event_status(EventInbox, "known")
+
+    {:ok, retry} = Event.retry(legacy_event("unknown"), "another-delivery")
+
+    push_request!(
+      platform,
+      "redeliver",
+      "project/event.receive",
+      %{"event" => retry},
+      "another-command"
+    )
+
+    assert_receive {:platform_ws_reply, %{"id" => "redeliver"}}, 5_000
+    push_request!(platform, "old-status", "project/event.status", %{"event_id" => "unknown"})
+
+    assert_receive {:platform_ws_reply,
+                    %{
+                      "id" => "old-status",
+                      "result" => %{
+                        "processing_status" => "pending",
+                        "decision" => %{
+                          "dispatch_state" => "pending_reconciliation",
+                          "reconciliation_reason" => "missing_claim_command_id"
+                        }
+                      }
+                    }},
+                   5_000
+
+    assert FakePlatformState.snapshot(platform).claims == %{"known" => 1}
+    assert provider_calls() == 1
+  end
+
+  test "a managed task received without a repository does not borrow a later default",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    connector = start_supervised!({SamgitaConnector, name: nil, store_dir: store_dir})
+    connect_ws!(connector, ws_url, base_url, nil)
+    event = legacy_event("no-repository")
+    push_request!(platform, "receive", "project/event.receive", %{"event" => event}, "command")
+    assert_receive {:platform_ws_reply, %{"id" => "receive"}}, 5_000
+    assert {:ok, _} = SamgitaConnector.configure(connector, %{"default_repository" => repo})
+    EventInbox.reload()
+    assert {:ok, _} = SamgitaConnector.reconnect(connector)
+
+    push_request!(platform, "no-target", "project/event.status", %{
+      "event_id" => event["event_id"]
+    })
+
+    assert_receive {:platform_ws_reply,
+                    %{
+                      "id" => "no-target",
+                      "result" => %{
+                        "decision" => %{
+                          "reconciliation_reason" => "missing_repository_at_receipt"
+                        }
+                      }
+                    }},
+                   5_000
+
+    assert FakePlatformState.snapshot(platform).claims == %{}
+    assert provider_calls() == 0
+  end
+
+  defp legacy_event(id) do
+    %{
+      "schema_version" => "1.0",
+      "event_id" => id,
+      "delivery_attempt_id" => "delivery-" <> id,
+      "created_at" => "2026-12-07T09:00:00Z",
+      "correlation_id" => "corr-" <> id,
+      "type" => "task.assigned",
+      "payload" => %{"project_id" => "old", "task_id" => id, "expected_version" => 1}
+    }
+  end
+
+  test "report_attempt while the turn is still running does not fabricate success",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    test_pid = self()
+    Agent.update(:c4_provider_gate, fn _ -> {:block, test_pid} end)
+    {:ok, connector} = start_supervised({SamgitaConnector, name: nil, store_dir: store_dir})
+    connect_ws!(connector, ws_url, base_url, repo)
+
+    assert {:ok, attempt} =
+             SamgitaConnector.execute_task(connector, %{
+               "project_id" => "proj-long",
+               "task_id" => "task-long",
+               "expected_version" => 1,
+               "repository" => repo,
+               "prompt" => "long"
+             })
+
+    attempt_id = attempt["attempt_id"]
+    assert_receive {:c4_provider_blocked, provider_pid}, 5_000
+
+    assert {:error, :outcome_not_terminal} =
+             SamgitaConnector.report_attempt(connector, attempt_id)
+
+    assert SamgitaConnector.status(connector).attempts[attempt_id]["state"] == "running"
+
+    refute Enum.any?(
+             FakePlatformState.snapshot(platform).requests,
+             &String.ends_with?(&1.path, "/report")
+           )
+
+    send(provider_pid, :release)
+    assert_receive {:platform_attempt_reported, ^attempt_id, %{"outcome" => "succeeded"}}, 5_000
+  end
+
+  test "an assistant stop is only a summary until the journal records this turn's terminal fact",
+       %{repo: repo} do
+    alias Sigma.Web.SamgitaHost.TurnOutcome
+    session = "session-outcome"
+    {:ok, path} = Sigma.Session.SessionFiles.jsonl_path(repo, session)
+    append = fn entry -> File.write!(path, Formata.JSON.encode!(entry) <> "\n", [:append]) end
+
+    append.(%{
+      "type" => "message",
+      "message" => %{
+        "metadata" => %{"turn_id" => "own-turn"},
+        "role" => "assistant",
+        "stop_reason" => "stop",
+        "content" => [%{"type" => "text", "text" => "provider summary"}]
+      }
+    })
+
+    append.(%{
+      "type" => "metrics",
+      "fact" => "turn_finished",
+      "data" => %{"turn_id" => "other-turn", "status" => "completed"}
+    })
+
+    assert TurnOutcome.read(repo, session, "own-turn") == :running
+
+    append.(%{
+      "type" => "metrics",
+      "fact" => "turn_finished",
+      "data" => %{"turn_id" => "own-turn", "status" => "failed"}
+    })
+
+    assert {:failed, _} = TurnOutcome.read(repo, session, "own-turn")
+  end
+
+  test "persistence write failures are returned and do not advance state",
+       %{platform: platform, ws_url: ws_url, base_url: base_url, repo: repo, store_dir: store_dir} do
+    {:ok, connector} = start_supervised({SamgitaConnector, name: nil, store_dir: store_dir})
+    connect_ws!(connector, ws_url, base_url, repo)
+
+    leases_path = Path.join(store_dir, "leases.json")
+    File.rm_rf!(leases_path)
+    File.mkdir_p!(leases_path)
+
+    assert {:error, {:persistence_failed, _}} =
+             SamgitaConnector.execute_task(connector, %{
+               "project_id" => "proj-persist",
+               "task_id" => "task-lease-fail",
+               "expected_version" => 1,
+               "repository" => repo,
+               "prompt" => "x"
+             })
+
+    assert SamgitaConnector.status(connector).attempts == %{}
+    assert provider_calls() == 0
+
+    refute Enum.any?(
+             FakePlatformState.snapshot(platform).requests,
+             &String.ends_with?(&1.path, "/start")
+           )
+
+    File.rm_rf!(leases_path)
+
+    assert {:ok, att} =
+             SamgitaConnector.execute_task(connector, %{
+               "project_id" => "proj-persist",
+               "task_id" => "task-report-fail",
+               "expected_version" => 1,
+               "repository" => repo,
+               "prompt" => "y",
+               "auto_report" => false
+             })
+
+    att_id = att["attempt_id"]
+
+    wait_until!(fn ->
+      SamgitaConnector.status(connector).attempts[att_id]["state"] == "completed_unreported"
+    end)
+
+    attempts_path = Path.join(store_dir, "attempts.json")
+    File.rm_rf!(attempts_path)
+    File.mkdir_p!(attempts_path)
+
+    assert {:error, {:persistence_failed, _}} = SamgitaConnector.report_attempt(connector, att_id)
+    assert SamgitaConnector.status(connector).attempts[att_id]["state"] == "completed_unreported"
+
+    refute Enum.any?(
+             FakePlatformState.snapshot(platform).requests,
+             &String.ends_with?(&1.path, "/report")
+           )
+
+    File.rm_rf!(attempts_path)
+  end
+
+  defp connect_ws!(connector, ws_url, base_url, repo) do
+    assert {:ok, _} =
+             SamgitaConnector.configure(connector, %{
+               "enabled" => true,
+               "mode" => "websocket",
+               "ws_url" => ws_url,
+               "base_url" => base_url,
+               "default_repository" => repo,
+               "lease_renew_interval_ms" => 0,
+               "keepalive_ms" => 0
+             })
+
+    assert {:ok, %{status: :connected}} = SamgitaConnector.start_connector(connector)
+  end
+
+  defp push_request!(platform, id, method, params, command_id \\ nil) do
+    frame =
+      %{
+        "schema_version" => "1.0",
+        "type" => "request",
+        "id" => id,
+        "correlation_id" => "corr-" <> id,
+        "method" => method,
+        "params" => params
+      }
+      |> then(&if(command_id, do: Map.put(&1, "command_id", command_id), else: &1))
+
+    :ok = FakePlatformState.push_ws_frame(platform, frame)
   end
 
   # --- Helpers ---

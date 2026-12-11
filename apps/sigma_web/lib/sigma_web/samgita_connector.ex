@@ -34,7 +34,7 @@ defmodule Sigma.Web.SamgitaConnector do
   alias Sigma.Session.Storage.JsonlFile
   alias Sigma.Web.ProtocolContext
   alias Sigma.Web.SamgitaConnector.{AttemptStore, ManagementClient}
-  alias Sigma.Web.SamgitaHost.{EventInbox, ThreadId}
+  alias Sigma.Web.SamgitaHost.{EventInbox, ThreadId, TurnOutcome}
 
   @default_connect_timeout_ms 5_000
   @default_send_timeout_ms 5_000
@@ -123,6 +123,7 @@ defmodule Sigma.Web.SamgitaConnector do
     http_opts = Keyword.get(opts, :http_opts, [])
     event_inbox = Keyword.get(opts, :event_inbox, EventInbox)
     auto_connect = Keyword.get(opts, :auto_connect, false)
+    after_event_persisted_hook = Keyword.get(opts, :after_event_persisted_hook)
 
     dir = AttemptStore.store_dir(store_dir: store_dir_opt)
     config = AttemptStore.load_config(dir)
@@ -134,9 +135,11 @@ defmodule Sigma.Web.SamgitaConnector do
       store_dir: dir,
       http_opts: http_opts,
       event_inbox: event_inbox,
+      after_event_persisted_hook: after_event_persisted_hook,
       config: config,
       attempts: attempts,
       leases: leases,
+      execution_sessions: %{},
       status: :stopped,
       conn: nil,
       core: nil,
@@ -195,27 +198,29 @@ defmodule Sigma.Web.SamgitaConnector do
 
   def handle_call({:start_connector, opts}, from, state) do
     state = ensure_store_synced(state)
-    state = maybe_apply_opts(state, opts)
 
-    case validate_config(state.config) do
-      :ok ->
-        case state.config["mode"] do
-          "rest_only" ->
-            case connect_rest_only(state) do
-              {:ok, state} ->
-                state = reconcile_persisted_attempts(state)
-                {:reply, {:ok, sanitized_status(state)}, state}
+    with {:ok, state} <- maybe_apply_opts(state, opts),
+         :ok <- validate_config(state.config) do
+      case state.config["mode"] do
+        "rest_only" ->
+          case connect_rest_only(state) do
+            {:ok, state} ->
+              state = reconcile_persisted_attempts(state)
+              {:reply, {:ok, sanitized_status(state)}, state}
 
-              {:error, reason, state} ->
-                {:reply, {:error, reason}, state}
-            end
+            {:error, reason, state} ->
+              {:reply, {:error, reason}, state}
+          end
 
-          "websocket" ->
-            case start_websocket_connect(state, from) do
-              {:noreply, state} -> {:noreply, state}
-              {:reply, reply, state} -> {:reply, reply, state}
-            end
-        end
+        "websocket" ->
+          case start_websocket_connect(state, from) do
+            {:noreply, state} -> {:noreply, state}
+            {:reply, reply, state} -> {:reply, reply, state}
+          end
+      end
+    else
+      {:error, reason, err_state} ->
+        {:reply, {:error, reason}, err_state}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -255,6 +260,14 @@ defmodule Sigma.Web.SamgitaConnector do
 
   def handle_call({:execute_task, task_spec}, _from, state) do
     state = ensure_store_synced(state)
+
+    task_spec =
+      Map.put(
+        task_spec,
+        "repository",
+        task_spec["repository"] || state.config["default_repository"]
+      )
+
     {reply, state} = do_execute_task(state, task_spec)
     {:reply, reply, state}
   end
@@ -332,7 +345,10 @@ defmodule Sigma.Web.SamgitaConnector do
     end
   end
 
-  def handle_info({Socket, socket, %Frame{opcode: :text, data: text}, ref}, %{conn: socket} = state) do
+  def handle_info(
+        {Socket, socket, %Frame{opcode: :text, data: text}, ref},
+        %{conn: socket} = state
+      ) do
     state = handle_ws_text(state, text)
     :ok = Socket.acknowledge(socket, ref)
     {:noreply, state}
@@ -390,18 +406,22 @@ defmodule Sigma.Web.SamgitaConnector do
           |> Map.put("outcome", outcome)
           |> Map.put("completed_at", now_iso8601())
 
-        state = put_and_save_attempt(state, attempt_id, updated)
+        case put_and_save_attempt(state, attempt_id, updated) do
+          {:ok, state} ->
+            state =
+              if updated["auto_report"] != false and state.status == :connected and
+                   updated["connection_id"] == state.connection_id do
+                {_reply, next_state} = do_report_attempt(state, attempt_id, [])
+                next_state
+              else
+                state
+              end
 
-        state =
-          if updated["auto_report"] != false and state.status == :connected and
-               updated["connection_id"] == state.connection_id do
-            {_reply, next_state} = do_report_attempt(state, attempt_id, [])
-            next_state
-          else
-            state
-          end
+            {:noreply, state}
 
-        {:noreply, state}
+          {:error, _reason, err_state} ->
+            {:noreply, err_state}
+        end
     end
   end
 
@@ -410,11 +430,23 @@ defmodule Sigma.Web.SamgitaConnector do
     {:noreply, state}
   end
 
-  def handle_info({:DOWN, _ref, :process, _pid, _reason}, state), do: {:noreply, state}
+  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
+    watchers =
+      state.watchers
+      |> Enum.reject(fn {_id, watcher_pid} -> watcher_pid == pid end)
+      |> Map.new()
+
+    {:noreply, %{state | watchers: watchers}}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
+    Enum.each(state.watchers, fn {_id, pid} ->
+      if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :shutdown)
+    end)
+
     _ = close_transport(state, :stopped, nil, schedule_reconnect?: false)
     :ok
   end
@@ -425,7 +457,7 @@ defmodule Sigma.Web.SamgitaConnector do
     base_url = state.config["base_url"]
     token = state.config["token"] || state.config["device_token"]
 
-    case ManagementClient.rest_connect(base_url, token, state.http_opts) do
+    case ManagementClient.rest_connect(base_url, token, uuid_v4(), state.http_opts) do
       {:ok, conn_data} ->
         conn_id = conn_data["id"] || conn_data["connection_id"]
 
@@ -436,6 +468,7 @@ defmodule Sigma.Web.SamgitaConnector do
             agent_id: conn_data["agent_id"],
             generation: conn_data["generation"],
             connection_expires_at: conn_data["expires_at"],
+            execution_sessions: %{},
             last_error: nil,
             last_connected_at: now_iso8601(),
             rest_connect_calls: state.rest_connect_calls + 1
@@ -466,7 +499,8 @@ defmodule Sigma.Web.SamgitaConnector do
 
       case send_ws_json(socket, bootstrap) do
         :ok ->
-          waiters = if caller_from, do: [caller_from | state.connect_waiters], else: state.connect_waiters
+          waiters =
+            if caller_from, do: [caller_from | state.connect_waiters], else: state.connect_waiters
 
           state = %{
             state
@@ -523,7 +557,9 @@ defmodule Sigma.Web.SamgitaConnector do
         reply_connect_waiters(state, {:error, {:rejected, reason}})
 
       _other ->
-        state = close_transport(state, :error, "invalid_bootstrap_frame", schedule_reconnect?: false)
+        state =
+          close_transport(state, :error, "invalid_bootstrap_frame", schedule_reconnect?: false)
+
         reply_connect_waiters(state, {:error, :invalid_bootstrap_frame})
     end
   end
@@ -602,8 +638,9 @@ defmodule Sigma.Web.SamgitaConnector do
          %{"method" => "project/event.receive", "params" => %{"event" => event}} = request
        ) do
     # For events that dispatch a managed Samgita task (project_id + task_id),
-    # record durably in EventInbox first without launching an unmanaged turn,
-    # then drive the single management attempt lifecycle correlated by event_id.
+    # persist the full dispatch decision (including stable claim_command_id) durably
+    # inside EventInbox BEFORE returning durable acceptance so any crash before claim
+    # recovers cleanly on restart or redelivery without ever claiming twice.
     {inbox_event, dispatch_task} = split_managed_task_event(event, state.config)
 
     inbox_opts =
@@ -613,8 +650,10 @@ defmodule Sigma.Web.SamgitaConnector do
           Keyword.put(opts, :disposition_fn, fn _ev ->
             {"record_only", "dispatched_via_management_connector",
              %{
+               "dispatch_kind" => "management_task",
                "project_id" => dispatch_task["project_id"],
-               "task_id" => dispatch_task["task_id"]
+               "task_id" => dispatch_task["task_id"],
+               "dispatch_task" => dispatch_task
              }}
           end)
         else
@@ -622,20 +661,29 @@ defmodule Sigma.Web.SamgitaConnector do
         end
       end)
 
-    reply_result =
+    {reply_result, pending_dispatch} =
       case EventInbox.receive_event(state.event_inbox, inbox_event, inbox_opts) do
-        {:ok, result, %{changed?: changed?}} ->
-          if changed? and is_map(dispatch_task) do
-            send(self(), {:dispatch_event_task, dispatch_task})
+        {:ok, result, _meta} ->
+          case fetch_pending_dispatch(state.event_inbox, event["event_id"]) do
+            {:ok, stored_task} -> {{:ok, result}, stored_task}
+            :none -> {{:ok, result}, nil}
           end
 
-          {:ok, result}
-
         {:error, error} ->
-          {:error, error}
+          {{:error, error}, nil}
       end
 
-    send_native_reply(state, request, reply_result)
+    state = send_native_reply(state, request, reply_result)
+
+    if is_map(pending_dispatch) do
+      run_after_event_persisted_hook(state, pending_dispatch)
+
+      if is_nil(find_existing_attempt_for_event_or_task(state.attempts, pending_dispatch)) do
+        send(self(), {:dispatch_event_task, pending_dispatch})
+      end
+    end
+
+    state
   end
 
   defp handle_inbound_native_request(
@@ -643,6 +691,19 @@ defmodule Sigma.Web.SamgitaConnector do
          %{"method" => "project/event.status", "params" => %{"event_id" => event_id}} = request
        ) do
     reply_result = EventInbox.event_status(state.event_inbox, event_id)
+    send_native_reply(state, request, reply_result)
+  end
+
+  defp handle_inbound_native_request(
+         state,
+         %{"method" => "project/event.report", "params" => report} = request
+       ) do
+    reply_result =
+      case EventInbox.record_report(state.event_inbox, report) do
+        {:ok, result, _meta} -> {:ok, result}
+        {:error, error} -> {:error, error}
+      end
+
     send_native_reply(state, request, reply_result)
   end
 
@@ -668,15 +729,10 @@ defmodule Sigma.Web.SamgitaConnector do
             "Execute Samgita task #{payload["task_id"]} for event #{event["event_id"]}",
         "event_id" => event["event_id"],
         "decision_id" => "dec_" <> short_hash(event["event_id"]),
+        "claim_command_id" => uuid_v4(),
         "auto_report" => Map.get(payload, "auto_report", true)
       }
 
-      # Store the exact original event in EventInbox with disposition handled by connector:
-      # note Event.same?/2 checks canonical event fields so we pass the original event untouched
-      # and pass a disposition override when calling EventInbox? Wait: if payload has no
-      # "disposition" and has "repository"+"prompt", EventInbox default_disposition would ALSO
-      # trigger a turn unless we tell EventInbox it's record_only! Passing disposition_fn solves
-      # this without mutating a single byte of the original event!
       {event, task_spec}
     else
       {event, nil}
@@ -700,7 +756,7 @@ defmodule Sigma.Web.SamgitaConnector do
     project_id = task_spec["project_id"]
     task_id = task_spec["task_id"]
     expected_version = task_spec["expected_version"]
-    repo_path = task_spec["repository"] || state.config["default_repository"]
+    repo_path = task_spec["repository"]
     prompt = task_spec["prompt"] || "Execute task #{task_id}"
     event_id = task_spec["event_id"]
     auto_report = Map.get(task_spec, "auto_report", true)
@@ -716,9 +772,9 @@ defmodule Sigma.Web.SamgitaConnector do
         {{:error, :missing_repository}, state}
 
       true ->
-        case find_existing_attempt_for_task(state.attempts, project_id, task_id) do
+        case find_existing_attempt_for_event_or_task(state.attempts, task_spec) do
           %{} = existing ->
-            # Never claim or start a second local task for an already-tracked attempt.
+            # Never claim or start a second local task for an already-tracked attempt/event.
             {{:ok, existing}, state}
 
           nil ->
@@ -753,7 +809,8 @@ defmodule Sigma.Web.SamgitaConnector do
     conn_id = state.connection_id
     claim_cmd_id = Map.get(task_spec, "claim_command_id") || uuid_v4()
 
-    with {:ok, claim_data} <-
+    with {:ok, exec_session_id, state} <- ensure_execution_session(state, project_id),
+         {:ok, claim_data} <-
            ManagementClient.claim_task(
              base_url,
              token,
@@ -762,18 +819,29 @@ defmodule Sigma.Web.SamgitaConnector do
              task_id,
              claim_cmd_id,
              expected_version,
+             exec_session_id,
              state.http_opts
            ),
          attempt_id when is_binary(attempt_id) <-
            claim_data["id"] || claim_data["attempt_id"] || {:error, :missing_attempt_id},
          {:ok, proof} <-
-           resolve_proof(base_url, token, conn_id, project_id, attempt_id, claim_data, state.http_opts) do
+           resolve_proof(
+             base_url,
+             token,
+             conn_id,
+             project_id,
+             attempt_id,
+             claim_data,
+             state.http_opts
+           ) do
       # If this attempt_id is already persisted on disk, do NOT start a second local task!
       case Map.get(state.attempts, attempt_id) do
         %{"state" => existing_state} = existing
         when existing_state in ["running", "completed_unreported", "reported"] ->
-          state = put_and_save_lease(state, attempt_id, proof)
-          {{:ok, existing}, state}
+          case put_and_save_lease(state, attempt_id, proof) do
+            {:ok, state} -> {{:ok, existing}, state}
+            {:error, reason, err_state} -> {{:error, reason}, err_state}
+          end
 
         _ ->
           attempt_version = claim_data["version"] || 1
@@ -787,6 +855,7 @@ defmodule Sigma.Web.SamgitaConnector do
             "attempt_id" => attempt_id,
             "project_id" => project_id,
             "task_id" => task_id,
+            "execution_session_id" => exec_session_id,
             "repository" => Path.expand(repo_path),
             "sessions_dir" => sessions_dir,
             "session_id" => session_id,
@@ -808,49 +877,94 @@ defmodule Sigma.Web.SamgitaConnector do
             "created_at" => now_iso8601()
           }
 
-          state =
-            state
-            |> put_and_save_lease(attempt_id, proof)
-            |> put_and_save_attempt(attempt_id, claimed_attempt)
+          with {:ok, state} <- put_and_save_lease(state, attempt_id, proof),
+               {:ok, state} <- put_and_save_attempt(state, attempt_id, claimed_attempt) do
+            case ManagementClient.start_attempt(
+                   base_url,
+                   token,
+                   conn_id,
+                   project_id,
+                   attempt_id,
+                   start_cmd_id,
+                   attempt_version,
+                   proof,
+                   state.http_opts
+                 ) do
+              {:ok, start_data} ->
+                running_attempt =
+                  claimed_attempt
+                  |> Map.put("version", start_data["version"] || attempt_version + 1)
+                  |> Map.put(
+                    "lease_expires_at",
+                    start_data["lease_expires_at"] || claimed_attempt["lease_expires_at"]
+                  )
+                  |> Map.put("state", "running")
+                  |> Map.put("started_at", now_iso8601())
 
-          case ManagementClient.start_attempt(
-                 base_url,
-                 token,
-                 conn_id,
-                 project_id,
-                 attempt_id,
-                 start_cmd_id,
-                 attempt_version,
-                 proof,
-                 state.http_opts
-               ) do
-            {:ok, start_data} ->
-              running_attempt =
-                claimed_attempt
-                |> Map.put("version", start_data["version"] || attempt_version + 1)
-                |> Map.put(
-                  "lease_expires_at",
-                  start_data["lease_expires_at"] || claimed_attempt["lease_expires_at"]
-                )
-                |> Map.put("state", "running")
-                |> Map.put("started_at", now_iso8601())
+                case put_and_save_attempt(state, attempt_id, running_attempt) do
+                  {:ok, state} ->
+                    launch_or_attach_local_turn(state, running_attempt, prompt)
 
-              state = put_and_save_attempt(state, attempt_id, running_attempt)
-              launch_or_attach_local_turn(state, running_attempt, prompt)
+                  {:error, reason, err_state} ->
+                    {{:error, reason}, err_state}
+                end
 
-            {:error, reason} ->
-              failed =
-                claimed_attempt
-                |> Map.put("state", "failed")
-                |> Map.put("last_error", format_error(reason))
+              {:error, reason} ->
+                failed =
+                  claimed_attempt
+                  |> Map.put("state", "failed")
+                  |> Map.put("last_error", format_error(reason))
 
-              state = put_and_save_attempt(state, attempt_id, failed)
-              {{:error, reason}, state}
+                case put_and_save_attempt(state, attempt_id, failed) do
+                  {:ok, state} -> {{:error, reason}, state}
+                  {:error, save_reason, err_state} -> {{:error, save_reason}, err_state}
+                end
+            end
+          else
+            {:error, reason, err_state} -> {{:error, reason}, err_state}
           end
       end
     else
+      {:error, reason, err_state} ->
+        {{:error, reason}, %{err_state | last_error: format_error(reason)}}
+
       {:error, reason} ->
         {{:error, reason}, %{state | last_error: format_error(reason)}}
+    end
+  end
+
+  defp ensure_execution_session(state, project_id) do
+    conn_id = state.connection_id
+    key = {conn_id, project_id}
+
+    case Map.get(state.execution_sessions, key) do
+      session_id when is_binary(session_id) and session_id != "" ->
+        {:ok, session_id, state}
+
+      _ ->
+        base_url = state.config["base_url"]
+        token = active_token(state.config)
+        external_id = "sigma:#{conn_id}:#{project_id}"
+
+        case ManagementClient.open_session(
+               base_url,
+               token,
+               conn_id,
+               project_id,
+               uuid_v4(),
+               external_id,
+               state.http_opts
+             ) do
+          {:ok, %{"id" => session_id}} when is_binary(session_id) and session_id != "" ->
+            {:ok, session_id,
+             %{state | execution_sessions: Map.put(state.execution_sessions, key, session_id)}}
+
+          {:ok, _other} ->
+            {:error, :missing_execution_session_id, state}
+
+          {:error, reason} ->
+            {:error, reason, state}
+        end
     end
   end
 
@@ -864,10 +978,16 @@ defmodule Sigma.Web.SamgitaConnector do
     case find_correlated_turn_in_journal(sessions_dir, session_id, correlation_key) do
       {:ok, %{turn_id: existing_turn_id}} ->
         updated = Map.put(attempt, "turn_id", existing_turn_id)
-        state = put_and_save_attempt(state, attempt_id, updated)
-        state = schedule_lease_timer(state, attempt_id)
-        state = start_completion_watcher(state, updated)
-        {{:ok, updated}, state}
+
+        case put_and_save_attempt(state, attempt_id, updated) do
+          {:ok, state} ->
+            state = schedule_lease_timer(state, attempt_id)
+            state = start_completion_watcher(state, updated)
+            {{:ok, updated}, state}
+
+          {:error, reason, err_state} ->
+            {{:error, reason}, err_state}
+        end
 
       :not_found ->
         scope = %{
@@ -884,10 +1004,16 @@ defmodule Sigma.Web.SamgitaConnector do
                  "correlationKey" => correlation_key
                }) do
           updated = Map.put(attempt, "turn_id", turn_id)
-          state = put_and_save_attempt(state, attempt_id, updated)
-          state = schedule_lease_timer(state, attempt_id)
-          state = start_completion_watcher(state, updated)
-          {{:ok, updated}, state}
+
+          case put_and_save_attempt(state, attempt_id, updated) do
+            {:ok, state} ->
+              state = schedule_lease_timer(state, attempt_id)
+              state = start_completion_watcher(state, updated)
+              {{:ok, updated}, state}
+
+            {:error, reason, err_state} ->
+              {{:error, reason}, err_state}
+          end
         else
           {:error, reason} ->
             failed =
@@ -900,8 +1026,10 @@ defmodule Sigma.Web.SamgitaConnector do
               })
               |> Map.put("last_error", format_error(reason))
 
-            state = put_and_save_attempt(state, attempt_id, failed)
-            {{:error, reason}, state}
+            case put_and_save_attempt(state, attempt_id, failed) do
+              {:ok, state} -> {{:error, reason}, state}
+              {:error, save_reason, err_state} -> {{:error, save_reason}, err_state}
+            end
         end
     end
   end
@@ -932,7 +1060,7 @@ defmodule Sigma.Web.SamgitaConnector do
                    state.connection_id,
                    attempt["project_id"],
                    attempt_id,
-                   uuid_v4(),
+                   lease_command_id("renew", state.connection_id, attempt),
                    attempt["version"],
                    proof,
                    state.http_opts
@@ -947,12 +1075,13 @@ defmodule Sigma.Web.SamgitaConnector do
                   )
                   |> Map.put("last_error", nil)
 
-                state =
-                  state
-                  |> put_and_save_attempt(attempt_id, updated)
-                  |> schedule_lease_timer(attempt_id)
+                case save_rotated_lease(state, updated, data) do
+                  {:ok, state} ->
+                    {{:ok, updated}, schedule_lease_timer(state, attempt_id)}
 
-                {{:ok, updated}, state}
+                  {:error, reason, err_state} ->
+                    {{:error, reason}, err_state}
+                end
 
               {:error, {:domain_error, 409, "lease_expired", detail}} ->
                 expired =
@@ -963,25 +1092,30 @@ defmodule Sigma.Web.SamgitaConnector do
                 state =
                   state
                   |> cancel_lease_timer(attempt_id)
-                  |> put_and_save_attempt(attempt_id, expired)
+                  |> stop_completion_watcher(attempt_id)
 
-                {{:error, {:lease_expired, detail}}, state}
+                case put_and_save_attempt(state, attempt_id, expired) do
+                  {:ok, state} -> {{:error, {:lease_expired, detail}}, state}
+                  {:error, reason, err_state} -> {{:error, reason}, err_state}
+                end
 
               {:error, {:domain_error, 409, code, detail}}
               when code in ["stale_connection", "connection_replaced", "expired_connection"] ->
                 marked = Map.put(attempt, "last_error", code)
+                state = cancel_lease_timer(state, attempt_id)
 
-                state =
-                  state
-                  |> cancel_lease_timer(attempt_id)
-                  |> put_and_save_attempt(attempt_id, marked)
-
-                {{:error, {:stale_connection, detail}}, state}
+                case put_and_save_attempt(state, attempt_id, marked) do
+                  {:ok, state} -> {{:error, {:stale_connection, detail}}, state}
+                  {:error, reason, err_state} -> {{:error, reason}, err_state}
+                end
 
               {:error, reason} ->
                 marked = Map.put(attempt, "last_error", format_error(reason))
-                state = put_and_save_attempt(state, attempt_id, marked)
-                {{:error, reason}, state}
+
+                case put_and_save_attempt(state, attempt_id, marked) do
+                  {:ok, state} -> {{:error, reason}, state}
+                  {:error, save_reason, err_state} -> {{:error, save_reason}, err_state}
+                end
             end
           end
         end
@@ -1004,7 +1138,7 @@ defmodule Sigma.Web.SamgitaConnector do
           token = active_token(state.config)
 
           with {:ok, proof, state} <- ensure_attempt_proof(state, attempt) do
-            rebind_cmd_id = uuid_v4()
+            rebind_cmd_id = lease_command_id("rebind", state.connection_id, attempt)
 
             case ManagementClient.rebind_attempt(
                    base_url,
@@ -1027,10 +1161,32 @@ defmodule Sigma.Web.SamgitaConnector do
                     data["lease_expires_at"] || attempt["lease_expires_at"]
                   )
                   |> Map.put("rebind_command_id", rebind_cmd_id)
+                  |> Map.delete("report_expected_version")
                   |> Map.put("last_error", nil)
 
-                state = put_and_save_attempt(state, attempt_id, updated)
-                {{:ok, updated}, state}
+                case save_rotated_lease(state, updated, data) do
+                  {:ok, state} ->
+                    state =
+                      if is_binary(updated["execution_session_id"]) and
+                           updated["execution_session_id"] != "" do
+                        %{
+                          state
+                          | execution_sessions:
+                              Map.put(
+                                state.execution_sessions,
+                                {state.connection_id, updated["project_id"]},
+                                updated["execution_session_id"]
+                              )
+                        }
+                      else
+                        state
+                      end
+
+                    {{:ok, updated}, state}
+
+                  {:error, reason, err_state} ->
+                    {{:error, reason}, err_state}
+                end
 
               {:error, {:domain_error, 409, "lease_expired", detail}} ->
                 expired =
@@ -1041,16 +1197,23 @@ defmodule Sigma.Web.SamgitaConnector do
                 state =
                   state
                   |> cancel_lease_timer(attempt_id)
-                  |> put_and_save_attempt(attempt_id, expired)
+                  |> stop_completion_watcher(attempt_id)
 
-                {{:error, {:lease_expired, detail}}, state}
+                case put_and_save_attempt(state, attempt_id, expired) do
+                  {:ok, state} -> {{:error, {:lease_expired, detail}}, state}
+                  {:error, reason, err_state} -> {{:error, reason}, err_state}
+                end
 
               {:error, reason} ->
                 marked = Map.put(attempt, "last_error", format_error(reason))
-                state = put_and_save_attempt(state, attempt_id, marked)
-                {{:error, reason}, state}
+
+                case put_and_save_attempt(state, attempt_id, marked) do
+                  {:ok, state} -> {{:error, reason}, state}
+                  {:error, save_reason, err_state} -> {{:error, save_reason}, err_state}
+                end
             end
           else
+            {:error, reason, err_state} -> {{:error, reason}, err_state}
             {:error, reason} -> {{:error, reason}, state}
           end
         end
@@ -1077,137 +1240,194 @@ defmodule Sigma.Web.SamgitaConnector do
             {{:error, :not_connected}, state}
 
           true ->
-            base_url = state.config["base_url"]
-            token = active_token(state.config)
-            report_cmd_id = attempt["report_command_id"] || uuid_v4()
-            attempt = Map.put(attempt, "report_command_id", report_cmd_id)
-            state = put_and_save_attempt(state, attempt_id, attempt)
+            case resolve_authoritative_outcome(attempt) do
+              {:error, :outcome_not_terminal} ->
+                {{:error, :outcome_not_terminal}, state}
 
-            outcome = attempt["outcome"] || default_outcome_from_journal(attempt)
+              {:ok, outcome} ->
+                base_url = state.config["base_url"]
+                token = active_token(state.config)
+                report_cmd_id = attempt["report_command_id"] || uuid_v4()
 
-            payload = %{
-              "effects_resolved" => Map.get(outcome, "effects_resolved", true),
-              "outcome" => %{
-                "status" => Map.get(outcome, "status", "succeeded"),
-                "result" => %{
-                  "summary" => String.slice(Map.get(outcome, "summary", "Completed"), 0, 2_000),
-                  "status" => Map.get(outcome, "status", "succeeded"),
-                  "reference" => attempt["thread_id"] || attempt_id
+                expected_version =
+                  if attempt["state"] == "reported" and
+                       is_integer(attempt["report_expected_version"]) do
+                    attempt["report_expected_version"]
+                  else
+                    attempt["version"]
+                  end
+
+                attempt =
+                  attempt
+                  |> Map.put("report_command_id", report_cmd_id)
+                  |> Map.put("report_expected_version", expected_version)
+                  |> Map.put("outcome", outcome)
+
+                outcome_status = outcome["status"]
+                summary = Map.get(outcome, "summary", "")
+
+                payload = %{
+                  "effects_resolved" => outcome["effects_resolved"],
+                  "outcome" => outcome_status,
+                  "result" => %{
+                    "summary" => String.slice(summary, 0, 2_000),
+                    "status" => outcome_status,
+                    "reference" => attempt["thread_id"] || attempt_id
+                  }
                 }
-              }
-            }
 
-            with {:ok, proof, state} <- ensure_attempt_proof(state, attempt) do
-              case ManagementClient.report_attempt(
-                     base_url,
-                     token,
-                     conn_id,
-                     attempt["project_id"],
-                     attempt_id,
-                     report_cmd_id,
-                     attempt["version"],
-                     proof,
-                     payload,
-                     state.http_opts
-                   ) do
-                {:ok, data} ->
-                  reported =
-                    attempt
-                    |> Map.put("state", "reported")
-                    |> Map.put("version", data["version"] || attempt["version"] + 1)
-                    |> Map.put("reported_at", now_iso8601())
-                    |> Map.put("last_error", nil)
+                with {:ok, state} <- put_and_save_attempt(state, attempt_id, attempt),
+                     {:ok, proof, state} <- ensure_attempt_proof(state, attempt) do
+                  case ManagementClient.report_attempt(
+                         base_url,
+                         token,
+                         conn_id,
+                         attempt["project_id"],
+                         attempt_id,
+                         report_cmd_id,
+                         expected_version,
+                         proof,
+                         payload,
+                         state.http_opts
+                       ) do
+                    {:ok, data} ->
+                      reported =
+                        attempt
+                        |> Map.put("state", "reported")
+                        |> Map.put("version", data["version"] || expected_version + 1)
+                        |> Map.put("reported_at", now_iso8601())
+                        |> Map.put("last_error", nil)
 
-                  state =
-                    state
-                    |> cancel_lease_timer(attempt_id)
-                    |> put_and_save_attempt(attempt_id, reported)
+                      state =
+                        state
+                        |> cancel_lease_timer(attempt_id)
+                        |> stop_completion_watcher(attempt_id)
 
-                  # Keep proof only if force_send duplicate test may repeat, OR drop after report?
-                  # Wait: retaining proof until explicit prune or dropping? Per management-api.md,
-                  # if duplicate report is sent with same command_id, management verifies ownership.
-                  # Keep lease proof in 0600 file if retry/duplicate report may occur, NEVER in logs/attempts.json.
-                  maybe_record_inbox_report(state.event_inbox, reported, "accepted")
-                  {{:ok, reported}, state}
+                      case put_and_save_attempt(state, attempt_id, reported) do
+                        {:ok, state} ->
+                          maybe_record_inbox_report(state.event_inbox, reported, "accepted")
+                          {{:ok, reported}, state}
 
-                {:error, {:domain_error, 409, code, detail}}
-                when code in ["stale_connection", "connection_replaced", "expired_connection"] ->
-                  marked =
-                    attempt
-                    |> Map.put("state", "completed_unreported")
-                    |> Map.put("last_error", code)
+                        {:error, reason, err_state} ->
+                          {{:error, reason}, err_state}
+                      end
 
-                  state = put_and_save_attempt(state, attempt_id, marked)
-                  {{:error, {:stale_connection, detail}}, state}
+                    {:error, {:domain_error, 409, code, detail}}
+                    when code in ["stale_connection", "connection_replaced", "expired_connection"] ->
+                      marked =
+                        attempt
+                        |> Map.put("state", "completed_unreported")
+                        |> Map.delete("report_expected_version")
+                        |> Map.put("last_error", code)
 
-                {:error, {:domain_error, 409, "lease_expired", detail}} ->
-                  expired =
-                    attempt
-                    |> Map.put("state", "lease_expired")
-                    |> Map.put("last_error", detail || "lease_expired")
+                      case put_and_save_attempt(state, attempt_id, marked) do
+                        {:ok, state} -> {{:error, {:stale_connection, detail}}, state}
+                        {:error, reason, err_state} -> {{:error, reason}, err_state}
+                      end
 
-                  state =
-                    state
-                    |> cancel_lease_timer(attempt_id)
-                    |> put_and_save_attempt(attempt_id, expired)
+                    {:error, {:domain_error, 409, "lease_expired", detail}} ->
+                      expired =
+                        attempt
+                        |> Map.put("state", "lease_expired")
+                        |> Map.put("last_error", detail || "lease_expired")
 
-                  maybe_record_inbox_report(state.event_inbox, expired, "rejected")
-                  {{:error, {:lease_expired, detail}}, state}
+                      state =
+                        state
+                        |> cancel_lease_timer(attempt_id)
+                        |> stop_completion_watcher(attempt_id)
 
-                {:error, reason} ->
-                  marked = Map.put(attempt, "last_error", format_error(reason))
-                  state = put_and_save_attempt(state, attempt_id, marked)
-                  {{:error, reason}, state}
-              end
-            else
-              {:error, reason} -> {{:error, reason}, state}
+                      case put_and_save_attempt(state, attempt_id, expired) do
+                        {:ok, state} ->
+                          maybe_record_inbox_report(state.event_inbox, expired, "rejected")
+                          {{:error, {:lease_expired, detail}}, state}
+
+                        {:error, reason, err_state} ->
+                          {{:error, reason}, err_state}
+                      end
+
+                    {:error, reason} ->
+                      marked = Map.put(attempt, "last_error", format_error(reason))
+
+                      case put_and_save_attempt(state, attempt_id, marked) do
+                        {:ok, state} -> {{:error, reason}, state}
+                        {:error, save_reason, err_state} -> {{:error, save_reason}, err_state}
+                      end
+                  end
+                else
+                  {:error, reason, err_state} -> {{:error, reason}, err_state}
+                  {:error, reason} -> {{:error, reason}, state}
+                end
             end
         end
     end
   end
 
   defp reconcile_persisted_attempts(state) do
-    Enum.reduce(Map.keys(state.attempts), state, fn attempt_id, acc ->
-      attempt = acc.attempts[attempt_id]
+    state =
+      Enum.reduce(Map.keys(state.attempts), state, fn attempt_id, acc ->
+        attempt = acc.attempts[attempt_id]
 
-      if attempt["state"] in ["running", "completed_unreported"] do
-        # First inspect local durable session journal (read-only) to update completion
-        # without ever starting a second local turn!
-        {attempt, acc} = refresh_attempt_from_journal(acc, attempt)
+        if attempt["state"] in ["running", "completed_unreported"] do
+          # First inspect local durable session journal (read-only) to update completion
+          # without ever starting a second local turn!
+          case refresh_attempt_from_journal(acc, attempt) do
+            {:ok, _attempt, acc} ->
+              # If connection generation changed (reconnect / process restart), explicitly rebind first!
+              {rebound?, acc} =
+                if acc.attempts[attempt_id]["connection_id"] != acc.connection_id do
+                  case do_rebind_attempt(acc, attempt_id) do
+                    {{:ok, _updated}, next_acc} -> {true, next_acc}
+                    {{:error, _reason}, next_acc} -> {false, next_acc}
+                  end
+                else
+                  {true, acc}
+                end
 
-        # If connection generation changed (reconnect / process restart), explicitly rebind first!
-        {rebound?, acc} =
-          if attempt["connection_id"] != acc.connection_id do
-            case do_rebind_attempt(acc, attempt_id) do
-              {{:ok, _updated}, next_acc} -> {true, next_acc}
-              {{:error, _reason}, next_acc} -> {false, next_acc}
-            end
-          else
-            {true, acc}
+              latest = acc.attempts[attempt_id]
+
+              cond do
+                not rebound? or latest["state"] == "lease_expired" ->
+                  acc
+
+                latest["state"] == "completed_unreported" and latest["auto_report"] != false ->
+                  {_reply, next_acc} = do_report_attempt(acc, attempt_id, [])
+                  next_acc
+
+                latest["state"] == "running" ->
+                  acc
+                  |> schedule_lease_timer(attempt_id)
+                  |> start_completion_watcher(latest)
+
+                true ->
+                  acc
+              end
+
+            {:error, _reason, err_acc} ->
+              err_acc
           end
-
-        latest = acc.attempts[attempt_id]
-
-        cond do
-          not rebound? or latest["state"] == "lease_expired" ->
-            acc
-
-          latest["state"] == "completed_unreported" and latest["auto_report"] != false ->
-            {_reply, next_acc} = do_report_attempt(acc, attempt_id, [])
-            next_acc
-
-          latest["state"] == "running" ->
-            acc
-            |> schedule_lease_timer(attempt_id)
-            |> start_completion_watcher(latest)
-
-          true ->
-            acc
+        else
+          acc
         end
-      else
-        acc
-      end
-    end)
+      end)
+
+    reconcile_pending_event_dispatches(state)
+  end
+
+  defp reconcile_pending_event_dispatches(state) do
+    if state.status == :connected and is_binary(state.connection_id) do
+      state.event_inbox
+      |> list_pending_dispatches()
+      |> Enum.reduce(state, fn task_spec, acc ->
+        if is_nil(find_existing_attempt_for_event_or_task(acc.attempts, task_spec)) do
+          {_reply, next_acc} = do_execute_task(acc, task_spec)
+          next_acc
+        else
+          acc
+        end
+      end)
+    else
+      state
+    end
   end
 
   defp refresh_attempt_from_journal(state, attempt) do
@@ -1223,12 +1443,12 @@ defmodule Sigma.Web.SamgitaConnector do
           :not_found -> nil
         end
 
-    attempt = if turn_id, do: Map.put(attempt, "turn_id", turn_id), else: attempt
+    attempt_with_turn = if turn_id, do: Map.put(attempt, "turn_id", turn_id), else: attempt
 
-    case inspect_turn_outcome(sessions_dir, session_id, turn_id) do
+    case TurnOutcome.read(sessions_dir, session_id, turn_id) do
       {:completed, summary} ->
         updated =
-          attempt
+          attempt_with_turn
           |> Map.put("state", "completed_unreported")
           |> Map.put("outcome", %{
             "effects_resolved" => true,
@@ -1236,11 +1456,14 @@ defmodule Sigma.Web.SamgitaConnector do
             "summary" => summary
           })
 
-        {updated, put_and_save_attempt(state, attempt_id, updated)}
+        case put_and_save_attempt(state, attempt_id, updated) do
+          {:ok, next_state} -> {:ok, updated, next_state}
+          {:error, reason, err_state} -> {:error, reason, err_state}
+        end
 
       {:failed, summary} ->
         updated =
-          attempt
+          attempt_with_turn
           |> Map.put("state", "completed_unreported")
           |> Map.put("outcome", %{
             "effects_resolved" => true,
@@ -1248,10 +1471,20 @@ defmodule Sigma.Web.SamgitaConnector do
             "summary" => summary
           })
 
-        {updated, put_and_save_attempt(state, attempt_id, updated)}
+        case put_and_save_attempt(state, attempt_id, updated) do
+          {:ok, next_state} -> {:ok, updated, next_state}
+          {:error, reason, err_state} -> {:error, reason, err_state}
+        end
 
       :running ->
-        {attempt, put_and_save_attempt(state, attempt_id, attempt)}
+        if attempt_with_turn != attempt do
+          case put_and_save_attempt(state, attempt_id, attempt_with_turn) do
+            {:ok, next_state} -> {:ok, attempt_with_turn, next_state}
+            {:error, reason, err_state} -> {:error, reason, err_state}
+          end
+        else
+          {:ok, attempt, state}
+        end
     end
   end
 
@@ -1323,7 +1556,17 @@ defmodule Sigma.Web.SamgitaConnector do
 
       {:ok, pid} =
         Task.start(fn ->
-          watch_turn_completion(connector_pid, attempt_id, sessions_dir, session_id, turn_id, 600)
+          ref = Process.monitor(connector_pid)
+
+          watch_turn_completion(
+            connector_pid,
+            ref,
+            attempt_id,
+            sessions_dir,
+            session_id,
+            turn_id,
+            0
+          )
         end)
 
       Process.monitor(pid)
@@ -1331,8 +1574,27 @@ defmodule Sigma.Web.SamgitaConnector do
     end
   end
 
-  defp watch_turn_completion(connector_pid, attempt_id, sessions_dir, session_id, turn_id, remaining) do
-    case inspect_turn_outcome(sessions_dir, session_id, turn_id) do
+  defp stop_completion_watcher(state, attempt_id) do
+    case Map.pop(state.watchers, attempt_id) do
+      {nil, _watchers} ->
+        state
+
+      {pid, watchers} ->
+        if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :shutdown)
+        %{state | watchers: watchers}
+    end
+  end
+
+  defp watch_turn_completion(
+         connector_pid,
+         connector_ref,
+         attempt_id,
+         sessions_dir,
+         session_id,
+         turn_id,
+         ticks
+       ) do
+    case TurnOutcome.read(sessions_dir, session_id, turn_id) do
       {:completed, summary} ->
         send(
           connector_pid,
@@ -1347,12 +1609,24 @@ defmodule Sigma.Web.SamgitaConnector do
            %{"effects_resolved" => true, "status" => "failed", "summary" => summary}}
         )
 
-      :running when remaining > 0 ->
-        Process.sleep(50)
-        watch_turn_completion(connector_pid, attempt_id, sessions_dir, session_id, turn_id, remaining - 1)
-
       :running ->
-        :ok
+        delay = if ticks < 100, do: 50, else: 250
+
+        receive do
+          {:DOWN, ^connector_ref, :process, ^connector_pid, _reason} ->
+            :ok
+        after
+          delay ->
+            watch_turn_completion(
+              connector_pid,
+              connector_ref,
+              attempt_id,
+              sessions_dir,
+              session_id,
+              turn_id,
+              ticks + 1
+            )
+        end
     end
   end
 
@@ -1385,81 +1659,23 @@ defmodule Sigma.Web.SamgitaConnector do
 
   defp find_correlated_turn_in_journal(_, _, _), do: :not_found
 
-  defp inspect_turn_outcome(sessions_dir, session_id, turn_id)
-       when is_binary(sessions_dir) and is_binary(session_id) and is_binary(turn_id) do
-    with {:ok, jsonl_path} <- SessionFiles.jsonl_path(sessions_dir, session_id),
-         true <- File.regular?(jsonl_path),
-         {:ok, entries} <- JsonlFile.read(jsonl_path) do
-      Enum.reduce(entries, :running, fn
-        %{
-          "type" => "message",
-          "message" => %{
-            "role" => "assistant",
-            "stop_reason" => stop_reason,
-            "content" => content,
-            "metadata" => %{"turn_id" => ^turn_id}
-          }
-        },
-        acc ->
-          text = extract_text(content)
-
-          cond do
-            stop_reason in ["stop", "end_turn"] -> {:completed, text}
-            stop_reason in ["error", "aborted", "cancelled"] -> {:failed, text}
-            true -> acc
-          end
-
-        %{
-          "type" => "metrics",
-          "event" => "turn_completed",
-          "data" => %{"turn_id" => ^turn_id, "status" => status}
-        },
-        acc ->
-          case {status, acc} do
-            {"completed", {:completed, _}} -> acc
-            {"completed", _} -> {:completed, "Turn completed"}
-            {s, _} when s in ["failed", "cancelled"] -> {:failed, "Turn #{s}"}
-            _ -> acc
-          end
-
-        _, acc ->
-          acc
-      end)
-    else
-      _ -> :running
-    end
+  defp resolve_authoritative_outcome(%{
+         "outcome" => %{"status" => status, "effects_resolved" => resolved} = outcome
+       })
+       when status in ["succeeded", "failed"] and is_boolean(resolved) do
+    {:ok, outcome}
   end
 
-  defp inspect_turn_outcome(_, _, _), do: :running
-
-  defp extract_text(content) when is_binary(content), do: content
-
-  defp extract_text(content) when is_list(content) do
-    content
-    |> Enum.map(fn
-      %{"type" => "text", "text" => text} when is_binary(text) -> text
-      _ -> ""
-    end)
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("\n")
-    |> case do
-      "" -> "Completed"
-      text -> text
-    end
-  end
-
-  defp extract_text(_), do: "Completed"
-
-  defp default_outcome_from_journal(attempt) do
-    case inspect_turn_outcome(attempt["sessions_dir"], attempt["session_id"], attempt["turn_id"]) do
+  defp resolve_authoritative_outcome(attempt) do
+    case TurnOutcome.read(attempt["sessions_dir"], attempt["session_id"], attempt["turn_id"]) do
       {:completed, summary} ->
-        %{"effects_resolved" => true, "status" => "succeeded", "summary" => summary}
+        {:ok, %{"effects_resolved" => true, "status" => "succeeded", "summary" => summary}}
 
       {:failed, summary} ->
-        %{"effects_resolved" => true, "status" => "failed", "summary" => summary}
+        {:ok, %{"effects_resolved" => true, "status" => "failed", "summary" => summary}}
 
       :running ->
-        %{"effects_resolved" => true, "status" => "succeeded", "summary" => "Completed"}
+        {:error, :outcome_not_terminal}
     end
   end
 
@@ -1578,7 +1794,11 @@ defmodule Sigma.Web.SamgitaConnector do
   end
 
   defp handle_ws_disconnect(state, reason, schedule_reconnect?) do
-    state = close_transport(state, :disconnected, format_error(reason), schedule_reconnect?: schedule_reconnect?)
+    state =
+      close_transport(state, :disconnected, format_error(reason),
+        schedule_reconnect?: schedule_reconnect?
+      )
+
     reply_connect_waiters(state, {:error, reason})
   end
 
@@ -1593,6 +1813,7 @@ defmodule Sigma.Web.SamgitaConnector do
         core: nil,
         ws_phase: :closed,
         init_request_id: nil,
+        execution_sessions: %{},
         status: next_status,
         last_error: last_error
     }
@@ -1679,7 +1900,7 @@ defmodule Sigma.Web.SamgitaConnector do
     end
   end
 
-  defp maybe_apply_opts(state, []), do: state
+  defp maybe_apply_opts(state, []), do: {:ok, state}
 
   defp maybe_apply_opts(state, opts) do
     state =
@@ -1690,11 +1911,18 @@ defmodule Sigma.Web.SamgitaConnector do
     case Keyword.get(opts, :config) do
       attrs when is_map(attrs) ->
         merged = merge_config(state.config, attrs)
-        _ = AttemptStore.save_config(state.store_dir, merged)
-        %{state | config: merged}
+
+        case AttemptStore.save_config(state.store_dir, merged) do
+          :ok ->
+            {:ok, %{state | config: merged}}
+
+          {:error, reason} ->
+            {:error, {:persistence_failed, reason},
+             %{state | last_error: "persistence_failed:#{format_error(reason)}"}}
+        end
 
       _ ->
-        state
+        {:ok, state}
     end
   end
 
@@ -1754,7 +1982,15 @@ defmodule Sigma.Web.SamgitaConnector do
     end
   end
 
-  defp resolve_proof(_base_url, _token, _conn_id, _project_id, _attempt_id, %{"proof" => proof}, _opts)
+  defp resolve_proof(
+         _base_url,
+         _token,
+         _conn_id,
+         _project_id,
+         _attempt_id,
+         %{"proof" => proof},
+         _opts
+       )
        when is_binary(proof) and proof != "" do
     {:ok, proof}
   end
@@ -1765,6 +2001,36 @@ defmodule Sigma.Web.SamgitaConnector do
       {:ok, _} -> {:error, :missing_lease_proof}
       {:error, _} = error -> error
     end
+  end
+
+  # Renew and rebind both change fields covered by the platform proof. Save the
+  # replacement before advancing the local version. If either write fails, the
+  # same command and expected_version can retrieve the platform receipt on retry.
+  defp save_rotated_lease(state, attempt, response) do
+    id = attempt["attempt_id"]
+
+    with {:ok, proof} <-
+           resolve_proof(
+             state.config["base_url"],
+             active_token(state.config),
+             state.connection_id,
+             attempt["project_id"],
+             id,
+             response,
+             state.http_opts
+           ),
+         {:ok, state} <- put_and_save_lease(state, id, proof) do
+      put_and_save_attempt(state, id, attempt)
+    else
+      {:error, reason} -> {:error, reason, %{state | last_error: format_error(reason)}}
+      {:error, _, _} = error -> error
+    end
+  end
+
+  defp lease_command_id(action, connection_id, attempt) do
+    key = [action, connection_id, attempt["attempt_id"], Integer.to_string(attempt["version"])]
+    <<bytes::binary-size(16), _::binary>> = :crypto.hash(:sha256, Enum.join(key, "/"))
+    format_uuid(bytes)
   end
 
   defp ensure_attempt_proof(state, attempt) do
@@ -1787,7 +2053,10 @@ defmodule Sigma.Web.SamgitaConnector do
                state.http_opts
              ) do
           {:ok, %{"proof" => proof}} when is_binary(proof) and proof != "" ->
-            {:ok, proof, put_and_save_lease(state, attempt_id, proof)}
+            case put_and_save_lease(state, attempt_id, proof) do
+              {:ok, next_state} -> {:ok, proof, next_state}
+              {:error, reason, err_state} -> {:error, reason, err_state}
+            end
 
           {:ok, _} ->
             {:error, :missing_lease_proof}
@@ -1798,6 +2067,22 @@ defmodule Sigma.Web.SamgitaConnector do
     end
   end
 
+  defp find_existing_attempt_for_event_or_task(attempts, task_spec) do
+    event_id = task_spec["event_id"]
+
+    existing_by_event =
+      if is_binary(event_id) and event_id != "" do
+        Enum.find_value(attempts, fn {_id, attempt} ->
+          if attempt["event_id"] == event_id, do: attempt
+        end)
+      else
+        nil
+      end
+
+    existing_by_event ||
+      find_existing_attempt_for_task(attempts, task_spec["project_id"], task_spec["task_id"])
+  end
+
   defp find_existing_attempt_for_task(attempts, project_id, task_id) do
     Enum.find_value(attempts, fn {_id, attempt} ->
       if attempt["project_id"] == project_id and attempt["task_id"] == task_id and
@@ -1806,6 +2091,25 @@ defmodule Sigma.Web.SamgitaConnector do
       end
     end)
   end
+
+  defp list_pending_dispatches(inbox) do
+    EventInbox.list_pending_dispatches(inbox)
+  catch
+    :exit, _ -> []
+  end
+
+  defp fetch_pending_dispatch(inbox, event_id) do
+    EventInbox.pending_dispatch(inbox, event_id)
+  catch
+    :exit, _ -> :none
+  end
+
+  defp run_after_event_persisted_hook(%{after_event_persisted_hook: hook}, task_spec)
+       when is_function(hook, 1) do
+    hook.(task_spec)
+  end
+
+  defp run_after_event_persisted_hook(_state, _task_spec), do: :ok
 
   defp maybe_record_inbox_report(inbox, %{"event_id" => event_id} = attempt, mgmt_acceptance)
        when is_binary(event_id) and event_id != "" do
@@ -1839,14 +2143,28 @@ defmodule Sigma.Web.SamgitaConnector do
 
   defp put_and_save_attempt(state, attempt_id, attempt) do
     attempts = Map.put(state.attempts, attempt_id, Map.delete(attempt, "proof"))
-    _ = AttemptStore.save_attempts(state.store_dir, attempts)
-    %{state | attempts: attempts}
+
+    case AttemptStore.save_attempts(state.store_dir, attempts) do
+      :ok ->
+        {:ok, %{state | attempts: attempts}}
+
+      {:error, reason} ->
+        {:error, {:persistence_failed, reason},
+         %{state | last_error: "persistence_failed:#{format_error(reason)}"}}
+    end
   end
 
   defp put_and_save_lease(state, attempt_id, proof) do
     leases = Map.put(state.leases, attempt_id, proof)
-    _ = AttemptStore.save_leases(state.store_dir, leases)
-    %{state | leases: leases}
+
+    case AttemptStore.save_leases(state.store_dir, leases) do
+      :ok ->
+        {:ok, %{state | leases: leases}}
+
+      {:error, reason} ->
+        {:error, {:persistence_failed, reason},
+         %{state | last_error: "persistence_failed:#{format_error(reason)}"}}
+    end
   end
 
   defp reply_connect_waiters(%{connect_waiters: []} = state, _reply), do: state
@@ -1882,9 +2200,9 @@ defmodule Sigma.Web.SamgitaConnector do
     :crypto.hash(:sha256, value) |> Base.encode16(case: :lower) |> binary_part(0, 24)
   end
 
-  defp uuid_v4 do
-    <<a::32, b::16, _::4, c::12, _::2, d::62>> = :crypto.strong_rand_bytes(16)
+  defp uuid_v4, do: format_uuid(:crypto.strong_rand_bytes(16))
 
+  defp format_uuid(<<a::32, b::16, _::4, c::12, _::2, d::62>>) do
     :io_lib.format("~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b", [
       a,
       b,

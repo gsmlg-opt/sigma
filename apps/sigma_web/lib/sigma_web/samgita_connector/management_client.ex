@@ -21,21 +21,56 @@ defmodule Sigma.Web.SamgitaConnector.ManagementClient do
   @doc """
   Pre-configured REST-only connection endpoint (`POST /api/agent/connect`).
 
+  Requires a UUID `command_id` per upstream `Samgita.Agents.connect/2`.
   Must NEVER be called on an active WebSocket connection (which already obtains
   its connection generation from `agent/connect` -> `agent/connected`).
   """
-  @spec rest_connect(String.t(), String.t(), keyword()) :: {:ok, map()} | {:error, api_error()}
-  def rest_connect(base_url, token, opts \\ []) when is_binary(base_url) and is_binary(token) do
+  @spec rest_connect(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, api_error()}
+  def rest_connect(base_url, token, command_id, opts \\ [])
+      when is_binary(base_url) and is_binary(token) and is_binary(command_id) do
     post_json(
       url(base_url, "/api/agent/connect"),
       base_headers(token, nil),
-      %{},
+      %{"command_id" => command_id},
+      opts
+    )
+  end
+
+  @doc """
+  Opens/registers an ExecutionSession bound to the current `connection_id`
+  (`POST /api/agent/projects/:project_id/sessions`).
+  """
+  @spec open_session(
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          String.t(),
+          keyword()
+        ) :: {:ok, map()} | {:error, api_error()}
+  def open_session(
+        base_url,
+        token,
+        connection_id,
+        project_id,
+        command_id,
+        external_id,
+        opts \\ []
+      ) do
+    post_json(
+      url(base_url, "/api/agent/projects/#{project_id}/sessions"),
+      base_headers(token, connection_id),
+      %{"command_id" => command_id, "external_id" => external_id},
       opts
     )
   end
 
   @doc """
   Claims a Task (`POST /api/agent/projects/:project_id/tasks/:task_id/claim`).
+
+  Requires an open ExecutionSession `session_id` registered on `connection_id`.
   """
   @spec claim_task(
           String.t(),
@@ -45,6 +80,7 @@ defmodule Sigma.Web.SamgitaConnector.ManagementClient do
           String.t(),
           String.t(),
           integer(),
+          String.t(),
           keyword()
         ) :: {:ok, map()} | {:error, api_error()}
   def claim_task(
@@ -55,12 +91,17 @@ defmodule Sigma.Web.SamgitaConnector.ManagementClient do
         task_id,
         command_id,
         expected_version,
+        session_id,
         opts \\ []
       ) do
     post_json(
       url(base_url, "/api/agent/projects/#{project_id}/tasks/#{task_id}/claim"),
       base_headers(token, connection_id),
-      %{"command_id" => command_id, "expected_version" => expected_version},
+      %{
+        "command_id" => command_id,
+        "expected_version" => expected_version,
+        "session_id" => session_id
+      },
       opts
     )
   end

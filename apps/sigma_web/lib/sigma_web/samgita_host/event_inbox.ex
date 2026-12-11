@@ -47,7 +47,7 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
   alias Sigma.Session.{ConfigManager, SessionFiles}
   alias Sigma.Session.Storage.JsonlFile
   alias Sigma.Web.ProtocolContext
-  alias Sigma.Web.SamgitaHost.ThreadId
+  alias Sigma.Web.SamgitaHost.{ThreadId, TurnOutcome}
 
   @default_max_events 1_000
   @default_retention_seconds 7 * 86_400
@@ -110,6 +110,25 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
   end
 
   @doc """
+  Lists durably persisted management-task dispatch decisions that have not yet
+  recorded a terminal report. Used by `SamgitaConnector` to recover events across
+  crashes between inbox persistence and task claim.
+  """
+  @spec list_pending_dispatches(GenServer.server()) :: [map()]
+  def list_pending_dispatches(server \\ __MODULE__) do
+    GenServer.call(server, :list_pending_dispatches)
+  end
+
+  @doc """
+  Returns the durably persisted management-task dispatch spec for `event_id` if
+  it has not yet recorded a terminal report.
+  """
+  @spec pending_dispatch(GenServer.server(), String.t()) :: {:ok, map()} | :none
+  def pending_dispatch(server \\ __MODULE__, event_id) when is_binary(event_id) do
+    GenServer.call(server, {:pending_dispatch, event_id})
+  end
+
+  @doc """
   Forces a reload from disk (useful in tests simulating restarts or external storage inspection).
   """
   @spec reload(GenServer.server()) :: :ok
@@ -149,6 +168,27 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
       nil -> {:reply, {:error, :not_found}, state}
       entry -> {:reply, {:ok, entry}, state}
     end
+  end
+
+  def handle_call(:list_pending_dispatches, _from, state) do
+    state = ensure_loaded(state)
+
+    dispatches =
+      for {_id, entry} <- state.records, {:ready, task} <- [managed_dispatch(entry)], do: task
+
+    {:reply, Enum.sort_by(dispatches, & &1["event_id"]), state}
+  end
+
+  def handle_call({:pending_dispatch, event_id}, _from, state) do
+    state = ensure_loaded(state)
+
+    reply =
+      case managed_dispatch(state.records[event_id]) do
+        {:ready, task} -> {:ok, task}
+        _ -> :none
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:receive_event, event, opts}, _from, state) do
@@ -255,48 +295,34 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
       "updated_at" => now
     }
 
-    # Commit receipt durably BEFORE deciding/returning durable acceptance.
-    case write_artifact(state.store_dir, "receipts", event_id, receipt) do
-      :ok ->
-        decision = build_decision(event, now, opts)
+    # A receipt is the index used by load_from_disk/1. Publish it last so a
+    # restart cannot acknowledge a receipt whose dispatch decision was lost.
+    decision = build_decision(event, now, opts)
 
-        case write_artifact(state.store_dir, "decisions", event_id, decision) do
-          :ok ->
-            entry = %{
-              receipt: receipt,
-              decision: decision,
-              admission: nil,
-              report: nil
-            }
+    with :ok <- write_artifact(state.store_dir, "decisions", event_id, decision),
+         :ok <- write_artifact(state.store_dir, "receipts", event_id, receipt) do
+      entry = %{receipt: receipt, decision: decision, admission: nil, report: nil}
+      state = put_in(state.records[event_id], entry)
 
-            state = put_in(state.records[event_id], entry)
-
-            {entry, state} =
-              case decision["action"] do
-                "trigger_turn" ->
-                  admit_event_turn(state, event, decision, entry, opts)
-
-                _ ->
-                  {entry, state}
-              end
-
-            status = effective_processing_status(entry)
-
-            result = %{
-              "event_id" => event_id,
-              "delivery_attempt_id" => attempt_id,
-              "acceptance" => "durable",
-              "processing_status" => status
-            }
-
-            {{:ok, result, %{changed?: true, processing_status: status}}, state}
-
-          {:error, _reason} ->
-            {{:error, Error.new("handler_error")}, state}
+      {entry, state} =
+        if decision["action"] == "trigger_turn" do
+          admit_event_turn(state, event, decision, entry, opts)
+        else
+          {entry, state}
         end
 
-      {:error, _reason} ->
-        {{:error, Error.new("handler_error")}, state}
+      status = effective_processing_status(entry)
+
+      result = %{
+        "event_id" => event_id,
+        "delivery_attempt_id" => attempt_id,
+        "acceptance" => "durable",
+        "processing_status" => status
+      }
+
+      {{:ok, result, %{changed?: true, processing_status: status}}, state}
+    else
+      {:error, _reason} -> {{:error, Error.new("handler_error")}, state}
     end
   end
 
@@ -352,7 +378,11 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
             {:error, reason} ->
               # Before marking failed, verify durable session journal did not
               # already admit the turn.
-              case find_correlated_turn_in_journal(target.sessions_dir, target.session_id, correlation_key) do
+              case find_correlated_turn_in_journal(
+                     target.sessions_dir,
+                     target.session_id,
+                     correlation_key
+                   ) do
                 {:ok, %{turn_id: found_turn_id}} ->
                   confirmed =
                     intent
@@ -479,7 +509,8 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
         end
 
       existing ->
-        existing_core = Map.take(existing, ["event_id", "decision_id", "status", "decision", "result"])
+        existing_core =
+          Map.take(existing, ["event_id", "decision_id", "status", "decision", "result"])
 
         if existing_core == normalized_incoming do
           reply = %{
@@ -556,7 +587,8 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
     end
   end
 
-  defp validate_target(%{"thread_id" => thread_id}) when is_binary(thread_id) and thread_id != "" do
+  defp validate_target(%{"thread_id" => thread_id})
+       when is_binary(thread_id) and thread_id != "" do
     case ThreadId.decode(thread_id) do
       {:ok, scope} ->
         case SessionFiles.jsonl_path(scope.sessions_dir, scope.session_id) do
@@ -749,51 +781,41 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
 
   defp find_correlated_turn_in_journal(_, _, _), do: :not_found
 
-  defp inspect_turn_completion(%{
-         "sessions_dir" => sessions_dir,
-         "session_id" => session_id,
-         "turn_id" => turn_id
-       })
-       when is_binary(sessions_dir) and is_binary(session_id) and is_binary(turn_id) do
-    with {:ok, jsonl_path} <- SessionFiles.jsonl_path(sessions_dir, session_id),
-         true <- File.regular?(jsonl_path),
-         {:ok, entries} <- JsonlFile.read(jsonl_path) do
-      Enum.reduce(entries, :running, fn
-        %{"type" => "metrics", "event" => "turn_completed", "data" => %{"turn_id" => ^turn_id, "status" => status}},
-        _acc ->
-          case status do
-            "completed" -> :completed
-            "failed" -> :failed
-            "cancelled" -> :failed
-            _ -> :running
-          end
-
-        %{
-          "type" => "message",
-          "message" => %{
-            "role" => "assistant",
-            "stop_reason" => stop_reason,
-            "metadata" => %{"turn_id" => ^turn_id}
-          }
-        },
-        acc ->
-          cond do
-            stop_reason in ["stop", "end_turn"] -> :completed
-            stop_reason in ["error", "aborted", "cancelled"] -> :failed
-            true -> acc
-          end
-
-        _, acc ->
-          acc
-      end)
-    else
-      _ -> :running
+  defp inspect_turn_completion(admission) do
+    case TurnOutcome.read(
+           admission["sessions_dir"],
+           admission["session_id"],
+           admission["turn_id"]
+         ) do
+      {:completed, _} -> :completed
+      {:failed, _} -> :failed
+      :running -> :running
     end
   end
 
-  defp inspect_turn_completion(_admission), do: :running
-
   # --- Status projection ---
+
+  defp managed_dispatch(%{
+         report: nil,
+         decision:
+           %{"action" => "record_only", "reason" => "dispatched_via_management_connector"} =
+             decision
+       }) do
+    task = decision["dispatch_task"]
+
+    cond do
+      not is_binary(task["claim_command_id"]) or task["claim_command_id"] == "" ->
+        {:reconcile, "missing_claim_command_id"}
+
+      not is_binary(task["repository"]) or task["repository"] == "" ->
+        {:reconcile, "missing_repository_at_receipt"}
+
+      true ->
+        {:ready, task}
+    end
+  end
+
+  defp managed_dispatch(_), do: :none
 
   defp build_status_response(entry) do
     status = effective_processing_status(entry)
@@ -818,6 +840,18 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
             "reason" => entry.decision["reason"]
           }
           |> merge_admission_into_decision(entry.admission)
+
+        decision_obj =
+          case managed_dispatch(entry) do
+            {:reconcile, reason} ->
+              Map.merge(decision_obj, %{
+                "dispatch_state" => "pending_reconciliation",
+                "reconciliation_reason" => reason
+              })
+
+            _ ->
+              decision_obj
+          end
 
         base
         |> Map.put("decision_id", entry.decision["decision_id"])
@@ -1075,7 +1109,9 @@ defmodule Sigma.Web.SamgitaHost.EventInbox do
 
   defp payload_sha256(event) do
     canonical = Map.delete(event, "delivery_attempt_id")
-    :crypto.hash(:sha256, :erlang.term_to_binary(canonical, [:deterministic])) |> Base.encode16(case: :lower)
+
+    :crypto.hash(:sha256, :erlang.term_to_binary(canonical, [:deterministic]))
+    |> Base.encode16(case: :lower)
   end
 
   defp short_hash(value) do
