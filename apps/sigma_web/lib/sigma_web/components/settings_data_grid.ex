@@ -40,6 +40,13 @@ defmodule Sigma.Web.SettingsDataGrid do
     column(:actions, "Actions", renderer: renderer, width: width, pin: "right", searchable: false)
   end
 
+  def disable_model_invocation_column do
+    enum_column(:disable_model_invocation, "disable-model-invocation", ["true", "false", "—"],
+      width: 200,
+      renderer: "code"
+    )
+  end
+
   def search(query), do: Map.take(query, ["keyword", "filters"])
 
   def selection_column(id) do

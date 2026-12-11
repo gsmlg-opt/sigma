@@ -16,7 +16,6 @@ defmodule Sigma.Web.SkillDiagnosticRows do
         diagnostics: Enum.uniq(problems),
         diagnostic_only: true,
         enabled: "Unavailable",
-        invocation: "—",
         disable_model_invocation: "—",
         description: "",
         selectable: false,

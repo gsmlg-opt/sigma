@@ -2133,7 +2133,6 @@ defmodule Sigma.Web.SettingsLive do
         plugin_name: Map.get(skill, :plugin_name),
         description: skill.description,
         enabled: skill_enabled_label(skill),
-        invocation: skill_invocation(skill),
         disable_model_invocation: skill_disable_model_invocation(skill),
         selectable: selectable?,
         selected: MapSet.member?(selected_skill_ids, Skills.identity(skill)),
@@ -2151,16 +2150,7 @@ defmodule Sigma.Web.SettingsLive do
         width: 120,
         renderer: "skillEnabled"
       ),
-      SettingsDataGrid.enum_column(:invocation, "Invocation", ["Manual", "Model", "—"],
-        width: 115
-      ),
-      SettingsDataGrid.enum_column(
-        :disable_model_invocation,
-        "disable-model-invocation",
-        ["true", "false", "—"],
-        width: 200,
-        renderer: "code"
-      ),
+      SettingsDataGrid.disable_model_invocation_column(),
       SettingsDataGrid.column(:description, "Description",
         minWidth: 340,
         renderer: "skillDescription"
@@ -2191,10 +2181,8 @@ defmodule Sigma.Web.SettingsLive do
       if(plugin_skill?(skill), do: "plugin #{skill.plugin_name}", else: nil),
       if(local_skill?(skill), do: "local", else: "remote"),
       skill_enabled_label(skill),
-      skill_invocation(skill),
       skill_disable_model_invocation(skill),
-      if(skill.disable_model_invocation? == true, do: "disable-model-invocation"),
-      if(local_skill?(skill) and not skill.disable_model_invocation?, do: "model")
+      if(skill.disable_model_invocation? == true, do: "disable-model-invocation")
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
@@ -2217,10 +2205,6 @@ defmodule Sigma.Web.SettingsLive do
   defp selectable_skill?(%Skills.Skill{source: :plugin}), do: false
   defp selectable_skill?(%{status: status}), do: status == "ready"
   defp selectable_skill?(%Skills.Skill{}), do: true
-
-  defp skill_invocation(%{manual_only?: false, disable_model_invocation?: false}), do: "Model"
-  defp skill_invocation(%{manual_only?: false}), do: "—"
-  defp skill_invocation(_skill), do: "Manual"
 
   defp skill_disable_model_invocation(%{disable_model_invocation?: value})
        when is_boolean(value),

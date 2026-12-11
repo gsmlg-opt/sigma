@@ -501,7 +501,12 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert html =~ "Global skill description"
       assert html =~ "other-skill"
 
-      assert Enum.map(grid_rows(html, "skills-table"), & &1["invocation"]) == ["Manual", "Manual"]
+      columns = grid_snapshot(html, "skills-table")["columns"]
+      refute Enum.any?(columns, &(&1["id"] == "invocation"))
+      assert Enum.any?(columns, &(&1["id"] == "disable_model_invocation"))
+
+      assert Enum.map(grid_rows(html, "skills-table"), & &1["disable_model_invocation"]) ==
+               ["false", "false"]
 
       assert Enum.all?(
                Sigma.Session.Skills.list_global().skills,

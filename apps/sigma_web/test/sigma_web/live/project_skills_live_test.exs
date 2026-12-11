@@ -154,12 +154,16 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
       assert html =~ "repo-only"
       assert html =~ "Repository scoped skill"
 
-      assert [%{"name" => "repo-only", "invocation" => "Manual"}] =
+      columns = grid_snapshot(html, "project-skills-table")["columns"]
+      refute Enum.any?(columns, &(&1["id"] == "invocation"))
+      assert Enum.any?(columns, &(&1["id"] == "disable_model_invocation"))
+
+      assert [%{"name" => "repo-only", "disable_model_invocation" => "false"}] =
                grid_rows(html, "project-skills-table")
 
       grid_query(view, "project-skills-table", %{"keyword" => "repository scoped"})
       assert [%{"name" => "repo-only"}] = grid_rows(view, "project-skills-table")
-      grid_query(view, "project-skills-table", %{"keyword" => "absent"})
+      grid_query(view, "project-skills-table", %{"keyword" => "Manual"})
       assert grid_rows(view, "project-skills-table") == []
 
       [skill] = Sigma.Session.Skills.list_repository(workdir).skills

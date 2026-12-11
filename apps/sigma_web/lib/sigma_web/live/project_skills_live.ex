@@ -385,7 +385,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
         skill_id: skill.skill_id,
         description: skill.description,
         enabled: if(skill.enabled?, do: "Enabled", else: "Disabled"),
-        invocation: "Manual",
+        disable_model_invocation: to_string(skill.disable_model_invocation?),
         selectable: not from_plugin?,
         selected: MapSet.member?(selected_skill_ids, Skills.identity(skill)),
         search_text: skill_search_text(skill)
@@ -401,7 +401,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
         width: 120,
         renderer: "skillEnabled"
       ),
-      SettingsDataGrid.enum_column(:invocation, "Invocation", ["Manual"], width: 115),
+      SettingsDataGrid.disable_model_invocation_column(),
       SettingsDataGrid.column(:description, "Description",
         minWidth: 320,
         renderer: "skillDescription"
@@ -429,8 +429,8 @@ defmodule Sigma.Web.ProjectSkillsLive do
       skill.source_id,
       if(skill.source == :plugin, do: "plugin #{skill.plugin_name}", else: nil),
       if(skill.enabled?, do: "enabled", else: "disabled"),
-      "Manual",
-      if(!skill.disable_model_invocation?, do: "model")
+      to_string(skill.disable_model_invocation?),
+      if(skill.disable_model_invocation?, do: "disable-model-invocation")
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join(" ")
