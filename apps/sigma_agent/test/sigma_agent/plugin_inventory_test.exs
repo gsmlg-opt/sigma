@@ -166,6 +166,131 @@ defmodule Sigma.Agent.PluginInventoryTest do
     assert PluginInventory.mcp_servers() == []
     assert PluginInventory.hooks() == []
     assert PluginInventory.hook_specs() == []
+    assert PluginInventory.active_plugin_count() == 0
+  end
+
+  test "active_plugin_count counts distinct active plugins rather than contributed skills (3-skill plugin = 1, MCP-only plugin = 1)",
+       %{dir: dir} do
+    # Pack plugin 1 with 3 skills
+    multi_skill_files = %{
+      "plugin.json" =>
+        Formata.JSON.encode!(%{
+          "$schema" => "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          "name" => "three-skills",
+          "version" => "1.0.0"
+        }),
+      "skills/skill-one/SKILL.md" => "---\nname: skill-one\ndescription: Skill 1\n---\nBody 1\n",
+      "skills/skill-two/SKILL.md" => "---\nname: skill-two\ndescription: Skill 2\n---\nBody 2\n",
+      "skills/skill-three/SKILL.md" =>
+        "---\nname: skill-three\ndescription: Skill 3\n---\nBody 3\n"
+    }
+
+    # Pack plugin 2 with 0 skills and 1 MCP server
+    mcp_only_files = %{
+      "plugin.json" =>
+        Formata.JSON.encode!(%{
+          "$schema" => "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          "name" => "mcp-only",
+          "version" => "1.0.0"
+        }),
+      "mcp.json" =>
+        Formata.JSON.encode!(%{
+          "$schema" => "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+          "mcpServers" => %{
+            "solo_mcp" => %{"type" => "stdio", "command" => "./bin/solo", "args" => []}
+          }
+        })
+    }
+
+    assert {:ok, art1} = Archive.pack(multi_skill_files)
+    assert {:ok, art2} = Archive.pack(mcp_only_files)
+    File.write!(Path.join(dir, "art1.tgz"), art1)
+    File.write!(Path.join(dir, "art2.tgz"), art2)
+
+    multi_dir = Path.join(dir, "multi_server")
+    File.mkdir_p!(multi_dir)
+
+    manifest = %{
+      "plugin-three-skills" => %{
+        "plugin_id" => "plugin-three-skills",
+        "release_id" => "rel-1",
+        "artifact" => Path.join(dir, "art1.tgz"),
+        "artifact_digest" => Archive.digest(art1)
+      },
+      "plugin-mcp-only" => %{
+        "plugin_id" => "plugin-mcp-only",
+        "release_id" => "rel-2",
+        "artifact" => Path.join(dir, "art2.tgz"),
+        "artifact_digest" => Archive.digest(art2)
+      }
+    }
+
+    manifest_path = Path.join(multi_dir, "manifest.json")
+    File.write!(manifest_path, Formata.JSON.encode!(manifest))
+
+    script = """
+    import http.server,json,pathlib,sys,threading,urllib.parse
+    manifest=json.loads(pathlib.Path(sys.argv[1]).read_text())
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self,*a): pass
+        def do_GET(self):
+            p=urllib.parse.urlsplit(self.path)
+            if '/artifacts/' in p.path:
+                d=p.path.split('/artifacts/',1)[1]
+                item=next(v for v in manifest.values() if v['artifact_digest']==d)
+                body=pathlib.Path(item['artifact']).read_bytes()
+                ct='application/octet-stream'
+            elif p.path.endswith('/catalog'):
+                items=[{'plugin_id':v['plugin_id'],'release_id':v['release_id'],'artifact_digest':v['artifact_digest'],'name':v['plugin_id']} for v in manifest.values()]
+                body=json.dumps({'data':items,'next_cursor':None}).encode()
+                ct='application/json'
+            else:
+                q=urllib.parse.parse_qs(p.query)
+                pid=q['plugin_id'][0]
+                v=manifest[pid]
+                body=json.dumps({'plugin_id':v['plugin_id'],'release_id':v['release_id'],'artifact_digest':v['artifact_digest']}).encode()
+                ct='application/json'
+            self.send_response(200)
+            self.send_header('content-type',ct)
+            self.send_header('content-length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    s=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)
+    print(s.server_address[1],flush=True)
+    threading.Thread(target=lambda:(sys.stdin.buffer.read(),s.shutdown()),daemon=True).start()
+    s.serve_forever()
+    s.server_close()
+    """
+
+    port =
+      Port.open({:spawn_executable, System.find_executable("python3")}, [
+        :binary,
+        :exit_status,
+        args: ["-u", "-c", script, manifest_path]
+      ])
+
+    on_exit(fn -> if Port.info(port), do: Port.close(port) end)
+    assert_receive {^port, {:data, addr}}, 5_000
+    {pnum, ""} = Integer.parse(String.trim(addr))
+    url = "http://127.0.0.1:#{pnum}"
+
+    assert :ok = ConfigManager.add_plugin_marketplace(url, "")
+
+    # Enable ONLY the 3-skill plugin -> 3 skills, but Active plugins == 1
+    assert {:ok, _} = PluginInstallations.set_enabled(url, "plugin-three-skills", "rel-1", true)
+    assert length(PluginInventory.skills().skills) == 3
+    assert PluginInventory.active_plugin_count() == 1
+
+    # Enable the MCP-only plugin too -> still 3 skills, Active plugins == 2
+    assert {:ok, _} = PluginInstallations.set_enabled(url, "plugin-mcp-only", "rel-2", true)
+    assert length(PluginInventory.skills().skills) == 3
+    assert PluginInventory.active_plugin_count() == 2
+
+    # Disable the 3-skill plugin -> 0 skills, but MCP-only plugin still counts as 1!
+    assert {:ok, _} = PluginInstallations.set_enabled(url, "plugin-three-skills", nil, false)
+    assert PluginInventory.skills().skills == []
+    assert PluginInventory.active_plugin_count() == 1
+    assert [%{plugin_id: "plugin-mcp-only"}] = PluginInventory.active_plugins()
   end
 
   defp registry do

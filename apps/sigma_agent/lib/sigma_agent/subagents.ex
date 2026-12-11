@@ -31,6 +31,12 @@ defmodule Sigma.Agent.Subagents do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
   def prepare_root(host, context), do: GenServer.call(host, {:prepare_root, context}, :infinity)
   def snapshot(host), do: GenServer.call(host, :snapshot, :infinity)
+  def bound_plugin_count(host) do
+    case GenServer.call(host, :plugin_binding) do
+      {resources, binding} -> CodexResources.bound_plugin_count(resources, binding)
+      nil -> nil
+    end
+  end
   def archive_sources(host), do: GenServer.call(host, :archive_sources, :infinity)
 
   def message_board_context(host, agent_name, operation),
@@ -194,6 +200,15 @@ defmodule Sigma.Agent.Subagents do
           if(state.error in [:recovery_required, :cleanup_unconfirmed], do: state.error),
         subagents: state.roster
       }}, state}
+  end
+
+  def handle_call(:plugin_binding, _from, state) do
+    binding =
+      if is_map(state.root_binding) and is_pid(state.codex_resources) and
+           not state.execution_closed,
+        do: {state.codex_resources, state.root_binding}
+
+    {:reply, binding, state}
   end
 
   def handle_call({:message_board_context, name, operation}, _from, state) do

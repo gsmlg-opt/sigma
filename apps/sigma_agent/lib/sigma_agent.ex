@@ -198,7 +198,17 @@ defmodule Sigma.Agent do
   @doc "Resolves this session's configured plugin host outside its command loop."
   def plugin_installation_host(pid) do
     config = GenServer.call(pid, :plugin_installation_config)
-    Sigma.Agent.Backplane.PluginResources.open(config)
+    Sigma.Agent.Backplane.PluginResources.open_store(config)
+  end
+
+  @doc "Counts the plugins bound to this session, or enabled for its next turn when idle."
+  def active_plugin_count(pid) do
+    {resources, config} = GenServer.call(pid, :plugin_inventory)
+
+    case resources && Sigma.Agent.Subagents.bound_plugin_count(resources) do
+      count when is_integer(count) -> count
+      _ -> Sigma.Agent.PluginInventory.active_plugin_count(config)
+    end
   end
 
   def reply_async_interaction(pid, item_id, payload, expected_leaf_id),
@@ -604,6 +614,9 @@ defmodule Sigma.Agent do
 
   def handle_call(:plugin_installation_config, _from, state),
     do: {:reply, state.native_plugins, state}
+
+  def handle_call(:plugin_inventory, _from, state),
+    do: {:reply, {state.subagents, state.native_plugins}, state}
 
   def handle_call(:goal_handle, _from, %{goal_integration: nil} = state),
     do: {:reply, {:error, :goal_unavailable}, state}

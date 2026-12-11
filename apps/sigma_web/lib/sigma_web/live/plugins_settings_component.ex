@@ -81,6 +81,10 @@ defmodule Sigma.Web.PluginsSettingsComponent do
                 <% end %>
               </p>
               <p :if={@page["total"] == 0} id="plugins-empty" class="text-on-surface-variant">No plugin installation requests yet.</p>
+            <% else %>
+              <p id="plugins-unconfigured" class="text-on-surface-variant">No plugin registry is configured.</p>
+            <% end %>
+            <%= if @page["total"] > 0 do %>
               <div id="plugin-requests" class="grid gap-4 lg:grid-cols-2">
                 <.dm_card :for={request <- @page["items"]} id={request_dom_id(request["requestId"])} variant="bordered" class="min-w-0 bg-surface-container-low">
                   <:title>{request["pluginId"]}</:title>
@@ -99,13 +103,11 @@ defmodule Sigma.Web.PluginsSettingsComponent do
                   </.dm_btn>
                 </.dm_card>
               </div>
-              <div :if={@page["total"] > 0} class="flex flex-wrap items-center gap-3">
+              <div class="flex flex-wrap items-center gap-3">
                 <p id="plugin-page-position" class="text-sm text-on-surface-variant">Showing {@page["offset"] + 1}–{@page["offset"] + length(@page["items"])} of {@page["total"]}</p>
                 <.dm_btn :if={@page["offset"] > 0} id="plugins-first" phx-click="refresh_plugins" phx-target={@myself} variant="outline" disabled={@loading}>First page</.dm_btn>
                 <.dm_btn :if={@page["nextOffset"] != nil} id="plugins-next" phx-click="next_plugins" phx-target={@myself} variant="outline" disabled={@loading}>Next page</.dm_btn>
               </div>
-            <% else %>
-              <p id="plugins-unconfigured" class="text-on-surface-variant">No plugin registry is configured.</p>
             <% end %>
           <% end %>
         </:tab_content>
@@ -155,7 +157,7 @@ defmodule Sigma.Web.PluginsSettingsComponent do
 
   @impl true
   def handle_async(:plugin_requests, {:ok, {:ok, host, page}}, socket),
-    do: {:noreply, assign(socket, host: host, page: page, loading: false, error: nil)}
+    do: {:noreply, assign(socket, host: host, page: page, loading: false)}
 
   def handle_async(:plugin_requests, {:ok, {:error, :plugin_requests_stale}}, socket) do
     {:noreply,
@@ -182,8 +184,12 @@ defmodule Sigma.Web.PluginsSettingsComponent do
      |> load_page(%{})}
   end
 
-  def handle_async(:plugin_install, {:ok, {:error, reason}}, socket),
-    do: {:noreply, assign(socket, installing: nil, error: error_message(reason))}
+  def handle_async(:plugin_install, {:ok, {:error, reason}}, socket) do
+    {:noreply,
+     socket
+     |> assign(installing: nil, error: error_message(reason))
+     |> load_page(%{}, preserve_error?: true)}
+  end
 
   def handle_async(:plugin_install, {:exit, _reason}, socket),
     do:
@@ -193,10 +199,13 @@ defmodule Sigma.Web.PluginsSettingsComponent do
          error: "Installation result is unconfirmed. Refresh to check the saved installation."
        )}
 
-  defp load_page(socket, request) do
-    socket
-    |> assign(initialized: true, loading: true, error: nil)
-    |> start_async(:plugin_requests, fn ->
+  defp load_page(socket, request, opts \\ []) do
+    socket =
+      if Keyword.get(opts, :preserve_error?, false),
+        do: assign(socket, initialized: true, loading: true),
+        else: assign(socket, initialized: true, loading: true, error: nil)
+
+    start_async(socket, :plugin_requests, fn ->
       with {:ok, host} <- PluginInstallations.configured(),
            {:ok, page} <- PluginInstallations.list(host, request),
            do: {:ok, host, page}

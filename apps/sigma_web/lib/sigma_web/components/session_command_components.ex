@@ -210,7 +210,7 @@ defmodule Sigma.Web.SessionCommandComponents do
             </div>
             <dl class="grid grid-cols-[8rem_minmax(0,1fr)] gap-y-2">
               <dt class="text-on-surface-variant">Active plugins</dt>
-              <dd>{@plugin_count}</dd>
+              <dd>{@plugin_count || "Unknown"}</dd>
               <dt class="text-on-surface-variant">Subagents</dt>
               <dd>
                 <%= if @subagents_available do %>

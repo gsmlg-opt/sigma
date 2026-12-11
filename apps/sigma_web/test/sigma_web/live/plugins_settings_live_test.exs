@@ -1052,6 +1052,64 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
              installations(c)
   end
 
+  test "stale Settings tab rejects install after another tab disables the last marketplace with zero downloads and still shows history",
+       c do
+    configure!(c)
+    [req1, req2] = requests!(c, 2)
+
+    # Complete req1 while marketplace is enabled
+    assert {:ok, host} = PluginInstallations.configured()
+    assert {:ok, _} = PluginInstallations.install(host, req1["id"], :settings)
+
+    # Tab 1 opens Settings and loads req2 while marketplace is still enabled
+    {:ok, tab1, _} = live(c.conn, "/settings/plugins")
+    settle_async(tab1)
+    req2_btn = "#plugin-install-" <> Base.url_encode64(req2["id"], padding: false)
+    assert has_element?(tab1, req2_btn)
+
+    downloads_before =
+      c.log
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.count(&String.contains?(&1, "/artifacts/"))
+
+    {:ok, tab2, _} = live(c.conn, "/settings/plugins")
+    settle_async(tab2)
+    [source] = grid_rows(tab2, "plugin-marketplaces-grid")
+
+    # Model the first tab's confirmation waiting behind another installation.
+    :sys.suspend(host.writer)
+
+    try do
+      tab1 |> element(req2_btn) |> render_click()
+
+      tab2
+      |> with_target(to_string(source["target"]))
+      |> render_click("toggle_marketplace", %{"id" => source["id"]})
+
+      assert ConfigManager.enabled_plugin_marketplaces(ConfigManager.get_plugin_config()) == []
+    after
+      :sys.resume(host.writer)
+    end
+
+    html = settle_async(tab1)
+
+    downloads_after =
+      c.log
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.count(&String.contains?(&1, "/artifacts/"))
+
+    assert downloads_after == downloads_before
+    assert has_element?(tab1, "#plugins-error", "no longer configured or enabled")
+
+    # Even with 0 enabled marketplaces, Settings still shows completed req1 and disabled-source req2!
+    assert has_element?(tab1, "#plugins-unconfigured")
+    assert html =~ "Installed"
+    assert html =~ "Marketplace removed or disabled"
+    assert has_element?(tab1, "#plugin-page-position", "of 2")
+  end
+
   defp requests!(c, count) do
     requests =
       Enum.map(1..count, fn index ->

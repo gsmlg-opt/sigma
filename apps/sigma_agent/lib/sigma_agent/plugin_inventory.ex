@@ -39,6 +39,34 @@ defmodule Sigma.Agent.PluginInventory do
     |> Base.url_encode64(padding: false)
   end
 
+  @doc "Returns distinct currently active (installed and enabled) plugin identities."
+  def active_plugins do
+    {packages, _diagnostics} = load_packages()
+
+    packages
+    |> Enum.uniq_by(fn pkg ->
+      {pkg.record["registry_url"], pkg.record["plugin_id"]}
+    end)
+    |> Enum.map(fn pkg ->
+      %{
+        plugin_id: pkg.record["plugin_id"],
+        plugin_name: pkg.plugin_name,
+        registry_url: pkg.record["registry_url"],
+        release_id: pkg.record["release_id"]
+      }
+    end)
+  end
+
+  @doc "Returns the number of distinct currently active plugins (not skills)."
+  def active_plugin_count, do: length(active_plugins())
+
+  def active_plugin_count(config) do
+    case PluginResources.enabled_installations(config) do
+      {:ok, records} -> length(records)
+      {:error, _} -> nil
+    end
+  end
+
   @doc "Returns all valid skills provided by currently enabled installed plugins."
   def skills do
     {packages, package_diagnostics} = load_packages()

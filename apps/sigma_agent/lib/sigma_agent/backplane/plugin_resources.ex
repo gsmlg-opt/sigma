@@ -42,38 +42,67 @@ defmodule Sigma.Agent.Backplane.PluginResources do
   def open(nil), do: {:ok, nil}
 
   def open(:configured) do
-    open(apply(ConfigManager, :get_plugin_config, []) || %{})
+    config = apply(ConfigManager, :get_plugin_config, []) || %{}
+    open_enabled(config, true)
   end
 
-  def open(config) when is_map(config) do
+  def open(config) when is_map(config), do: open_enabled(config, false)
+
+  def open(_config),
+    do: error(:validation, "plugin configuration must be a map, :configured, or nil")
+
+  defp open_enabled(config, configured?) do
     sources = apply(ConfigManager, :enabled_plugin_marketplaces, [config])
 
     if sources == [] do
       {:ok, nil}
     else
-      root =
-        (config["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins"))
-        |> Path.expand()
-
-      entries = Enum.map(sources, &build_source/1)
-      first = hd(entries)
-
-      with {:ok, writer} <- writer(root) do
-        {:ok,
-         %{
-           root: root,
-           writer: writer,
-           sources: entries,
-           client: first.client,
-           registry_url: first.registry_url,
-           single_source?: false
-         }}
-      end
+      open_store_with_sources(config, sources, configured?)
     end
   end
 
-  def open(_config),
-    do: error(:validation, "plugin configuration must be a map, :configured, or nil")
+  @doc """
+  Opens the plugin request/installation store independently of whether any
+  marketplace is currently enabled, so historical installations and disabled-source
+  requests remain readable.
+  """
+  def open_store(:configured) do
+    config = apply(ConfigManager, :get_plugin_config, []) || %{}
+    sources = apply(ConfigManager, :enabled_plugin_marketplaces, [config])
+    open_store_with_sources(config, sources, true)
+  end
+
+  def open_store(config) when is_map(config) do
+    sources = apply(ConfigManager, :enabled_plugin_marketplaces, [config])
+    open_store_with_sources(config, sources, false)
+  end
+
+  def open_store(nil), do: {:ok, nil}
+
+  def open_store(_config),
+    do: error(:validation, "plugin configuration must be a map or :configured")
+
+  defp open_store_with_sources(config, sources, configured?) do
+    root =
+      (config["requestsRoot"] || Path.join(apply(ConfigManager, :agent_dir, []), "plugins"))
+      |> Path.expand()
+
+    entries = Enum.map(sources, &build_source/1)
+    first = List.first(entries)
+
+    with {:ok, writer} <- writer(root) do
+      {:ok,
+       %{
+         root: root,
+         writer: writer,
+         sources: entries,
+         client: first && first.client,
+         registry_url: first && first.registry_url,
+         single_source?: false,
+         configured?: configured?
+       }}
+    end
+  end
 
   @doc "Opens a single normalized marketplace entry without merging other configured sources."
   def open_source(%{"registryUrl" => url} = source) when is_binary(url) and url != "" do
@@ -539,26 +568,38 @@ defmodule Sigma.Agent.Backplane.PluginResources do
   defp non_empty_string(value) when is_binary(value) and value != "", do: value
   defp non_empty_string(_), do: nil
 
-  defp host_sources(%{sources: sources}) when is_list(sources) and sources != [], do: sources
+  defp host_sources(%{sources: sources}) when is_list(sources), do: sources
 
-  defp host_sources(%{client: client, registry_url: registry_url}) do
+  defp host_sources(%{client: client, registry_url: registry_url}) when not is_nil(client) do
     [%{registry_url: registry_url, name: nil, builtin: false, client: client, source: %{}}]
   end
 
+  defp host_sources(_), do: []
+
   @doc "Installs a saved request through the configured host, independently of a native tool call."
   def install(host, request_id, confirmation_source \\ nil) do
-    sources_by_url =
-      host
-      |> host_sources()
-      |> Map.new(&{&1.registry_url, &1.client})
-
     GenServer.call(
       host.writer,
-      {:install, sources_by_url, request_id, confirmation_source},
+      {:install, host, request_id, confirmation_source},
       :infinity
     )
   catch
     :exit, cause -> error(:unknown_outcome, "plugin installation did not acknowledge", cause)
+  end
+
+  defp current_sources_by_url(%{configured?: true}) do
+    config = apply(ConfigManager, :get_plugin_config, []) || %{}
+
+    config
+    |> then(&apply(ConfigManager, :enabled_plugin_marketplaces, [&1]))
+    |> Enum.map(&build_source/1)
+    |> Map.new(&{&1.registry_url, &1.client})
+  end
+
+  defp current_sources_by_url(host) do
+    host
+    |> host_sources()
+    |> Map.new(&{&1.registry_url, &1.client})
   end
 
   @doc "Pins the newest installed release per plugin in the configured registry without effects."
@@ -735,7 +776,7 @@ defmodule Sigma.Agent.Backplane.PluginResources do
     {:reply, result, state}
   end
 
-  def handle_call({:install, sources_by_url, request_id, source}, _from, state) do
+  def handle_call({:install, host, request_id, source}, _from, state) do
     result =
       with true <- source in [nil, :settings, :protocol],
            {:ok, requests} <- load(state.path) do
@@ -746,7 +787,7 @@ defmodule Sigma.Agent.Backplane.PluginResources do
           request ->
             req_url = apply(ConfigManager, :normalize_marketplace_url, [request["registry_url"]])
 
-            case Map.fetch(sources_by_url, req_url) do
+            case Map.fetch(current_sources_by_url(host), req_url) do
               {:ok, client} ->
                 install_request(state, client, request, source)
 
@@ -758,16 +799,18 @@ defmodule Sigma.Agent.Backplane.PluginResources do
                            &(&1["request_id"] == request["id"] and &1["status"] == "installed")
                          ) do
                       nil ->
-                        {:error,
-                         Error.new(
-                           :validation,
-                           "plugin request marketplace is unavailable or disabled",
-                           details: %{
-                             reason: :marketplace_unavailable,
-                             registry_url: req_url,
-                             request_id: request["id"]
-                           }
-                         )}
+                        err =
+                          Error.new(
+                            :validation,
+                            "plugin request marketplace is unavailable or disabled",
+                            details: %{
+                              reason: :marketplace_unavailable,
+                              registry_url: req_url,
+                              request_id: request["id"]
+                            }
+                          )
+
+                        settle_unavailable_source(state, request, source, {:error, err})
 
                       installed ->
                         {:ok, installed}
@@ -888,6 +931,15 @@ defmodule Sigma.Agent.Backplane.PluginResources do
             100 -> await_installation(host, request, operation)
           end
 
+        %{result: {:error, %Error{details: %{reason: :marketplace_unavailable}} = err}} ->
+          if is_pid(get_in(operation, [:backend_context, :runtime])) do
+            with {:ok, _host} <- host(operation) do
+              {:ok, pre_request_rejection_payload(err)}
+            end
+          else
+            {:error, err}
+          end
+
         %{result: {:error, %Error{}} = failure} ->
           failure
 
@@ -907,6 +959,18 @@ defmodule Sigma.Agent.Backplane.PluginResources do
               }}}
           end
       end
+    end
+  end
+
+  defp settle_unavailable_source(state, request, source, failure) do
+    if source in [:settings, :protocol] and is_binary(request["plugin_request_id"]) do
+      case completion(state, request) do
+        {:ok, nil} -> {:host_outcome, failure, request, source}
+        {:ok, %{result: saved_result}} -> saved_result
+        {:error, _} = err -> err
+      end
+    else
+      failure
     end
   end
 

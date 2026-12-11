@@ -66,6 +66,9 @@ defmodule Sigma.Agent.Backplane.CodexResources do
   def plugin_tools(resources, binding),
     do: GenServer.call(resources, {:plugin_tools, binding}, :infinity)
 
+  def bound_plugin_count(resources, binding),
+    do: GenServer.call(resources, {:bound_plugin_count, binding})
+
   @impl true
   def init(opts) do
     workspace = Keyword.fetch!(opts, :workspace)
@@ -141,6 +144,12 @@ defmodule Sigma.Agent.Backplane.CodexResources do
 
   @impl true
   def handle_call(:session, _from, state), do: {:reply, state.session, state}
+
+  def handle_call({:bound_plugin_count, binding}, _from, %{binding: binding, closed: nil} = state)
+      when is_map(binding),
+      do: {:reply, length(state.plugin_installations), state}
+
+  def handle_call({:bound_plugin_count, _binding}, _from, state), do: {:reply, nil, state}
 
   def handle_call(:retirement_context, _from, state) do
     {:reply,

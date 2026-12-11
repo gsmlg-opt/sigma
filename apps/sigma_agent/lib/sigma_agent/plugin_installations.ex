@@ -15,7 +15,7 @@ defmodule Sigma.Agent.PluginInstallations do
   @public_fields ~w(requestId registryUrl pluginId releaseId artifactDigest contentDigest status startedAt installedAt)
 
   def configured do
-    PluginResources.open(:configured)
+    PluginResources.open_store(:configured)
   end
 
   def marketplace(source) do
@@ -125,10 +125,12 @@ defmodule Sigma.Agent.PluginInstallations do
       page = Enum.slice(items, offset, Map.get(options, "limit", 20))
       next = offset + length(page)
 
+      configured? = not is_nil(host) and host.sources != []
+
       {:ok,
        %{
-         "configured" => not is_nil(host),
-         "registryUrl" => if(host, do: host.registry_url),
+         "configured" => configured?,
+         "registryUrl" => if(configured?, do: host.registry_url),
          "marketplaces" => if(host, do: Enum.map(host.sources, & &1.registry_url), else: []),
          "revision" => revision,
          "offset" => offset,

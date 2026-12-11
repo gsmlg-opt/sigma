@@ -437,6 +437,112 @@ defmodule Sigma.Agent.MultiMarketplacePluginsTest do
     assert Enum.any?(saved_requests!(c), &(&1["id"] == request_a["id"]))
   end
 
+  test "stale configured host re-checks disabled marketplace at install boundary, makes zero downloads, unblocks waiting tool call, and retains history after disabling last marketplace",
+       c do
+    assert :ok = ConfigManager.add_plugin_marketplace(c.url_a, "")
+
+    # First complete one installation so we have both a completed record and a pending request
+    agent = start_agent!(c, "stale-host-session")
+    root = prompt!(agent, "stale-host-session")
+    assert Sigma.Agent.active_plugin_count(agent) == 0
+    qualified_a = PluginResources.encode_tool_id(c.url_a, "shared-plugin", "rel-a-1")
+
+    send_call(root, @request, %{
+      "tool_type" => "plugin",
+      "action_type" => "install",
+      "tool_id" => qualified_a,
+      "suggest_reason" => "Install before disable"
+    })
+
+    assert eventually(fn -> File.exists?(c.requests_path) end)
+    [req1] = saved_requests!(c)
+    assert {:ok, host1} = PluginInstallations.configured()
+
+    assert {:ok, %{"status" => "installed"}} =
+             PluginInstallations.install(host1, req1["id"], :settings)
+
+    root = provider!("stale-host-session")
+    assert result_data!(root, @request)["status"] == "completed"
+    assert Sigma.Agent.active_plugin_count(agent) == 0
+    finish!(root, agent, "stale-host-session")
+    root = prompt!(agent, "stale-host-session")
+    assert Sigma.Agent.active_plugin_count(agent) == 1
+
+    # Now issue a SECOND request that stays waiting in native request_plugin_install
+    send_call(root, @request, %{
+      "tool_type" => "plugin",
+      "action_type" => "install",
+      "tool_id" => qualified_a,
+      "suggest_reason" => "Waiting when marketplace disabled"
+    })
+
+    assert eventually(fn -> length(saved_requests!(c)) == 2 end)
+    req2 = List.last(saved_requests!(c))
+
+    # Capture a STALE host BEFORE another tab disables the last marketplace
+    assert {:ok, stale_host} = PluginInstallations.configured()
+    assert stale_host.sources != []
+
+    downloads_before =
+      c.log_file
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.count(&String.contains?(&1, "/artifacts/"))
+
+    # Hold the writer until the confirmation has queued, then change the source.
+    :sys.suspend(stale_host.writer)
+
+    install =
+      try do
+        task =
+          Task.async(fn -> PluginInstallations.install(stale_host, req2["id"], :settings) end)
+
+        assert eventually(fn ->
+                 {:messages, queued} = Process.info(stale_host.writer, :messages)
+                 Enum.any?(queued, &match?({:"$gen_call", _, {:install, _, _, :settings}}, &1))
+               end)
+
+        assert :ok = ConfigManager.set_plugin_marketplace_enabled(c.url_a, false)
+        task
+      after
+        :sys.resume(stale_host.writer)
+      end
+
+    assert {:error, %{class: :validation, details: %{reason: :marketplace_unavailable}}} =
+             Task.await(install)
+
+    assert Sigma.Agent.active_plugin_count(agent) == 1
+
+    downloads_after =
+      c.log_file
+      |> File.read!()
+      |> String.split("\n", trim: true)
+      |> Enum.count(&String.contains?(&1, "/artifacts/"))
+
+    assert downloads_after == downloads_before
+
+    # The waiting native tool call MUST receive an explicit rejection result (unblocks immediately without cancelling the turn)
+    root = provider!("stale-host-session")
+    tool_data = result_data!(root, @request)
+    assert tool_data["host"]["status"] == "rejected"
+    assert tool_data["host"]["is_error"] == true
+    assert tool_data["host"]["error"]["details"]["reason"] == "marketplace_unavailable"
+    finish!(root, agent, "stale-host-session")
+
+    # Even with ZERO enabled marketplaces, history queries still read the request store!
+    assert {:ok, zero_host} = PluginInstallations.configured()
+    assert {:ok, page} = PluginInstallations.list(zero_host)
+    assert {:ok, session_store} = Sigma.Agent.plugin_installation_host(agent)
+    assert {:ok, ^page} = PluginInstallations.list(session_store)
+    assert page["configured"] == false
+    assert page["marketplaces"] == []
+    assert page["total"] == 2
+    assert Enum.find(page["items"], &(&1["requestId"] == req1["id"]))["status"] == "installed"
+    pending_item = Enum.find(page["items"], &(&1["requestId"] == req2["id"]))
+    assert pending_item["status"] == "requested"
+    assert pending_item["sourceAvailable"] == false
+  end
+
   defp start_agent!(c, session_id, extra \\ []) do
     path = Path.join(c.dir, session_id <> ".jsonl")
     assert {:ok, snapshot} = Log.snapshot(path)

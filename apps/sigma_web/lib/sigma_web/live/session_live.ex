@@ -4650,9 +4650,9 @@ defmodule Sigma.Web.SessionLive do
   defp open_status_drawer(socket) do
     plugin_count =
       try do
-        length(PluginInventory.skills().skills)
-      rescue
-        _ -> 0
+        if agent = socket.assigns[:agent], do: Sigma.Agent.active_plugin_count(agent), else: 0
+      catch
+        :exit, _ -> nil
       end
 
     wt_lifecycle = load_worktree_lifecycle(socket)
