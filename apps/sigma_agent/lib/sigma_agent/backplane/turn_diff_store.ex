@@ -95,11 +95,13 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
   defp enrich_persisted_turn(stored, calls, tool_results_map) do
     confirmed_ids = MapSet.new(stored["confirmed_patch_calls"] || [])
     failed_ids = MapSet.new(stored["failed_patch_calls"] || [])
+    unknown_ids = MapSet.new(stored["unconfirmed_patch_calls"] || [])
 
     {extra_failed, unconfirmed} =
       Enum.reduce(calls, {[], []}, fn call, {f_acc, u_acc} ->
         cond do
-          MapSet.member?(confirmed_ids, call.id) or MapSet.member?(failed_ids, call.id) ->
+          MapSet.member?(confirmed_ids, call.id) or MapSet.member?(failed_ids, call.id) or
+              MapSet.member?(unknown_ids, call.id) ->
             {f_acc, u_acc}
 
           true ->
@@ -116,7 +118,10 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
       "failed_patch_calls",
       Enum.uniq((stored["failed_patch_calls"] || []) ++ Enum.reverse(extra_failed))
     )
-    |> Map.put("unconfirmed_patch_calls", Enum.reverse(unconfirmed))
+    |> Map.put(
+      "unconfirmed_patch_calls",
+      Enum.uniq((stored["unconfirmed_patch_calls"] || []) ++ Enum.reverse(unconfirmed))
+    )
   end
 
   defp project_legacy_turn(_turn_id, [], _tool_results_map), do: nil

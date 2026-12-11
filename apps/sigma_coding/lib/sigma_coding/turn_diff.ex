@@ -15,14 +15,15 @@ defmodule Sigma.Coding.TurnDiff do
   @max_diff_lines 4_000
   @max_patch_bytes 128_000
 
-  @type content :: binary() | :absent
+  @type content :: binary() | :absent | :unavailable
 
   @type transition :: %{
-          kind: :add | :update | :delete | :move,
-          path: String.t(),
-          destination: String.t() | nil,
-          before_bytes: content(),
-          after_bytes: content()
+          required(:kind) => :add | :update | :delete | :move,
+          required(:path) => String.t(),
+          required(:destination) => String.t() | nil,
+          required(:before_bytes) => content(),
+          required(:after_bytes) => content(),
+          optional(:content_unavailable_reason) => String.t() | nil
         }
 
   @type t :: %{
@@ -30,7 +31,8 @@ defmodule Sigma.Coding.TurnDiff do
           cwd: String.t(),
           files: %{optional(String.t()) => map()},
           confirmed_calls: [String.t()],
-          failed_calls: [String.t()]
+          failed_calls: [String.t()],
+          unconfirmed_calls: [String.t()]
         }
 
   @spec new(String.t(), String.t()) :: t()
@@ -40,7 +42,8 @@ defmodule Sigma.Coding.TurnDiff do
       cwd: Path.expand(cwd),
       files: %{},
       confirmed_calls: [],
-      failed_calls: []
+      failed_calls: [],
+      unconfirmed_calls: []
     }
   end
 
@@ -55,13 +58,14 @@ defmodule Sigma.Coding.TurnDiff do
     %{state | files: files, confirmed_calls: confirmed}
   end
 
-  @doc """
-  Records a failed `apply_patch` call without attributing any file mutation.
-  """
-  @spec record_failed(t(), String.t()) :: t()
-  def record_failed(state, call_id) when is_map(state) and is_binary(call_id) do
-    %{state | failed_calls: append_unique(state.failed_calls, call_id)}
+  @doc "Records a failed or uncertain call and any files the backend confirmed before failure."
+  def record_failure(state, call_id, transitions, outcome) when outcome in [:failed, :unknown] do
+    files = Enum.reduce(transitions, state.files, &apply_transition/2)
+    field = if outcome == :unknown, do: :unconfirmed_calls, else: :failed_calls
+    state |> Map.put(:files, files) |> Map.update!(field, &append_unique(&1, call_id))
   end
+
+  def record_failed(state, call_id), do: record_failure(state, call_id, [], :failed)
 
   @doc """
   Produces a durable, JSON-serializable snapshot of this turn's confirmed net diff.
@@ -75,8 +79,7 @@ defmodule Sigma.Coding.TurnDiff do
       |> Enum.reject(&is_nil/1)
       |> Enum.sort_by(& &1["path"])
 
-    total_add = Enum.reduce(file_entries, 0, &(&2 + &1["additions"]))
-    total_del = Enum.reduce(file_entries, 0, &(&2 + &1["deletions"]))
+    counts_known? = Enum.all?(file_entries, &is_integer(&1["additions"]))
 
     %{
       "turn_id" => state.turn_id,
@@ -84,11 +87,13 @@ defmodule Sigma.Coding.TurnDiff do
       "recorded_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
       "evidence" => "confirmed_apply_patch",
       "files" => file_entries,
-      "total_additions" => total_add,
-      "total_deletions" => total_del,
+      "total_additions" =>
+        if(counts_known?, do: Enum.reduce(file_entries, 0, &(&1["additions"] + &2))),
+      "total_deletions" =>
+        if(counts_known?, do: Enum.reduce(file_entries, 0, &(&1["deletions"] + &2))),
       "confirmed_patch_calls" => state.confirmed_calls,
       "failed_patch_calls" => state.failed_calls,
-      "unconfirmed_patch_calls" => []
+      "unconfirmed_patch_calls" => state.unconfirmed_calls
     }
   end
 
@@ -96,6 +101,32 @@ defmodule Sigma.Coding.TurnDiff do
 
   defp apply_transition(%{path: path, destination: dest} = tr, files) do
     target_path = if is_binary(dest) and dest != "" and dest != path, do: dest, else: path
+
+    if target_path != path and Map.has_key?(files, target_path) do
+      # The destination already has this turn's own history. Keep both paths:
+      # the source was removed and the destination's contents were replaced.
+      removal = %{tr | kind: :delete, destination: nil, after_bytes: :absent}
+
+      replacement =
+        Map.merge(tr, %{
+          kind: :update,
+          path: target_path,
+          destination: nil,
+          before_bytes: :unavailable,
+          content_unavailable_reason: "destination_preimage_unavailable"
+        })
+
+      files = apply_file_transition(removal, path, files)
+      files = apply_file_transition(replacement, target_path, files)
+      Map.update!(files, target_path, &Map.put(&1, :moved_from, path))
+    else
+      apply_file_transition(tr, target_path, files)
+    end
+  end
+
+  defp apply_file_transition(%{path: path} = tr, target_path, files) do
+    reason = Map.get(tr, :content_unavailable_reason)
+    kind = Map.get(tr, :kind, :update)
 
     {existing, files} = Map.pop(files, path)
 
@@ -105,22 +136,31 @@ defmodule Sigma.Coding.TurnDiff do
           %{
             origin_path: path,
             current_path: target_path,
-            origin_existed: tr.before_bytes != :absent,
+            origin_kind: kind,
+            last_kind: kind,
             segments: [
               %{
                 old_path: path,
                 new_path: target_path,
                 before_bytes: tr.before_bytes,
-                after_bytes: tr.after_bytes
+                after_bytes: tr.after_bytes,
+                content_unavailable_reason: reason
               }
             ]
           }
 
         entry ->
           segments =
-            fold_segment(entry.segments, path, target_path, tr.before_bytes, tr.after_bytes)
+            fold_segment(
+              entry.segments,
+              path,
+              target_path,
+              tr.before_bytes,
+              tr.after_bytes,
+              reason
+            )
 
-          %{entry | current_path: target_path, segments: segments}
+          %{entry | current_path: target_path, last_kind: kind, segments: segments}
       end
 
     if noop_entry?(updated) do
@@ -130,41 +170,41 @@ defmodule Sigma.Coding.TurnDiff do
     end
   end
 
-  defp fold_segment([last | rest], old_path, new_path, before_bytes, after_bytes) do
-    if last.after_bytes == before_bytes do
-      [%{last | new_path: new_path, after_bytes: after_bytes} | rest]
+  defp fold_segment([last | rest], old_path, new_path, before, after_write, reason) do
+    if before != :unavailable and last.after_bytes == before do
+      [
+        %{
+          last
+          | new_path: new_path,
+            after_bytes: after_write,
+            content_unavailable_reason: last.content_unavailable_reason || reason
+        }
+        | rest
+      ]
     else
-      # Interleaved external/other-session modification detected:
-      # record a separate contiguous segment so foreign edits are never attributed to this turn.
       [
         %{
           old_path: old_path,
           new_path: new_path,
-          before_bytes: before_bytes,
-          after_bytes: after_bytes
+          before_bytes: before,
+          after_bytes: after_write,
+          content_unavailable_reason: reason
         },
-        last
-        | rest
+        last | rest
       ]
     end
   end
 
-  defp fold_segment([], old_path, new_path, before_bytes, after_bytes) do
-    [
-      %{
-        old_path: old_path,
-        new_path: new_path,
-        before_bytes: before_bytes,
-        after_bytes: after_bytes
-      }
-    ]
+  defp noop_entry?(%{origin_kind: :add, last_kind: :delete, segments: segments}) do
+    List.last(segments).before_bytes == :absent and hd(segments).after_bytes == :absent
   end
 
   defp noop_entry?(%{
          origin_path: origin_path,
          current_path: current_path,
          segments: [%{before_bytes: b, after_bytes: a}]
-       }) do
+       })
+       when b != :unavailable and a != :unavailable do
     cond do
       b == :absent and a == :absent -> true
       origin_path == current_path and b == a -> true
@@ -184,39 +224,97 @@ defmodule Sigma.Coding.TurnDiff do
 
     action =
       cond do
-        first.before_bytes == :absent and last.after_bytes != :absent -> "add"
-        first.before_bytes != :absent and last.after_bytes == :absent -> "delete"
-        renamed? -> "rename"
-        true -> "update"
+        Map.has_key?(entry, :moved_from) and entry.last_kind != :delete ->
+          "rename"
+
+        first.before_bytes == :absent and last.after_bytes != :absent ->
+          "add"
+
+        last.after_bytes == :absent and first.before_bytes != :absent ->
+          "delete"
+
+        first.before_bytes == :unavailable and entry.origin_kind == :add and
+          entry.last_kind != :delete and not renamed? ->
+          "add"
+
+        entry.last_kind == :delete ->
+          "delete"
+
+        renamed? ->
+          "rename"
+
+        true ->
+          "update"
       end
 
-    {patch_parts, total_adds, total_dels, truncated?} =
-      Enum.reduce(segments, {[], 0, 0, false}, fn seg, {parts, adds, dels, trunc} ->
-        {patch, a, d, t} =
-          build_unified_diff(seg.old_path, seg.new_path, seg.before_bytes, seg.after_bytes)
-
-        {[patch | parts], adds + a, dels + d, trunc or t}
+    content_unavailable? =
+      Enum.any?(segments, fn seg ->
+        seg.before_bytes == :unavailable or seg.after_bytes == :unavailable
       end)
 
-    full_patch = patch_parts |> Enum.reverse() |> Enum.reject(&(&1 == "")) |> Enum.join("\n")
+    interleaved? =
+      segments
+      |> Enum.chunk_every(2, 1, :discard)
+      |> Enum.any?(fn [a, b] ->
+        a.after_bytes != :unavailable and b.before_bytes != :unavailable and
+          a.after_bytes != b.before_bytes
+      end)
 
-    {full_patch, truncated?} =
-      if byte_size(full_patch) > @max_patch_bytes do
-        {binary_part(full_patch, 0, @max_patch_bytes), true}
-      else
-        {full_patch, truncated?}
-      end
+    if content_unavailable? do
+      reason =
+        Enum.find_value(segments, "content_unavailable", fn seg ->
+          Map.get(seg, :content_unavailable_reason)
+        end)
 
-    %{
-      "path" => entry.current_path,
-      "old_path" => if(renamed?, do: entry.origin_path, else: nil),
-      "action" => action,
-      "additions" => total_adds,
-      "deletions" => total_dels,
-      "interleaved" => length(segments) > 1,
-      "truncated" => truncated?,
-      "patch" => full_patch
-    }
+      %{
+        "path" => entry.current_path,
+        "old_path" => if(renamed?, do: entry.origin_path, else: Map.get(entry, :moved_from)),
+        "action" => action,
+        "additions" => nil,
+        "deletions" => nil,
+        "interleaved" => interleaved?,
+        "truncated" => false,
+        "content_status" => "unavailable",
+        "content_unavailable" => true,
+        "content_unavailable_reason" => reason,
+        "patch" => nil
+      }
+    else
+      {patch_parts, total_adds, total_dels, truncated?} =
+        Enum.reduce(segments, {[], 0, 0, false}, fn seg, {parts, adds, dels, trunc} ->
+          {patch, a, d, t} =
+            build_unified_diff(seg.old_path, seg.new_path, seg.before_bytes, seg.after_bytes)
+
+          {[patch | parts], adds + a, dels + d, trunc or t}
+        end)
+
+      full_patch = patch_parts |> Enum.reverse() |> Enum.reject(&(&1 == "")) |> Enum.join("\n")
+
+      {full_patch, truncated?} =
+        if byte_size(full_patch) > @max_patch_bytes do
+          prefix = binary_part(full_patch, 0, @max_patch_bytes)
+
+          case :unicode.characters_to_binary(prefix) do
+            {:incomplete, valid, _} -> {valid, true}
+            valid when is_binary(valid) -> {valid, true}
+          end
+        else
+          {full_patch, truncated?}
+        end
+
+      %{
+        "path" => entry.current_path,
+        "old_path" => if(renamed?, do: entry.origin_path, else: Map.get(entry, :moved_from)),
+        "action" => action,
+        "additions" => total_adds,
+        "deletions" => total_dels,
+        "interleaved" => interleaved?,
+        "truncated" => truncated?,
+        "content_status" => "available",
+        "content_unavailable" => false,
+        "patch" => full_patch
+      }
+    end
   end
 
   @doc false

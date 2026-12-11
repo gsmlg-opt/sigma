@@ -257,11 +257,11 @@ defmodule Sigma.Web.SessionDiffComponents do
                 </div>
 
                 <div :if={(@selected_turn["failed_patch_calls"] || []) != []} id="diff-turn-failed-notice" class="mt-3 rounded-lg border border-error/30 bg-error/10 p-2.5 text-xs text-error">
-                  {length(@selected_turn["failed_patch_calls"])} failed <code class="font-mono">apply_patch</code> call(s) in this turn were excluded from confirmed file changes.
+                  {length(@selected_turn["failed_patch_calls"])} <code class="font-mono">apply_patch</code> call(s) failed. Any files committed before the failure are shown.
                 </div>
 
                 <div :if={(@selected_turn["unconfirmed_patch_calls"] || []) != []} id="diff-turn-unknown-notice" class="mt-3 rounded-lg border border-warning/30 bg-warning/10 p-2.5 text-xs text-warning">
-                  {length(@selected_turn["unconfirmed_patch_calls"])} <code class="font-mono">apply_patch</code> call(s) have unknown/unconfirmed outcome and are not attributed as applied changes.
+                  {length(@selected_turn["unconfirmed_patch_calls"])} <code class="font-mono">apply_patch</code> call(s) have an unknown outcome. Only confirmed file operations are shown.
                 </div>
 
                 <p :if={(@selected_turn["files"] || []) == []} id="diff-turn-net-zero" class="mt-4 text-xs text-on-surface-variant">
@@ -284,9 +284,16 @@ defmodule Sigma.Web.SessionDiffComponents do
                     </div>
                     <div class="flex items-center gap-2 font-mono text-[11px]">
                       <span :if={file["interleaved"]} class="text-warning">interleaved</span>
+                      <span :if={file["content_unavailable"]} class="text-on-surface-variant">content unavailable</span>
                       <span :if={is_integer(file["additions"])} class="sigma-diff-stat-add">+{file["additions"]}</span>
                       <span :if={is_integer(file["deletions"])} class="sigma-diff-stat-del">-{file["deletions"]}</span>
                     </div>
+                  </div>
+                  <div
+                    :if={file["content_unavailable"]}
+                    class="bg-surface-container px-3 py-2 text-xs text-on-surface-variant"
+                  >
+                    Content diff unavailable ({file["content_unavailable_reason"] || "content unavailable"}).
                   </div>
                   <div :if={is_binary(file["patch"]) and file["patch"] != ""} class="sigma-diff-code font-mono text-xs">
                     <% {parsed_lines, _, _} = Sigma.Coding.GitWorkspace.parse_unified_diff(file["patch"]) %>

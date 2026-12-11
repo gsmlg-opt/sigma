@@ -130,4 +130,81 @@ defmodule Sigma.Coding.TurnDiffTest do
     refute shared["patch"] =~ "+FOREIGN"
     refute shared["patch"] =~ "-FOREIGN"
   end
+
+  test "preserves known path, action, and unavailable status when before/after content exceeds limit or cannot be captured" do
+    diff =
+      TurnDiff.new("turn-large", "/repo")
+      |> TurnDiff.record_confirmed("c1", [
+        %{
+          kind: :update,
+          path: "huge.bin.txt",
+          destination: nil,
+          before_bytes: :unavailable,
+          after_bytes: :unavailable,
+          content_unavailable_reason: "exceeds_capture_limit"
+        },
+        %{
+          kind: :add,
+          path: "huge_new.txt",
+          destination: nil,
+          before_bytes: :absent,
+          after_bytes: :unavailable,
+          content_unavailable_reason: "exceeds_capture_limit"
+        },
+        %{
+          kind: :delete,
+          path: "huge_old.txt",
+          destination: nil,
+          before_bytes: :unavailable,
+          after_bytes: :absent,
+          content_unavailable_reason: "exceeds_capture_limit"
+        }
+      ])
+
+    snap = TurnDiff.snapshot(diff)
+
+    assert Enum.map(snap["files"], & &1["path"]) == [
+             "huge.bin.txt",
+             "huge_new.txt",
+             "huge_old.txt"
+           ]
+
+    updated = Enum.find(snap["files"], &(&1["path"] == "huge.bin.txt"))
+    assert updated["action"] == "update"
+    assert updated["content_status"] == "unavailable"
+    assert updated["content_unavailable"] == true
+    assert updated["content_unavailable_reason"] == "exceeds_capture_limit"
+    assert updated["patch"] == nil
+    assert updated["additions"] == nil
+    assert updated["deletions"] == nil
+
+    added = Enum.find(snap["files"], &(&1["path"] == "huge_new.txt"))
+    assert added["action"] == "add"
+    assert added["content_unavailable"] == true
+
+    deleted = Enum.find(snap["files"], &(&1["path"] == "huge_old.txt"))
+    assert deleted["action"] == "delete"
+    assert deleted["content_unavailable"] == true
+  end
+
+  test "missing intermediate images cannot prove a net revert" do
+    first = %{
+      kind: :update,
+      path: "file.txt",
+      destination: nil,
+      before_bytes: "small",
+      after_bytes: :unavailable
+    }
+
+    last = %{first | before_bytes: :unavailable, after_bytes: "small"}
+
+    snapshot =
+      TurnDiff.new("turn", "/repo")
+      |> TurnDiff.record_confirmed("one", [first])
+      |> TurnDiff.record_confirmed("two", [last])
+      |> TurnDiff.snapshot()
+
+    assert [%{"action" => "update", "content_status" => "unavailable", "interleaved" => false}] =
+             snapshot["files"]
+  end
 end

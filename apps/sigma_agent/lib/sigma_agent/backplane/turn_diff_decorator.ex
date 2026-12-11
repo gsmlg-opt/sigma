@@ -4,16 +4,20 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
   diffs into a turn-scoped `Sigma.Coding.TurnDiff` tracker and persists them durably
   via `Sigma.Agent.Backplane.TurnDiffStore`.
 
-  Installed before `ToolPostHooks.decorate/2` so it observes the raw native
-  `ApplyPatch.apply/2` settlement without modifying schemas, safety properties, or
-  tool return values. Failed or unconfirmed calls never attribute file changes.
+  Installed before `ToolPostHooks.decorate/2` so it observes raw `apply_patch`
+  settlement without modifying schemas, safety properties, or tool return values.
+  Per-file change evidence is produced directly by the execution backend
+  (`Sigma.Agent.Backplane.PatchExecutor`) during the exact read/write transition
+  rather than via racy pre/post disk reads, and oversized/unreadable files retain
+  their path, action, and `"unavailable"` content status.
   """
 
+  alias Backplane.AgentRuntime.Codex.{Backend, Session}
   alias Backplane.AgentRuntime.{Error, ToolRegistry}
-  alias Sigma.Agent.Backplane.TurnDiffStore
-  alias Sigma.Coding.{GitWorkspace, TurnDiff}
+  alias Sigma.Agent.Backplane.{PatchExecutor, TurnDiffStore}
+  alias Sigma.Coding.TurnDiff
 
-  @max_capture_bytes 2_000_000
+  require Logger
 
   @doc """
   Starts a turn-scoped tracker Agent process for `{turn_id, cwd, transcript_path}`.
@@ -94,74 +98,124 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
       | backend_context: Map.delete(operation.backend_context, :sigma_turn_diff)
     }
 
-    workspace = config.workspace
-    call_id = operation.tool_call_id
-    raw_patch = extract_raw_patch(operation.arguments)
-    pre_images = capture_pre_images(workspace, raw_patch)
+    {result, transitions} = execute_with_evidence(original, config)
 
-    result = config.backend.execute(original)
+    safe_update(config.tracker, fn state ->
+      diff =
+        case result do
+          {:ok, %{status: :applied}} ->
+            TurnDiff.record_confirmed(state.diff, operation.tool_call_id, transitions)
 
-    record_outcome(config.tracker, workspace, call_id, pre_images, result)
+          {:error, %Error{class: :unknown_outcome}} ->
+            TurnDiff.record_failure(state.diff, operation.tool_call_id, transitions, :unknown)
+
+          _ ->
+            TurnDiff.record_failure(state.diff, operation.tool_call_id, transitions, :failed)
+        end
+
+      snap = TurnDiff.snapshot(diff)
+
+      case TurnDiffStore.put_turn(state.transcript_path, snap) do
+        :ok ->
+          if is_function(state.on_update, 1), do: state.on_update.(snap)
+
+        {:error, reason} ->
+          Logger.warning("Could not save turn diff for #{snap["turn_id"]}: #{inspect(reason)}")
+      end
+
+      %{state | diff: diff}
+    end)
+
     result
   end
 
-  defp record_outcome(
-         tracker,
-         workspace,
-         call_id,
-         pre_images,
-         {:ok, %{status: :applied, files: files}}
+  defp execute_with_evidence(
+         %{backend_context: %{family: :local, context: %{workspace: workspace}}} = operation,
+         %{backend: Backend}
        )
-       when is_list(files) do
-    transitions =
-      Enum.map(files, fn file ->
-        kind = normalize_kind(file[:action] || file["action"] || file[:kind] || file["kind"])
-        raw_from = file[:from] || file["from"]
-        raw_path = to_string(file[:path] || file["path"] || "")
-        raw_dest = file[:destination] || file["destination"]
-
-        {src, dest} =
-          cond do
-            is_binary(raw_from) and raw_from != "" ->
-              {relativize(workspace, raw_from), relativize(workspace, raw_path)}
-
-            is_binary(raw_dest) and raw_dest != "" ->
-              {relativize(workspace, raw_path), relativize(workspace, raw_dest)}
-
-            true ->
-              {relativize(workspace, raw_path), nil}
-          end
-
-        target = if is_binary(dest) and dest != "", do: dest, else: src
-        before_bytes = Map.get(pre_images, src, :absent)
-        after_bytes = if kind == :delete, do: :absent, else: read_file_bounded(workspace, target)
-
-        %{
-          kind: kind,
-          path: src,
-          destination: if(is_binary(dest) and dest != "" and dest != src, do: dest, else: nil),
-          before_bytes: before_bytes,
-          after_bytes: after_bytes
-        }
-      end)
-
-    safe_update(tracker, fn state ->
-      diff = TurnDiff.record_confirmed(state.diff, call_id, transitions)
-      snap = TurnDiff.snapshot(diff)
-      _ = TurnDiffStore.put_turn(state.transcript_path, snap)
-      if is_function(state.on_update, 1), do: state.on_update.(snap)
-      %{state | diff: diff}
-    end)
+       when is_binary(workspace) do
+    with :ok <- validate_session_binding(operation),
+         {:ok, result, transitions} <-
+           PatchExecutor.apply_with_evidence(workspace, extract_raw_patch(operation.arguments)) do
+      {{:ok, result}, transitions}
+    else
+      {:error, error, transitions} -> {{:error, error}, transitions}
+      {:error, _} = failed -> {failed, []}
+    end
   end
 
-  defp record_outcome(tracker, _workspace, call_id, _pre_images, _other) do
-    safe_update(tracker, fn state ->
-      diff = TurnDiff.record_failed(state.diff, call_id)
-      snap = TurnDiff.snapshot(diff)
-      _ = TurnDiffStore.put_turn(state.transcript_path, snap)
-      if is_function(state.on_update, 1), do: state.on_update.(snap)
-      %{state | diff: diff}
-    end)
+  defp execute_with_evidence(original, config) do
+    result = config.backend.execute(original)
+
+    files =
+      case result do
+        {:ok, %{status: :applied, files: files}} when is_list(files) -> files
+        {:error, %Error{details: %{files: files}}} when is_list(files) -> files
+        _ -> []
+      end
+
+    {result, Enum.map(files, &evidence_from_backend_file(config.workspace, &1))}
+  end
+
+  defp validate_session_binding(%{backend_context: %{session_binding: binding}} = operation) do
+    case Session.validate(binding, operation) do
+      {:ok, _owner} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp validate_session_binding(_operation), do: :ok
+
+  defp evidence_from_backend_file(workspace, file) do
+    kind = normalize_kind(file[:action] || file["action"] || file[:kind] || file["kind"])
+    raw_from = file[:from] || file["from"]
+    raw_path = to_string(file[:path] || file["path"] || "")
+    raw_dest = file[:destination] || file["destination"]
+
+    {src, dest} =
+      cond do
+        is_binary(raw_from) and raw_from != "" ->
+          {relativize(workspace, raw_from), relativize(workspace, raw_path)}
+
+        is_binary(raw_dest) and raw_dest != "" ->
+          {relativize(workspace, raw_path), relativize(workspace, raw_dest)}
+
+        true ->
+          {relativize(workspace, raw_path), nil}
+      end
+
+    default_after = if kind == :delete, do: :absent, else: :unavailable
+
+    before_bytes =
+      fetch_evidence_bytes(file, :before_bytes, "before_bytes", :unavailable)
+
+    after_bytes =
+      fetch_evidence_bytes(file, :after_bytes, "after_bytes", default_after)
+
+    reason =
+      file[:content_unavailable_reason] ||
+        file["content_unavailable_reason"] ||
+        if(before_bytes == :unavailable or after_bytes == :unavailable,
+          do: "backend_content_unavailable",
+          else: nil
+        )
+
+    %{
+      kind: kind,
+      path: src,
+      destination: if(is_binary(dest) and dest != "" and dest != src, do: dest, else: nil),
+      before_bytes: before_bytes,
+      after_bytes: after_bytes,
+      content_unavailable_reason: reason
+    }
+  end
+
+  defp fetch_evidence_bytes(file, atom_key, string_key, default) do
+    cond do
+      Map.has_key?(file, atom_key) -> Map.get(file, atom_key)
+      Map.has_key?(file, string_key) -> Map.get(file, string_key)
+      true -> default
+    end
   end
 
   defp safe_update(tracker, fun) do
@@ -172,46 +226,11 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
     _, _ -> :ok
   end
 
-  defp capture_pre_images(workspace, raw_patch)
-       when is_binary(workspace) and is_binary(raw_patch) do
-    raw_patch
-    |> GitWorkspace.parse_apply_patch()
-    |> Enum.flat_map(fn op ->
-      [op.path | if(is_binary(op.moveTo), do: [op.moveTo], else: [])]
-    end)
-    |> Enum.uniq()
-    |> Map.new(fn rel -> {rel, read_file_bounded(workspace, rel)} end)
-  end
-
-  defp capture_pre_images(_, _), do: %{}
-
-  defp read_file_bounded(workspace, rel)
-       when is_binary(workspace) and is_binary(rel) and rel != "" do
-    full = Path.expand(rel, workspace)
-    root = Path.expand(workspace)
-
-    if full == root or String.starts_with?(full, root <> "/") do
-      case File.stat(full) do
-        {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_capture_bytes ->
-          case File.read(full) do
-            {:ok, bin} -> bin
-            _ -> :absent
-          end
-
-        _ ->
-          :absent
-      end
-    else
-      :absent
-    end
-  end
-
-  defp read_file_bounded(_, _), do: :absent
-
   defp extract_raw_patch(patch) when is_binary(patch), do: patch
-  defp extract_raw_patch(%{"patch" => patch}) when is_binary(patch), do: patch
-  defp extract_raw_patch(%{"input" => patch}) when is_binary(patch), do: patch
-  defp extract_raw_patch(%{patch: patch}) when is_binary(patch), do: patch
+
+  defp extract_raw_patch(args) when is_map(args),
+    do: Map.get(args, "patch") || Map.get(args, :patch, "")
+
   defp extract_raw_patch(_), do: nil
 
   defp normalize_kind(k) when k in [:add, :added, "add", "added"], do: :add

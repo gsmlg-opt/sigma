@@ -333,4 +333,224 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
     assert projected["failed_patch_calls"] == ["fail1"]
     assert projected["unconfirmed_patch_calls"] == ["unk1"]
   end
+
+  test "concurrent sessions writing the same file and >2MB successful modifications preserve exact attribution across restart",
+       %{repo: repo, sessions_dir: sessions_dir, script_agent: script_agent} do
+    File.write!(
+      Path.join(repo, "concurrent.ex"),
+      "header_a\ncontext_1\ncontext_2\ncontext_3\nfooter_b\n"
+    )
+
+    sess_1 = start_native_session(sessions_dir, repo, "sess_conc_1")
+    sess_2 = start_native_session(sessions_dir, repo, "sess_conc_2")
+
+    on_exit(fn ->
+      stop_session(sess_1)
+      stop_session(sess_2)
+    end)
+
+    patch_s1 = """
+    *** Begin Patch
+    *** Update File: concurrent.ex
+    @@
+    -header_a
+    +S1_HEADER
+     context_1
+    *** End Patch
+    """
+
+    patch_s2 = """
+    *** Begin Patch
+    *** Update File: concurrent.ex
+    @@
+     context_3
+    -footer_b
+    +S2_FOOTER
+    *** End Patch
+    """
+
+    # Release both providers only after each session is ready to issue its tool call.
+    test_pid = self()
+
+    patch_step = fn params ->
+      prompt = inspect(params.context.messages)
+
+      call =
+        if prompt =~ "S1_TASK",
+          do: apply_patch_call("c_s1", patch_s1),
+          else: apply_patch_call("c_s2", patch_s2)
+
+      send(test_pid, {:ready_for_patch, self()})
+
+      receive do
+        :apply_now ->
+          msg = ScriptedProvider.base_msg([call], :tool_use)
+          [{:start, %{msg | content: []}}, {:done, :tool_use, msg}]
+      after
+        5_000 -> raise "timed out waiting for concurrent patch"
+      end
+    end
+
+    set_script(script_agent, [
+      {:fun, patch_step},
+      {:fun, patch_step},
+      {:text, "done"},
+      {:text, "done"}
+    ])
+
+    assert {:accepted, %{turn_id: turn_1}} = Agent.prompt(sess_1.agent, "S1_TASK")
+    assert {:accepted, %{turn_id: turn_2}} = Agent.prompt(sess_2.agent, "S2_TASK")
+    assert_receive {:ready_for_patch, worker_1}, 5_000
+    assert_receive {:ready_for_patch, worker_2}, 5_000
+    send(worker_1, :apply_now)
+    send(worker_2, :apply_now)
+    assert_receive {:turn_completed, ^turn_1}, 10_000
+    assert_receive {:turn_completed, ^turn_2}, 10_000
+
+    # Both edits landed on disk without clobbering each other
+    disk_after = File.read!(Path.join(repo, "concurrent.ex"))
+    assert disk_after =~ "S1_HEADER"
+    assert disk_after =~ "S2_FOOTER"
+
+    # 3. Successful modification of a >2,000,000 byte file (both before and after >2MB)
+    big_padding = String.duplicate("x", 2_050_000)
+    File.write!(Path.join(repo, "oversized.txt"), "BIG_OLD_HEAD\n" <> big_padding <> "\n")
+
+    patch_big = """
+    *** Begin Patch
+    *** Update File: oversized.txt
+    @@
+    -BIG_OLD_HEAD
+    +BIG_NEW_HEAD
+    *** End Patch
+    """
+
+    sess_big = start_native_session(sessions_dir, repo, "sess_big")
+    on_exit(fn -> stop_session(sess_big) end)
+
+    set_script(script_agent, [
+      {:tool_calls, [apply_patch_call("c_big", patch_big)]},
+      {:text, "Updated oversized file"}
+    ])
+
+    assert {:accepted, %{turn_id: turn_big}} = Agent.prompt(sess_big.agent, "Edit oversized")
+    assert_receive {:turn_completed, ^turn_big}, 15_000
+    assert_receive {:agent_end, _}, 5_000
+
+    assert String.starts_with?(File.read!(Path.join(repo, "oversized.txt")), "BIG_NEW_HEAD\n")
+
+    # Simulate cold restart & check all three sessions from persisted JSONL + turn_diffs.json
+    stop_session(sess_1)
+    stop_session(sess_2)
+    stop_session(sess_big)
+
+    {:ok, snap_1} = Log.snapshot(sess_1.jsonl)
+    [proj_1] = TurnDiffStore.project_turns(sess_1.jsonl, snap_1.messages)
+    assert proj_1["turn_id"] == turn_1
+    assert [f1] = proj_1["files"]
+    assert f1["path"] == "concurrent.ex"
+    assert f1["patch"] =~ "+S1_HEADER"
+    refute f1["patch"] =~ "+S2_FOOTER"
+    refute f1["patch"] =~ "-footer_b"
+
+    {:ok, snap_2} = Log.snapshot(sess_2.jsonl)
+    [proj_2] = TurnDiffStore.project_turns(sess_2.jsonl, snap_2.messages)
+    assert proj_2["turn_id"] == turn_2
+    assert [f2] = proj_2["files"]
+    assert f2["path"] == "concurrent.ex"
+    assert f2["patch"] =~ "+S2_FOOTER"
+    refute f2["patch"] =~ "+S1_HEADER"
+    refute f2["patch"] =~ "-header_a"
+
+    {:ok, snap_big} = Log.snapshot(sess_big.jsonl)
+    [proj_big] = TurnDiffStore.project_turns(sess_big.jsonl, snap_big.messages)
+    assert proj_big["turn_id"] == turn_big
+    assert [f_big] = proj_big["files"]
+    assert f_big["path"] == "oversized.txt"
+    assert f_big["action"] == "update"
+    assert f_big["content_status"] == "unavailable"
+    assert f_big["content_unavailable"] == true
+    assert f_big["content_unavailable_reason"] == "exceeds_capture_limit"
+    assert f_big["patch"] == nil
+    assert proj_big["total_additions"] == nil
+  end
+
+  test "a later operation fails after a file has been committed", %{
+    repo: repo,
+    sessions_dir: dir,
+    script_agent: script
+  } do
+    session = start_native_session(dir, repo, "partial")
+    on_exit(fn -> stop_session(session) end)
+
+    patch = """
+    *** Begin Patch
+    *** Add File: committed.txt
+    +persisted
+    *** Update File: missing.txt
+    @@
+    -old
+    +new
+    *** End Patch
+    """
+
+    set_script(script, [{:tool_calls, [apply_patch_call("partial-call", patch)]}, {:text, "done"}])
+
+    assert {:accepted, %{turn_id: turn}} = Agent.prompt(session.agent, "apply partial patch")
+    assert_receive {:agent_end, _}, 10_000
+    stop_session(session)
+    assert File.read!(Path.join(repo, "committed.txt")) == "persisted\n"
+    {:ok, snap} = Log.snapshot(session.jsonl)
+    [entry] = TurnDiffStore.project_turns(session.jsonl, snap.messages)
+    assert entry["turn_id"] == turn
+    assert entry["failed_patch_calls"] == ["partial-call"]
+    assert entry["confirmed_patch_calls"] == []
+    assert [%{"path" => "committed.txt", "patch" => patch}] = entry["files"]
+    assert patch =~ "+persisted"
+  end
+
+  test "an overwrite, rename onto a changed destination and unlink preserve their known operations",
+       %{repo: repo} do
+    File.write!(Path.join(repo, "target"), "existing\n")
+    File.write!(Path.join(repo, "source"), "moved\n")
+    File.write!(Path.join(repo, "deleted"), "old\n")
+
+    patch = """
+    *** Begin Patch
+    *** Add File: target
+    +overwritten
+    *** Move to: target
+    source
+    *** Delete File: deleted
+    *** End Patch
+    """
+
+    assert {:ok, %{files: [%{action: :added}, %{action: :moved}, %{action: :deleted}]},
+            transitions} =
+             Sigma.Agent.Backplane.PatchExecutor.apply_with_evidence(repo, patch)
+
+    assert File.read!(Path.join(repo, "target")) == "moved\n"
+
+    assert [
+             %{before_bytes: :unavailable},
+             %{before_bytes: :unavailable, after_bytes: :unavailable},
+             %{before_bytes: :unavailable, after_bytes: :absent}
+           ] = transitions
+
+    snapshot =
+      Sigma.Coding.TurnDiff.new("move-turn", repo)
+      |> Sigma.Coding.TurnDiff.record_confirmed("move-call", transitions)
+      |> Sigma.Coding.TurnDiff.snapshot()
+
+    assert [
+             %{"path" => "deleted", "action" => "delete"},
+             %{"path" => "source", "action" => "delete"},
+             %{"path" => "target", "action" => "rename", "old_path" => "source"}
+           ] = snapshot["files"]
+
+    assert Enum.all?(
+             snapshot["files"],
+             &(&1["content_status"] == "unavailable" and is_nil(&1["patch"]))
+           )
+  end
 end

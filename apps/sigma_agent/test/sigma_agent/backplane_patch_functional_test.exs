@@ -96,6 +96,12 @@ defmodule Sigma.Agent.BackplanePatchFunctionalTest do
     finish_root!(agent, root)
     assert {:ok, saved} = Log.snapshot(c.path)
     assert saved_result!(saved.messages, "exec") == result
+    [diff] = Sigma.Agent.Backplane.TurnDiffStore.project_turns(c.path, saved.messages)
+
+    assert Enum.any?(
+             diff["files"],
+             &(&1["path"] == "nested-root-after.txt" and &1["action"] == "rename")
+           )
   end
 
   @tag timeout: 60_000
