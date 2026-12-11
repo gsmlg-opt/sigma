@@ -42,7 +42,7 @@ defmodule Sigma.Web.MixProject do
       {:samgita_protocol_websocket, "~> 0.5"},
       {:gettext, "~> 1.0"},
       {:duskmoon_bundler, "~> 10.0"},
-      {:duskmoon_phoenix, "2.6.0"},
+      {:duskmoon_phoenix, "~> 2.6"},
       {:sigma_agent, in_umbrella: true},
       {:sigma_session, in_umbrella: true},
       {:sigma_logs, in_umbrella: true},
