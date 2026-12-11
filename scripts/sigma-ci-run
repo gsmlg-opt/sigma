@@ -510,10 +510,29 @@ def replay_stream(
             return last_cursor, None
 
 
+def proven_turn_id_for_command(thread_state: Any, command_id: str, prompt: str) -> Optional[str]:
+    """Match both the command ID and the submitted input against a host receipt."""
+    if not isinstance(thread_state, dict):
+        return None
+    receipts = thread_state.get("command_turns")
+    receipt = receipts.get(command_id) if isinstance(receipts, dict) else None
+    if not isinstance(receipt, dict):
+        return None
+
+    text = prompt.encode("utf-8")
+    digest = hashlib.sha256(struct.pack("!I", len(text)) + text).hexdigest()
+    turn_id = receipt.get("turn_id")
+    if receipt.get("input_digest") == digest and isinstance(turn_id, str) and turn_id:
+        return turn_id
+    return None
+
+
 def inspect_thread_safely(client: AppServerClient, thread_id: str) -> Optional[Dict[str, Any]]:
     try:
         res = client.request("thread/read", {"thread_id": thread_id})
-        return res.get("thread")
+        if res.get("thread_id") == thread_id and isinstance(res.get("thread"), dict):
+            return res["thread"]
+        return None
     except Exception as exc:
         log(f"thread/read failed during reconciliation: {exc}")
         return None
@@ -616,7 +635,6 @@ def run(argv: List[str]) -> int:
     thread_id: Optional[str] = args.thread_id
     turn_id: Optional[str] = None
     last_cursor = 0
-    initial_message_count: Optional[int] = None
     turn_sent = False
     deadline = time.monotonic() + args.timeout
 
@@ -683,13 +701,11 @@ def run(argv: List[str]) -> int:
                     params["title"] = args.title
                 res = client.request("thread/start", params, command_id=thread_cmd_id)
                 thread_id = res["thread_id"]
-                initial_message_count = (res.get("thread") or {}).get("message_count", 0)
                 emit({"type": "thread_ready", "action": "started", "thread_id": thread_id})
             else:
                 res = client.request(
                     "thread/resume", {"thread_id": thread_id}, command_id=thread_cmd_id
                 )
-                initial_message_count = (res.get("thread") or {}).get("message_count", 0)
                 emit({"type": "thread_ready", "action": "resumed", "thread_id": thread_id})
         except ProtocolError as exc:
             log(f"Thread setup failed: {exc}")
@@ -792,65 +808,48 @@ def run(argv: List[str]) -> int:
                     client.close()
                     continue
 
-                thread_state = resume_res.get("thread") or {}
+                thread_state = resume_res.get("thread")
+                if resume_res.get("thread_id") != thread_id or not isinstance(thread_state, dict):
+                    thread_state = {}
                 active_stream = thread_state.get("active_stream")
 
                 # Case A: turn_id was not received before disconnect.
-                # Reconcile BEFORE considering any retry so we never start a second turn.
+                # Require explicit server-side proof linking `turn_cmd_id` -> `turn_id`.
+                # Never adopt an unattributed active_stream (may belong to another client)
+                # and never re-submit `turn/start` (bounded/restarted server may start a duplicate turn).
                 if turn_id is None:
                     assert turn_sent
-                    if isinstance(active_stream, dict) and active_stream.get("stream_id"):
-                        turn_id = active_stream["stream_id"]
-                        log(f"Recovered in-flight turn_id={turn_id} from active_stream")
-                    else:
-                        msg_count = thread_state.get("message_count")
-                        if (
-                            isinstance(msg_count, int)
-                            and isinstance(initial_message_count, int)
-                            and msg_count > initial_message_count
-                        ):
-                            # The turn already ran or committed messages; inspect and never resubmit.
-                            snapshot = inspect_thread_safely(client, thread_id) or thread_state
-                            log(
-                                "Known session already advanced after turn/start disconnect "
-                                "with no active stream; cannot prove terminal turn_id outcome"
-                            )
-                            return finish(
-                                outcome="unknown",
-                                exit_code=EXIT_UNKNOWN,
-                                thread_id=thread_id,
-                                turn_id=None,
-                                command_id=turn_cmd_id,
-                                last_cursor=last_cursor,
-                                reason="turn_reply_lost_after_progress",
-                                thread_snapshot=snapshot,
-                            )
+                    proven_turn_id = proven_turn_id_for_command(thread_state, turn_cmd_id, prompt)
+                    snapshot = thread_state
+                    if proven_turn_id is None:
+                        read_snapshot = inspect_thread_safely(client, thread_id)
+                        if isinstance(read_snapshot, dict):
+                            snapshot = read_snapshot
+                            proven_turn_id = proven_turn_id_for_command(read_snapshot, turn_cmd_id, prompt)
 
-                        # Session has not progressed and no active stream yet; check idempotency
-                        # with the exact original command_id only if same server remembers it.
-                        try:
-                            retry_res = client.request(
-                                "turn/start", turn_params, command_id=turn_cmd_id
-                            )
-                            turn_id = retry_res["turn_id"]
-                            log(f"Recovered turn_id={turn_id} via idempotent command_id replay")
-                        except ProtocolError as exc:
-                            snapshot = inspect_thread_safely(client, thread_id) or thread_state
-                            log(f"Idempotent turn/start reconciliation stopped ({exc.code}); returning unknown")
-                            return finish(
-                                outcome="unknown",
-                                exit_code=EXIT_UNKNOWN,
-                                thread_id=thread_id,
-                                turn_id=None,
-                                command_id=turn_cmd_id,
-                                last_cursor=last_cursor,
-                                reason=f"reconcile_{exc.code}",
-                                thread_snapshot=snapshot,
-                            )
-                        except TransportError as exc:
-                            log(f"Transport error during turn/start reconciliation: {exc}")
-                            client.close()
-                            continue
+                    if proven_turn_id is not None:
+                        turn_id = proven_turn_id
+                        log(f"Recovered proven turn_id={turn_id} for command_id={turn_cmd_id}")
+                    else:
+                        reason = (
+                            "active_stream_ownership_unproven"
+                            if isinstance(active_stream, dict) and active_stream.get("stream_id")
+                            else "turn_reply_lost_unproven"
+                        )
+                        log(
+                            f"Cannot prove command_id={turn_cmd_id} owns a turn after disconnect "
+                            f"({reason}); returning unknown without adopting stream or resubmitting"
+                        )
+                        return finish(
+                            outcome="unknown",
+                            exit_code=EXIT_UNKNOWN,
+                            thread_id=thread_id,
+                            turn_id=None,
+                            command_id=turn_cmd_id,
+                            last_cursor=last_cursor,
+                            reason=reason,
+                            thread_snapshot=snapshot,
+                        )
 
                     emit(
                         {

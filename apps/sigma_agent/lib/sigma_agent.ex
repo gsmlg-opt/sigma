@@ -2675,7 +2675,9 @@ defmodule Sigma.Agent do
            continuation_source: Keyword.get(opts, :continuation_source),
            continuation_pending?: is_binary(Keyword.get(opts, :continuation_source)),
            metadata:
-             %{}
+             opts
+             |> Keyword.take([:samgita_start])
+             |> Map.new()
              |> then(fn meta ->
                if is_binary(opts[:original_user_text]),
                  do: Map.put(meta, :original_user_text, opts[:original_user_text]),

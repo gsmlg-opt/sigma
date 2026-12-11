@@ -53,4 +53,5 @@ SIGMA_PROTOCOL_TOKEN="..." ./scripts/sigma-ci-run \
 
 - Only `turn/completed` matching both this run's `thread_id` and `turn_id` is accepted as terminal.
 - On disconnect after `turn/start`, the client preserves its `command_id` and last consumed stream cursor, reconnects, calls `thread/resume`, and replays missed events with `stream/resume` without starting a second turn.
+- If the start acknowledgement was lost, the client recovers the turn ID only from a receipt for the same thread, command ID and submitted input. Each receipt includes the SHA-256 digest of the input’s UTF-8 text blocks, each prefixed by its four-byte big-endian length. Sigma reconstructs receipts from the original admitted user messages and its in-memory command table. When neither `thread/resume` nor `thread/read` supplies a matching receipt, the client exits `3` with `unknown`, including when another turn is streaming.
 - If the server restarted or discarded the in-memory replay buffer (`replay_gap`), the client inspects the known session with `thread/read`, attaches `thread_snapshot` to the final JSONL result, and exits `3` (`unknown`) rather than guessing or launching a duplicate turn.

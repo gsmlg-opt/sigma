@@ -17,10 +17,12 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   alias Sigma.Agent.PublicRuntime
   alias Sigma.Protocol.Envelope
   alias Sigma.Session.{ConfigManager, SessionFiles}
+  alias Sigma.Session.Storage.JsonlFile
   alias Sigma.Web.ProtocolContext
   alias Sigma.Web.SamgitaHost.{Commands, EventInbox, ThreadId, ThreadStream, Translate}
 
   @completed_limit 128
+  @command_turns_limit 64
   @thread_fields %{"messageCount" => "message_count", "runtime" => "runtime", "turn" => "turn"}
   # Newest conversational messages returned by thread/read and thread/resume.
   @history_limit 50
@@ -65,7 +67,7 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   # by `PublicRuntime.execute/2`. A raise or exit, or a failure after a command
   # took effect (`:uncertain`), keeps it reserved, so a retry gets `conflict`.
   defp idempotent(method, params, %{"command_id" => command_id} = context, state) do
-    case Commands.reserve(command_id, {method, params}) do
+    case Commands.reserve(command_id, Commands.fingerprint(method, params)) do
       :new ->
         case run(method, params, context, state) do
           {{:ok, result}, _state} = done ->
@@ -73,7 +75,7 @@ defmodule Sigma.Web.SamgitaHost.Handler do
             done
 
           {{:error, _error}, _state} = failed ->
-            :ok = Commands.release(command_id)
+            :ok = Commands.release_pending(command_id)
             failed
 
           {{:uncertain, _error}, _state} = uncertain ->
@@ -194,10 +196,13 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   defp run("thread/read", %{"thread_id" => thread_id}, context, state) do
     with {:ok, scope} <- scope(thread_id),
          {:ok, status} <- execute(scope, "session.status", @status_with_history) do
+      command_turns = command_turns_for_thread(scope, thread_id)
+      active_stream = followed(state, thread_id, context)
+
       {{:ok,
         %{
           "thread_id" => thread_id,
-          "thread" => thread(status, followed(state, thread_id, context))
+          "thread" => thread(status, active_stream, command_turns)
         }}, state}
     else
       error -> {failure(error), state}
@@ -209,8 +214,13 @@ defmodule Sigma.Web.SamgitaHost.Handler do
          {:ok, _snapshot} <- execute(scope, "session.resume", %{}),
          {:ok, active_stream} <- effected(follow(thread_id, context)),
          {:ok, status} <- effected(execute(scope, "session.status", @status_with_history)) do
-      {{:ok, %{"thread_id" => thread_id, "thread" => thread(status, active_stream)}},
-       follows(state, thread_id)}
+      command_turns = command_turns_for_thread(scope, thread_id)
+
+      {{:ok,
+        %{
+          "thread_id" => thread_id,
+          "thread" => thread(status, active_stream, command_turns)
+        }}, follows(state, thread_id)}
     else
       error -> {failure(error), state}
     end
@@ -218,8 +228,30 @@ defmodule Sigma.Web.SamgitaHost.Handler do
 
   defp run("turn/start", %{"thread_id" => thread_id, "input" => input}, context, state) do
     refollow(state, thread_id, context)
-    payload = %{"content" => text(input), "admission" => "reject_if_busy"}
-    {admit(thread_id, "prompt.submit", payload), state}
+    command_id = context["command_id"]
+
+    input_digest = Commands.input_digest(input)
+
+    reply =
+      with {:ok, scope} <- scope(thread_id),
+           {:ok, entries} <- journal_command_entries(scope, thread_id) do
+        case Enum.find(entries, &(&1.command_id == command_id)) do
+          %{turn_id: turn_id, input_digest: ^input_digest} ->
+            {:ok, %{"thread_id" => thread_id, "turn_id" => turn_id, "status" => "running"}}
+
+          nil ->
+            start = %{thread_id: thread_id, command_id: command_id, input_digest: input_digest}
+            payload = %{"content" => text(input), "admission" => "reject_if_busy"}
+            admit_in_scope(scope, thread_id, "prompt.submit", payload, samgita_start: start)
+
+          _other_input ->
+            {:error, Error.new("conflict", %{"reason" => "command_id_conflict"})}
+        end
+      else
+        error -> failure(error)
+      end
+
+    {reply, state}
   end
 
   defp run(
@@ -270,8 +302,15 @@ defmodule Sigma.Web.SamgitaHost.Handler do
   end
 
   defp admit(thread_id, type, payload) do
-    with {:ok, scope} <- scope(thread_id),
-         {:ok, %{"turnId" => turn_id}} <- execute(scope, type, payload) do
+    with {:ok, scope} <- scope(thread_id) do
+      admit_in_scope(scope, thread_id, type, payload)
+    else
+      error -> failure(error)
+    end
+  end
+
+  defp admit_in_scope(scope, thread_id, type, payload, prompt_opts \\ []) do
+    with {:ok, %{"turnId" => turn_id}} <- execute(scope, type, payload, prompt_opts) do
       {:ok, %{"thread_id" => thread_id, "turn_id" => turn_id, "status" => "running"}}
     else
       error -> failure(error)
@@ -342,16 +381,67 @@ defmodule Sigma.Web.SamgitaHost.Handler do
 
   defp follows(state, thread_id), do: %{state | threads: MapSet.put(state.threads, thread_id)}
 
-  defp thread(payload, active_stream) do
+  defp thread(payload, active_stream, command_turns \\ %{}) do
     payload
     |> Map.take(Map.keys(@thread_fields))
     |> Map.new(fn {key, value} -> {@thread_fields[key], value} end)
     |> Map.merge(%{
       "active_stream" => active_stream,
+      "command_turns" => command_turns,
       # thread/start has no history yet; read/resume carry the newest messages.
       "messages" => Map.get(payload, "history", []),
       "messages_truncated" => Map.get(payload, "historyTruncated", false)
     })
+  end
+
+  defp command_turns_for_thread(scope, thread_id) do
+    durable =
+      case journal_command_entries(scope, thread_id) do
+        {:ok, entries} ->
+          entries
+          |> Enum.take(@command_turns_limit)
+          |> Map.new(
+            &{&1.command_id, %{"turn_id" => &1.turn_id, "input_digest" => &1.input_digest}}
+          )
+
+        {:error, _} ->
+          %{}
+      end
+
+    Map.merge(durable, Commands.turn_commands(thread_id, @command_turns_limit))
+  end
+
+  defp journal_command_entries(scope, thread_id) do
+    with {:ok, path} <- SessionFiles.jsonl_path(scope.sessions_dir, scope.session_id),
+         {:ok, entries, []} <- JsonlFile.read_with_diagnostics(path) do
+      commands =
+        Enum.reduce(entries, [], fn
+          %{
+            "type" => "message",
+            "message" => %{
+              "role" => "user",
+              "metadata" => %{
+                "turn_id" => turn_id,
+                "samgita_start" => %{
+                  "thread_id" => ^thread_id,
+                  "command_id" => id,
+                  "input_digest" => digest
+                }
+              }
+            }
+          },
+          acc
+          when is_binary(turn_id) and is_binary(id) and is_binary(digest) ->
+            [%{command_id: id, turn_id: turn_id, input_digest: digest} | acc]
+
+          _, acc ->
+            acc
+        end)
+
+      {:ok, commands}
+    else
+      _ -> {:error, Error.new("handler_error", %{"reason" => "command_history_unavailable"})}
+    end
   end
 
   defp scope(thread_id) do
@@ -364,11 +454,14 @@ defmodule Sigma.Web.SamgitaHost.Handler do
     end
   end
 
-  defp execute(scope, type, payload) do
+  defp execute(scope, type, payload, prompt_opts \\ []) do
     with {:ok, command} <- Envelope.command(type, scope.session_id, payload),
          {:ok, prepared} <- ProtocolContext.prepare(command, scope.repo_path),
          {:ok, %Envelope{payload: result}} <-
-           PublicRuntime.execute(prepared, context(scope, prepared)) do
+           PublicRuntime.execute(
+             prepared,
+             Map.put(context(scope, prepared), :prompt_opts, prompt_opts)
+           ) do
       {:ok, result}
     end
   end
