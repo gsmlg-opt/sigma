@@ -1004,7 +1004,13 @@ defmodule Sigma.Web.SessionLive do
 
         <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
           <defs>
-            <.dm_mdi :for={icon <- ~w(content-copy pencil-outline source-branch refresh play-outline)} id={"message-icon-#{icon}"} name={icon} width="24" height="24" />
+            <.dm_icon
+              :for={{id, name} <- [{"content-copy", "action.copy"}, {"pencil-outline", "action.edit"}, {"source-branch", "ui:git-branch"}, {"refresh", "conversation.retry"}, {"play-outline", "ui:play"}]}
+              id={"message-icon-#{id}"}
+              name={name}
+              width="24"
+              height="24"
+            />
           </defs>
         </svg>
         <div class="sigma-session-transcript min-h-0 overflow-hidden">

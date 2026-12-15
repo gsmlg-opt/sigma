@@ -1,3 +1,5 @@
+Code.require_file("scripts/icons/local_candidate.exs", __DIR__)
+
 defmodule Sigma.MixProject do
   use Mix.Project
 
@@ -9,7 +11,7 @@ defmodule Sigma.MixProject do
       # including Inspect while session workers may still be using it.
       consolidate_protocols: Mix.env() != :dev or System.get_env("SIGMA_RELEASE") == "true",
       start_permanent: Mix.env() == :prod,
-      deps: deps(),
+      deps: deps() ++ DuskmoonIconsCandidate.deps(),
       aliases: aliases(),
       releases: [
         sigma: [

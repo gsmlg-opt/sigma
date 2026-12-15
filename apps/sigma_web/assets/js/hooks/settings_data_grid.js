@@ -2,6 +2,7 @@ import { cloneElement, createElement as h, Fragment, useId } from "react"
 import { createRoot } from "react-dom/client"
 import { Button } from "@duskmoon-dev/components/button"
 import { createDuskmoonDataGrid } from "duskmoon_phoenix/react-data-grid"
+import { originalIconUse } from "./original_icon_use.mjs"
 
 function rowButton(id, label, event, values, style = "btn btn-xs btn-outline") {
   return h("button", {
@@ -36,8 +37,7 @@ function rowActions(row, prefix, edit, remove) {
 }
 
 function gridIcon(id) {
-  return h("svg", { width: 16, height: 16, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: `#${id}` }))
+  return originalIconUse(id)
 }
 
 function selectionCheckbox(selected, label, attributes) {

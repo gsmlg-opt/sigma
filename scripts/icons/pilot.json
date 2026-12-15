@@ -1,0 +1,6 @@
+{
+  "packageRoots": [
+    "apps/sigma_web"
+  ],
+  "scope": "Five message action definitions and three settings-grid definitions plus both React use consumers"
+}
