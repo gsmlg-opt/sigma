@@ -333,6 +333,23 @@ defmodule Sigma.Agent.BackplaneGoalProductionFunctionalTest do
     refute_receive {:goal_provider, _, _}, 100
   end
 
+  test "a host Goal instruction during a request invalidates its snapshot for the next turn", c do
+    root = c.agent |> prompt!("Start the requested task") |> create!()
+    instruction = "Pause this Goal and preserve our work"
+
+    assert {:ok, %{goal: %{status: :paused}}} =
+             Sigma.Agent.set_goal(c.agent, %{status: :paused}, %{text: instruction})
+
+    finish!(root, c)
+    snapshot = Sigma.Agent.status(c.agent).context_snapshot
+    assert %Sigma.Agent.ContextPolicy{stale: true, source: :goal_instruction} = snapshot
+    assert snapshot.last_request_input_tokens == 15
+
+    next = prompt!(c.agent, "Review the saved work")
+    assert Enum.count(next.params.context.messages, &(&1.content == instruction)) == 1
+    finish!(next, c)
+  end
+
   test "a real running child without Goal receipts requires no Goal binding or settlement", c do
     root = prompt!(c.agent, "Ask a child to perform ordinary work without creating a Goal")
 

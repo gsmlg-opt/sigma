@@ -463,21 +463,11 @@ defmodule Sigma.Agent.Backplane.ChildIO do
               )
           )
 
-        overhead =
-          (snapshot.estimate_components[:system] || 0) +
-            (snapshot.estimate_components[:tools] || 0)
-
-        input_budget =
-          min(policy.threshold, (policy.context_window || 100_000) - policy.output_reserve)
-
-        keep_budget = min(20_000, max(0, div(input_budget - overhead, 2)))
-
+        {keep_budget, summary_budget} = Compaction.request_budgets(messages, snapshot, policy)
         project = ContextBuilder.continuation_projection(messages)
 
         {summarize, keep} =
-          if keep_budget > 0 and
-               (snapshot.next_request_estimated_input_tokens >= policy.threshold or
-                  policy.overflow in [:overflow, :hard_overflow]) do
+          if summary_budget > 0 do
             Compaction.split(messages, keep_budget, project)
           else
             {[], messages}
@@ -489,7 +479,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
            summarize: summarize,
            summary_messages: Enum.flat_map(summarize, project),
            keep: keep,
-           keep_budget: keep_budget,
+           summary_budget: summary_budget,
            context_window: policy.context_window,
            before_tokens: snapshot.next_request_estimated_input_tokens,
            hook_context: hook_context(state)
@@ -1353,7 +1343,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
                   emit.({:metrics, event, request_fact})
                 end
               },
-              summary_output_limit: plan.keep_budget,
+              summary_output_limit: plan.summary_budget,
               on_activity: on_activity
             )
         end

@@ -1,13 +1,41 @@
 defmodule Sigma.Agent.Compaction do
   @moduledoc false
 
-  alias Sigma.Agent.ContextPolicy
+  alias Sigma.Agent.{ContextBuilder, ContextPolicy}
   alias Sigma.Ai.{Provider, ProviderError, ProviderEvent, ProviderRequest, ProviderUsage}
 
   # Compaction changes only the Provider projection. Callers own journal commits,
   # hooks, cancellation and request metrics at their existing session boundaries.
   def estimate(messages),
     do: ContextPolicy.snapshot(messages: messages).next_request_estimated_input_tokens
+
+  # The usual half-window / 20k target is a history preference. The latest
+  # user message must stay intact, even when that leaves less room for a summary.
+  def request_budgets(messages, snapshot, policy) do
+    if snapshot.next_request_estimated_input_tokens >= policy.threshold or
+         policy.overflow in [:overflow, :hard_overflow] do
+      overhead =
+        (snapshot.estimate_components[:system] || 0) + (snapshot.estimate_components[:tools] || 0)
+
+      available = (policy.context_window || 100_000) - policy.output_reserve - overhead
+      target = min(20_000, div(min(policy.threshold - overhead, available), 2))
+
+      keep =
+        case List.last(messages) do
+          %{role: :user} = last ->
+            project = ContextBuilder.continuation_projection(messages)
+            max(target, estimate(project.(last)))
+
+          _ ->
+            target
+        end
+
+      summary = min(target, available - keep)
+      if summary > 0, do: {keep, summary}, else: {0, 0}
+    else
+      {0, 0}
+    end
+  end
 
   def split(messages, keep_budget, project) do
     message_count = length(messages)
@@ -47,15 +75,21 @@ defmodule Sigma.Agent.Compaction do
          do: [message_count | boundaries],
          else: boundaries
 
-    boundary =
-      boundaries
-      |> Enum.reverse()
-      |> Enum.find(fn index ->
-        kept = messages |> Enum.drop(index) |> Enum.flat_map(project)
-        estimate(kept) <= keep_budget
-      end)
-
+    boundary = earliest_fit(boundaries, messages, keep_budget, project)
     if boundary, do: Enum.split(messages, boundary), else: {[], messages}
+  end
+
+  # Cuts are newest first. Dropping a longer prefix cannot increase the
+  # estimate, so bisect the safe cuts instead of remeasuring every suffix.
+  defp earliest_fit([], _, _, _), do: nil
+
+  defp earliest_fit(boundaries, messages, budget, project) do
+    {newer, [cut | older]} = Enum.split(boundaries, div(length(boundaries), 2))
+    kept = messages |> Enum.drop(cut) |> Enum.flat_map(project)
+
+    if estimate(kept) <= budget,
+      do: earliest_fit(older, messages, budget, project) || cut,
+      else: earliest_fit(newer, messages, budget, project)
   end
 
   def summarize(messages, state, opts \\ []) do

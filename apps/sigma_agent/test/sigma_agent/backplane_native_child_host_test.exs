@@ -213,6 +213,35 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
 
   @tag :child_compaction
   @tag context_window: 65_536, max_tokens: 8192
+  test "a managed child retains a follow-up larger than the normal history allowance", c do
+    root = prompt!(c.agent)
+    {child, root} = spawn!(root, "long_input")
+    session = child.params.session_id
+
+    child =
+      call!(child, "update_plan", %{
+        "explanation" => String.duplicate("old ", 35_000),
+        "plan" => [%{"step" => "Read", "status" => "pending"}]
+      })
+
+    assert child.params.purpose == :turn
+    finish!(child)
+    assert eventually(fn -> roster(c.host).counts.stopped == 1 end)
+
+    prompt = String.duplicate("new ", 21_000)
+    send_call(root, "followup_task", %{"target" => "/root/long_input", "message" => prompt})
+    root = provider!("native-root")
+    refute result!(root, "followup_task").is_error
+    followup = complete_child_summaries!(session, 0)
+    assert List.last(followup.params.context.messages).content == prompt
+    assert Sigma.Agent.Compaction.estimate(followup.params.context.messages) > 20_000
+    finish!(followup)
+    finish!(root)
+    assert eventually(fn -> roster(c.host).counts.stopped == 1 end)
+  end
+
+  @tag :child_compaction
+  @tag context_window: 65_536, max_tokens: 8192
   test "child summary failure retains the settled tool and stops Provider continuation", c do
     root = prompt!(c.agent)
     {child, root} = spawn!(root, "compact")
@@ -553,14 +582,14 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
     assert structured!(child, "exec_command")["status"] == "running"
     assert eventually(fn -> File.exists?(pid_file) end)
     os_pid = File.read!(pid_file) |> String.trim() |> String.to_integer()
-    assert File.exists?("/proc/#{os_pid}")
+    assert os_process_alive?(os_pid)
     provider_monitor = Process.monitor(child.pid)
 
     root = call!(root, "interrupt_agent", %{"target" => "/root/a"})
     refute result!(root, "interrupt_agent").is_error
     assert structured!(root, "interrupt_agent")["status"] == "interrupted"
     assert_receive {:DOWN, ^provider_monitor, :process, _, _}, 5_000
-    assert eventually(fn -> not File.exists?("/proc/#{os_pid}") end)
+    assert eventually(fn -> not os_process_alive?(os_pid) end)
 
     assert eventually(fn ->
              [row] = roster(c.host).agents
@@ -851,7 +880,7 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
     finish!(root)
     assert eventually(fn -> Sigma.Agent.status(c.agent).phase == :completed end)
     assert eventually(fn -> roster(c.host).counts.stopped == 1 end)
-    assert File.exists?("/proc/#{os_pid}")
+    assert os_process_alive?(os_pid)
     {store, store_path} = child_store!(c, child.params.session_id)
     assert {:ok, %{hosts: hosts}} = Store.host_retirement(store, :all)
     [host] = Map.values(hosts)
@@ -870,7 +899,7 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
 
     assert {:ok, original_run} = Store.load(store, binding.run_id)
     assert {:ok, %{status: :confirmed}} = Subagents.close(c.host)
-    assert eventually(fn -> not File.exists?("/proc/#{os_pid}") end)
+    assert eventually(fn -> not os_process_alive?(os_pid) end)
     refute Process.alive?(store)
     reopened = start_supervised!({Store, path: store_path}, id: :retired_idle_store)
     assert {:ok, %{status: :confirmed}} = Store.host_retirement(reopened, binding)
@@ -1096,6 +1125,13 @@ defmodule Sigma.Agent.BackplaneNativeChildHostTest do
   defp roster(host) do
     assert {:ok, %{available: true, subagents: roster}} = Subagents.snapshot(host)
     roster
+  end
+
+  defp os_process_alive?(pid) do
+    case System.cmd("ps", ["-o", "pid=", "-p", Integer.to_string(pid)]) do
+      {output, 0} -> String.trim(output) == Integer.to_string(pid)
+      {"", 1} -> false
+    end
   end
 
   defp eventually(fun, retries \\ 200)

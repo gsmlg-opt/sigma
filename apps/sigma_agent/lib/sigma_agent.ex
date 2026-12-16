@@ -1818,6 +1818,7 @@ defmodule Sigma.Agent do
     case state.current_turn_task do
       %Task{ref: ^ref} ->
         Process.demonitor(ref, [:flush])
+        state = reconcile_turn_context(state, result)
         {state, result} = reconcile_goal_instructions(state, result)
         new_messages = result.messages
         outcome = if state.turn_state.phase == :cancelling, do: :cancelled, else: result.outcome
@@ -1826,8 +1827,6 @@ defmodule Sigma.Agent do
           state
           |> clear_cancel_timer()
           |> Map.put(:messages, new_messages)
-          |> Map.put(:context_snapshot, result.context_snapshot)
-          |> Map.put(:context_policy, result.context_policy)
           |> Map.put(:context_window, Map.get(result, :context_window, state.context_window))
           |> Map.put(
             :context_excluded_message_ids,
@@ -3361,6 +3360,16 @@ defmodule Sigma.Agent do
 
   defp finish_goal_unstarted(state), do: state
 
+  # The Task owns the last measurement, but host changes during the turn
+  # invalidate its estimate of the next request.
+  defp reconcile_turn_context(state, result) do
+    if state.context_snapshot.context_revision == result.initial_context_revision do
+      %{state | context_snapshot: result.context_snapshot, context_policy: result.context_policy}
+    else
+      invalidate_context(state, state.context_snapshot.source, result.context_snapshot)
+    end
+  end
+
   defp reconcile_goal_instructions(%{goal_instruction_pending: false} = state, result),
     do: {state, result}
 
@@ -3374,8 +3383,7 @@ defmodule Sigma.Agent do
           | messages: snapshot.messages,
             context_window: snapshot.context_window,
             context_excluded_message_ids:
-              excluded_context_ids(snapshot.messages, snapshot.context_messages),
-            context_snapshot: nil
+              excluded_context_ids(snapshot.messages, snapshot.context_messages)
         }
 
         {%{state | goal_instruction_pending: false}, result}
@@ -3646,6 +3654,7 @@ defmodule Sigma.Agent do
   # Internal — runs inside the turn Task
 
   defp execute_turn(state, item) do
+    initial_context_revision = state.context_snapshot.context_revision
     state = reconcile_context_after_interrupted_turn(state, item)
     emit(state, {:agent_start, state.cwd})
 
@@ -3694,6 +3703,7 @@ defmodule Sigma.Agent do
           context_excluded_message_ids:
             Map.get(item, :retry_restore_context_excluded_ids, state.context_excluded_message_ids),
           outcome: :failed,
+          initial_context_revision: initial_context_revision,
           context_snapshot: state.context_snapshot,
           context_policy: state.context_policy,
           goal_resume_pending: goal_pending?(state)
@@ -3731,6 +3741,7 @@ defmodule Sigma.Agent do
           context_window: state.context_window,
           context_excluded_message_ids: state.context_excluded_message_ids,
           outcome: if(match?({:goal_host_stopped, _}, outcome), do: :failed, else: outcome),
+          initial_context_revision: initial_context_revision,
           context_snapshot: state.context_snapshot,
           context_policy: state.context_policy,
           goal_resume_pending: goal_pending?(state)
@@ -4726,11 +4737,14 @@ defmodule Sigma.Agent do
     }
   end
 
-  defp invalidate_context(state, source) do
-    previous = state.context_snapshot
+  defp invalidate_context(state, source),
+    do: invalidate_context(state, source, state.context_snapshot)
 
+  defp invalidate_context(state, source, previous) do
     snapshot =
       ContextPolicy.invalidate(previous,
+        context_revision:
+          max(next_context_revision(previous), next_context_revision(state.context_snapshot)),
         active_leaf: current_source_leaf(state) || context_active_leaf(previous),
         model: state.model,
         source: source
@@ -4890,28 +4904,19 @@ defmodule Sigma.Agent do
     context = build.(state)
 
     state = refresh_context_from_assembly(state, context)
-    snapshot = state.context_snapshot
-    policy = state.context_policy
 
-    overhead =
-      (snapshot.estimate_components[:system] || 0) +
-        (snapshot.estimate_components[:tools] || 0)
-
-    input_budget =
-      min(
-        policy.threshold,
-        (policy.context_window || 100_000) - policy.output_reserve
+    {retention_budget, summary_budget} =
+      Sigma.Agent.Compaction.request_budgets(
+        __backplane_context_messages__(state),
+        state.context_snapshot,
+        state.context_policy
       )
 
-    retention_budget = min(20_000, max(0, div(input_budget - overhead, 2)))
-
-    if retention_budget > 0 and
-         (snapshot.next_request_estimated_input_tokens >= policy.threshold or
-            policy.overflow in [:overflow, :hard_overflow]) do
+    if summary_budget > 0 do
       case run_compact(state,
              trigger: :auto,
              keep_budget: retention_budget,
-             summary_output_limit: retention_budget,
+             summary_output_limit: summary_budget,
              on_activity: on_activity
            ) do
         {state, {:ok, _}} ->

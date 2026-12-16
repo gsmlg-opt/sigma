@@ -139,6 +139,35 @@ defmodule Sigma.Agent.ContextCompactionFunctionalTest do
     def append(path, entry), do: Sigma.Session.Storage.JsonlFile.append(path, entry)
   end
 
+  test "fixed request overhead can exhaust the entire compaction budget" do
+    snapshot = %{
+      next_request_estimated_input_tokens: 5000,
+      estimate_components: %{system: 2000, tools: 2200}
+    }
+
+    policy = %{threshold: 3900, context_window: 4096, output_reserve: 128}
+
+    for messages <- [[], [Message.user("large", "keep this intact")]] do
+      assert {0, 0} = Sigma.Agent.Compaction.request_budgets(messages, snapshot, policy)
+    end
+  end
+
+  test "long histories retain the largest fitting suffix without projecting every suffix" do
+    history = for n <- 1..256, do: Message.user("message-#{n}", "detail #{n}")
+    {earlier, kept} = Enum.split(history, 237)
+    budget = Sigma.Agent.Compaction.estimate(kept)
+    counter = :counters.new(1, [])
+
+    project = fn message ->
+      :counters.add(counter, 1, 1)
+      [message]
+    end
+
+    assert {^earlier, ^kept} = Sigma.Agent.Compaction.split(history, budget, project)
+    # One boundary pass plus at most eight bisections for 255 valid cuts.
+    assert :counters.get(counter, 1) <= length(history) * 9
+  end
+
   test "compaction after an accepted continuation retains a real journal boundary", c do
     call = %{type: :tool_call, id: "lost", name: "read", arguments: %{}}
 
@@ -319,6 +348,31 @@ defmodule Sigma.Agent.ContextCompactionFunctionalTest do
 
     assert ContextPolicy.snapshot(messages: request.context.messages).next_request_estimated_input_tokens <
              4096
+  end
+
+  test "a large new prompt can borrow summary space without losing its instructions", c do
+    agent = start_agent(c, messages: large_history())
+    prompt = String.duplicate("latest instruction ", 744)
+    assert {:accepted, _} = Sigma.Agent.prompt(agent, prompt)
+    assert_receive {:agent_end, messages}, 5000
+    refute_received {:turn_error, _}
+    assert [%{role: :compaction_summary}, %{role: :user, content: ^prompt}, _] = messages
+    summaries = drain_summaries([])
+    assert summaries != []
+
+    for summary <- summaries do
+      assert summary.options[:max_tokens] in 1..511
+      estimate = ContextPolicy.snapshot(summary.context).next_request_estimated_input_tokens
+      assert estimate + summary.options[:max_tokens] <= @model.context_window
+    end
+
+    assert_receive {:compact_provider, %{purpose: :turn} = request}
+    assert List.last(request.context.messages).content == prompt
+
+    snapshot = ContextPolicy.snapshot(request.context)
+
+    assert snapshot.next_request_estimated_input_tokens + @model.max_output_tokens <=
+             @model.context_window
   end
 
   test "root compaction progress outlives the provider idle allowance", c do
