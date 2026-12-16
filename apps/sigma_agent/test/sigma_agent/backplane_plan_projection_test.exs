@@ -77,10 +77,27 @@ defmodule Sigma.Agent.BackplanePlanProjectionTest do
           %{message(second) | tool_name: "exec_command"},
           %{message(second) | metadata: %{native_plan: %{second | "version" => 2}}},
           %{message(second) | metadata: %{native_plan: second}},
+          %{role: :tool_result, metadata: %{native_plan: second}},
+          %{role: :assistant},
           %{role: :assistant, content: [], metadata: %{native_plan: second}}
         ] do
       assert PlanProjection.latest([message(first), invalid]) == first
     end
+  end
+
+  test "a duplicate result cannot replace the plan from a settled call on reload" do
+    {:ok, first} = PlanProjection.capture(invocation(), receipt())
+    {:ok, conflict} = PlanProjection.capture(invocation(%{"plan" => []}), receipt())
+
+    call = fn id ->
+      Sigma.Agent.Message.assistant(id, %{
+        content: [%{type: :tool_call, name: "update_plan", id: first["tool_call_id"]}]
+      })
+    end
+
+    messages = [call.("one"), message(first), message(conflict)]
+    assert PlanProjection.latest(messages) == first
+    assert PlanProjection.latest(messages ++ [call.("two"), message(conflict)]) == conflict
   end
 
   test "JSONL metadata restores across reload without reconstructing old calls or executing effects" do

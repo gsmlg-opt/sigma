@@ -51,6 +51,17 @@ defmodule Sigma.Agent.Backplane.Provider do
       raise Sigma.Ai.ProviderError.from_exception(:context_window_unavailable)
     end
 
+    # Only fresh Runtime tool frames need host-specific result ids. Historical
+    # Sigma messages already have their journal ids, including legacy formats.
+    messages =
+      Enum.with_index(request.messages, fn
+        %{role: :tool} = message, index when is_map_key(host, :tool_message) ->
+          host.tool_message.(message, index)
+
+        message, _index ->
+          normalize_message(message)
+      end)
+
     context =
       cond do
         is_function(host.build_context, 4) ->
@@ -60,21 +71,16 @@ defmodule Sigma.Agent.Backplane.Provider do
               else: :ok
           end
 
-          host.build_context.(
-            normalize_messages(request.messages),
-            window,
-            request.tools,
-            on_activity
-          )
+          host.build_context.(messages, window, request.tools, on_activity)
 
         is_function(host.build_context, 3) ->
-          host.build_context.(normalize_messages(request.messages), window, request.tools)
+          host.build_context.(messages, window, request.tools)
 
         is_function(host.build_context, 2) ->
-          host.build_context.(normalize_messages(request.messages), window)
+          host.build_context.(messages, window)
 
         true ->
-          host.build_context.(normalize_messages(request.messages))
+          host.build_context.(messages)
       end
       |> Map.put(:runtime_context_window, window)
       |> Map.put(:tools, request.tools)
@@ -276,7 +282,8 @@ defmodule Sigma.Agent.Backplane.Provider do
   defp put_usage(request, %ProviderUsage{} = usage), do: ProviderRequest.put_usage(request, usage)
   defp put_usage(request, _usage), do: request
 
-  defp assistant_id(%{attempt_id: attempt_id}), do: "msg_assistant_" <> attempt_id
+  @doc false
+  def assistant_id(%{attempt_id: attempt_id}), do: "msg_assistant_" <> attempt_id
 
   @doc false
   def normalize_messages(messages), do: Enum.map(messages, &normalize_message/1)

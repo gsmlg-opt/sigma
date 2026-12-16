@@ -602,11 +602,11 @@ defmodule Sigma.Agent do
     {:reply, state.messages, state}
   end
 
-  # The turn worker sends the canonical context before this call. Publish that
-  # exact branch to mounted clients before the provider can emit a response.
-  def handle_call({:publish_retry, turn_id}, _from, state) do
+  # Publish the selected display branch before the Provider can emit a response.
+  # Its repaired context may have omitted unfinished historical calls.
+  def handle_call({:publish_retry, turn_id, display_messages}, _from, state) do
     if state.turn_state.turn_id == turn_id do
-      notify_subscribers(state, {:retry_committed, turn_id, state.messages})
+      notify_subscribers(state, {:retry_committed, turn_id, display_messages})
     end
 
     {:reply, :ok, state}
@@ -977,6 +977,10 @@ defmodule Sigma.Agent do
             item =
               item
               |> Map.put(:metadata, Keyword.get(opts, :continuation_metadata, %{}))
+              |> Map.put(
+                :retry_display_messages,
+                Keyword.get(opts, :retry_display_messages, context_messages)
+              )
               |> Map.put(:retry_restore_messages, state.messages)
               |> Map.put(:retry_restore_context_window, state.context_window)
               |> Map.put(:retry_restore_context_excluded_ids, state.context_excluded_message_ids)
@@ -3721,13 +3725,18 @@ defmodule Sigma.Agent do
           |> prepare_hook_feedback(user_msg, item.turn_id)
           |> put_retry_model(item.retry_of_turn_id, state)
 
+        display_prefix = Map.get(item, :retry_display_messages, state.messages)
         state = %{state | messages: state.messages ++ [user_msg]}
         emit(state, {:message_start, user_msg})
         emit(state, {:message_end, user_msg})
         acknowledge_canonical(state)
 
         if item.retry_of_turn_id do
-          :ok = GenServer.call(state.control_pid, {:publish_retry, item.turn_id}, :infinity)
+          display = display_prefix ++ [user_msg]
+
+          :ok =
+            GenServer.call(state.control_pid, {:publish_retry, item.turn_id, display}, :infinity)
+
           notify_retry_admission(item, :committed)
         end
 
@@ -4947,7 +4956,11 @@ defmodule Sigma.Agent do
     retained =
       request_messages
       |> Enum.filter(&Map.has_key?(by_id, &1.id))
-      |> Enum.map(&Map.fetch!(by_id, &1.id))
+      |> Enum.map(fn
+        # Legacy tool results can share a message id across turns.
+        %{role: :tool_result} = result -> result
+        message -> Map.fetch!(by_id, message.id)
+      end)
 
     summaries ++ retained
   end

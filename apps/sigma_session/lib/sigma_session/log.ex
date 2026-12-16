@@ -3,6 +3,7 @@ defmodule Sigma.Session.Log do
   Public API for session persistence and replay.
   """
 
+  alias Sigma.Agent.ToolCallIndex
   alias Sigma.Session.{EntryDecoder, EntryEncoder, Journal, Storage.JsonlFile}
   alias Sigma.Session.Journal.Index
 
@@ -336,6 +337,7 @@ defmodule Sigma.Session.Log do
          source_entry_id: node.entry["id"],
          checkpoint_entry_id: node.parent_id,
          context_messages: context_snapshot.messages,
+         display_messages: context_snapshot.display_messages,
          provider_context_messages: context_snapshot.context_messages,
          context_window: context_snapshot.context_window,
          provider_id: model_snapshot.provider_id,
@@ -745,52 +747,29 @@ defmodule Sigma.Session.Log do
   end
 
   defp validate_tool_pairs(messages) do
-    Enum.reduce_while(messages, {:ok, MapSet.new()}, fn message, {:ok, pending} ->
-      case update_pending_tool_calls(message, pending) do
-        {:ok, pending} -> {:cont, {:ok, pending}}
-        {:error, _reason} = error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, pending} ->
-        case MapSet.to_list(pending) do
-          [] ->
-            :ok
+    pairs = ToolCallIndex.history(messages)
 
-          [tool_call_id | _rest] ->
-            {:error, {:invalid_fork_boundary, {:unpaired_tool_call, tool_call_id}}}
-        end
+    problem =
+      Enum.find_value(pairs.entries, fn
+        {%{role: :assistant} = msg, _} ->
+          Enum.find_value(List.wrap(msg.content), fn
+            %{type: :tool_call, id: id} ->
+              unless MapSet.member?(pairs.calls, ToolCallIndex.key(msg, id)),
+                do: {:unpaired_tool_call, id}
 
-      {:error, _reason} = error ->
-        error
-    end
+            _ ->
+              nil
+          end)
+
+        {msg, status} when status in [:unmatched, :duplicate] ->
+          {:unmatched_tool_result, msg.tool_call_id}
+
+        _ ->
+          nil
+      end)
+
+    if problem, do: {:error, {:invalid_fork_boundary, problem}}, else: :ok
   end
-
-  defp update_pending_tool_calls(%{role: :assistant, content: content}, pending)
-       when is_list(content) do
-    tool_call_ids =
-      for item <- content,
-          tool_call_id = tool_call_id(item),
-          is_binary(tool_call_id) and tool_call_id != "",
-          do: tool_call_id
-
-    {:ok, Enum.reduce(tool_call_ids, pending, &MapSet.put(&2, &1))}
-  end
-
-  defp update_pending_tool_calls(%{role: :tool_result, tool_call_id: tool_call_id}, pending)
-       when is_binary(tool_call_id) and tool_call_id != "" do
-    if MapSet.member?(pending, tool_call_id) do
-      {:ok, MapSet.delete(pending, tool_call_id)}
-    else
-      {:error, {:invalid_fork_boundary, {:unmatched_tool_result, tool_call_id}}}
-    end
-  end
-
-  defp update_pending_tool_calls(_message, pending), do: {:ok, pending}
-
-  defp tool_call_id(%{type: :tool_call, id: id}), do: id
-  defp tool_call_id(%{"type" => "tool_call", "id" => id}), do: id
-  defp tool_call_id(_item), do: nil
 
   defp validate_fork_message(nil, _selected_id), do: :ok
   defp validate_fork_message(%{role: :assistant}, _selected_id), do: :ok

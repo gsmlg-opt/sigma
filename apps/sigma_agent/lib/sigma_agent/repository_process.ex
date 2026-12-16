@@ -581,6 +581,7 @@ defmodule Sigma.Agent.RepositoryProcess do
         ])
       )
       |> Keyword.put(:retry_admission_notify, {self(), admission_ref})
+      |> Keyword.put(:retry_display_messages, checkpoint.display_messages)
       |> Keyword.put(:provider_context_messages, checkpoint.provider_context_messages)
       |> Keyword.put(:context_window, checkpoint.context_window)
 

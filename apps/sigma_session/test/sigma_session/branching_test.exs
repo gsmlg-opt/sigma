@@ -329,6 +329,99 @@ defmodule Sigma.Session.BranchingTest do
   end
 
   @tag :tmp_dir
+  test "a repeated tool id cannot complete a different turn during replay or fork", %{
+    tmp_dir: dir
+  } do
+    source = Path.join(dir, "calls.jsonl")
+    target = Path.join(dir, "fork.jsonl")
+
+    call = fn turn ->
+      Message.assistant(turn, %{
+        metadata: %{turn_id: turn},
+        content: [%{type: :tool_call, id: "same", name: "read", arguments: %{}}]
+      })
+    end
+
+    result =
+      Message.tool_result("result", %{
+        tool_call_id: "same",
+        tool_name: "read",
+        content: "second output",
+        is_error: false
+      })
+
+    :ok = Log.persist_event(source, {:agent_start, dir})
+
+    for msg <- [
+          call.("first"),
+          call.("second"),
+          result,
+          Message.assistant("done", %{content: "ok"})
+        ] do
+      :ok = Log.persist_event(source, {:message_end, msg})
+    end
+
+    original = File.read!(source)
+    assert {:ok, snapshot} = Log.snapshot(source)
+    assert [%{content: [_]}, %{content: [_]}, _, _] = snapshot.display_messages
+
+    assert [%{content: []}, %{content: [%{id: "same"}]}, %{id: "result"}, _] =
+             snapshot.context_messages
+
+    assert {:error, {:invalid_fork_boundary, {:unpaired_tool_call, "same"}}} =
+             Log.fork_at_message(source, target, :all, dir)
+
+    refute File.exists?(target)
+    assert File.read!(source) == original
+  end
+
+  @tag :tmp_dir
+  test "replayed results sharing a message id settle the call once and prevent a misleading fork",
+       %{tmp_dir: dir} do
+    source = Path.join(dir, "duplicate.jsonl")
+    target = Path.join(dir, "fork.jsonl")
+
+    call =
+      Message.assistant("assistant", %{
+        content: [%{type: :tool_call, id: "c", name: "read", arguments: %{}}]
+      })
+
+    first =
+      Message.tool_result("r", %{
+        tool_call_id: "c",
+        tool_name: "read",
+        content: "first",
+        is_error: false
+      })
+
+    duplicate = %{first | content: "conflict", is_error: true}
+    :ok = Log.persist_event(source, {:agent_start, dir})
+
+    for msg <- [call, first, duplicate, Message.assistant("done", %{content: "ok"})] do
+      :ok = Log.persist_event(source, {:message_end, msg})
+    end
+
+    before = File.read!(source)
+    assert {:ok, snapshot} = Log.snapshot(source)
+
+    assert [%{id: "assistant"}, %{id: "r", is_error: false}, %{id: "done"}] =
+             snapshot.context_messages
+
+    assert [_, %{id: "r"}, %{id: "r"}, _] = snapshot.display_messages
+
+    assert {:ok, [_, _, _, %{"id" => duplicate_entry_id}, _]} = JsonlFile.read(source)
+
+    assert [%{entry_id: ^duplicate_entry_id, reason: {:orphaned_tool_result, "c"}}] =
+             snapshot.diagnostics
+
+    assert {:error, {:invalid_fork_boundary, {:unmatched_tool_result, "c"}}} =
+             Log.fork_at_message(source, target, :all, dir)
+
+    refute File.exists?(target)
+    assert File.read!(source) == before
+  end
+
+  @tag :tmp_dir
   test "fork rejects an assistant tool call without its result", %{tmp_dir: tmp_dir} do
     source = Path.join(tmp_dir, "source.jsonl")
     target = Path.join(tmp_dir, "target.jsonl")

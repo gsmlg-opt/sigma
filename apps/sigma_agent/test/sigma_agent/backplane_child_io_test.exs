@@ -827,6 +827,49 @@ defmodule Sigma.Agent.BackplaneChildIOTest do
     assert accepted["projected"]
   end
 
+  test "child followup preserves both results when successive calls reuse an id", ctx do
+    path = ctx.opts[:transcript_path]
+    :ok = Log.persist_event(path, {:agent_start, ctx.path})
+
+    for value <- ["one", "two"] do
+      call =
+        Message.assistant("assistant-" <> value, %{
+          content: [
+            %{type: :tool_call, name: "child_echo", id: "same", arguments: %{"value" => value}}
+          ]
+        })
+
+      result =
+        Message.tool_result("msg_tool_res_same", %{
+          tool_name: "child_echo",
+          tool_call_id: "same",
+          content: value,
+          is_error: false
+        })
+
+      for message <- [call, result], do: :ok = Log.persist_event(path, {:message_end, message})
+    end
+
+    io = start_supervised!({ChildIO, ctx.opts})
+    assert {:ok, prepared} = ChildIO.prepare(io, ctx.identity, ctx.authority, [])
+    conversation = start_supervised!({Conversation, prepared.options ++ [subscriber: self()]})
+    assert {:ok, _} = Conversation.prompt(conversation, "followup")
+    assert_terminal(ctx.identity.run_id)
+    assert_receive {:child_provider, request}
+
+    outputs =
+      for %{role: :tool_result, content: [%{text: text}]} <- request.context.messages, do: text
+
+    assert outputs == ["one", "two"]
+    next = %{ctx.identity | run_id: "child-run-2", public_run_id: "generation:child-run-2"}
+    assert {:ok, again} = ChildIO.prepare(io, next, ctx.authority, [])
+
+    assert ["one", "two"] ==
+             for(%{role: :tool_result} = result <- again.options[:messages], do: result.content)
+
+    refute_received {:child_tool, _, _}
+  end
+
   test "feedback stays out of JSONL until its assistant tool batch is complete", ctx do
     io = start_supervised!({ChildIO, ctx.opts})
     assert {:ok, prepared} = ChildIO.prepare(io, ctx.identity, ctx.authority, [])

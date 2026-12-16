@@ -181,6 +181,7 @@ defmodule Sigma.Agent.BackplaneEngineTest do
     @impl true
     def stream(params) do
       last = List.last(params.context.messages)
+      send(params.options[:test_pid], {:backplane_provider_messages, params.context.messages})
       send(params.options[:test_pid], {:backplane_provider_waiting, self(), last.content})
 
       receive do
@@ -739,6 +740,37 @@ defmodule Sigma.Agent.BackplaneEngineTest do
       "properties" => %{"kind" => %{"type" => "string", "enum" => [kind]}},
       "required" => ["kind"]
     }
+  end
+
+  @tag :tmp_dir
+  test "a stored legacy tool result id cannot stall admission of the next request", %{
+    tmp_dir: dir
+  } do
+    previous =
+      Enum.flat_map(["one", "two"], fn value ->
+        [
+          Message.assistant("previous-call-" <> value, %{
+            content: [%{type: :tool_call, name: "read", id: "same", arguments: %{}}]
+          }),
+          Message.tool_result("msg_tool_res_same", %{
+            tool_name: "read",
+            tool_call_id: "same",
+            content: value,
+            is_error: false
+          })
+        ]
+      end)
+
+    {:ok, agent} = start_blocking_agent(dir, messages: previous)
+    :ok = Sigma.Agent.subscribe(agent)
+    assert {:accepted, _} = Sigma.Agent.prompt(agent, "continue")
+    assert_receive {:backplane_provider_waiting, worker, "continue"}, 5_000
+    assert_receive {:backplane_provider_messages, context}
+    outputs = for %{role: :tool_result, content: [%{text: text}]} <- context, do: text
+    assert outputs == ["one", "two"]
+    send(worker, {:release_backplane_provider, "done"})
+    assert_receive {:agent_end, messages}, 5_000
+    assert Enum.drop(messages, -2) == previous
   end
 
   defp start_blocking_agent(dir, opts \\ []) do

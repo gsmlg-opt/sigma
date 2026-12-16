@@ -1274,6 +1274,22 @@ defmodule Sigma.Agent.RuntimeTest do
     :ok = Sigma.Session.Log.persist_event(source_path, {:agent_start, repo})
     :ok = Sigma.Session.Log.persist_event(source_path, {:message_end, first})
 
+    unfinished =
+      Sigma.Agent.Message.assistant("unfinished", %{
+        metadata: %{turn_id: "turn-first"},
+        content: [
+          %{
+            type: :tool_call,
+            id: "still-unknown",
+            name: "apply_patch",
+            arguments: "patch",
+            input_kind: :custom
+          }
+        ]
+      })
+
+    :ok = Sigma.Session.Log.persist_event(source_path, {:message_end, unfinished})
+
     :ok =
       Sigma.Session.Log.persist_event(
         source_path,
@@ -1309,6 +1325,10 @@ defmodule Sigma.Agent.RuntimeTest do
 
     assert result.retry_of_turn_id == "turn-second"
     assert result.turn_id != "turn-second"
+    assert_receive {:retry_committed, retry_id, [_, prior_call, _, replacement]}
+    assert retry_id == result.turn_id
+    assert replacement.id == result.message_id
+    assert [%{id: "still-unknown"}] = prior_call.content
 
     assert {:ok, duplicate} =
              Sigma.Agent.Runtime.retry_turn(repo, "source", sessions_dir, "second",
@@ -1324,9 +1344,12 @@ defmodule Sigma.Agent.RuntimeTest do
 
     assert Enum.map(after_snapshot.messages, & &1.id) == [
              "first",
+             "unfinished",
              "first-answer",
              result.message_id
            ]
+
+    assert Enum.at(after_snapshot.messages, 1).content == []
 
     assert List.last(after_snapshot.messages).metadata == %{
              "retry_of_turn_id" => "turn-second",

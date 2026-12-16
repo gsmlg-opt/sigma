@@ -10,6 +10,8 @@ defmodule Sigma.Agent.Backplane.PlanProjection do
   confirmed snapshot. This module never restores or executes a Plan process.
   """
 
+  alias Sigma.Agent.ToolCallIndex
+
   @max_steps 128
   @max_step_bytes 4_096
   @max_explanation_bytes 8_192
@@ -34,11 +36,17 @@ defmodule Sigma.Agent.Backplane.PlanProjection do
   def capture_state(_origin, _state), do: :ignore
 
   def latest(messages) when is_list(messages) do
-    Enum.reduce(messages, nil, fn message, previous ->
-      case published_snapshot(message) do
-        {:ok, snapshot} -> snapshot
-        :ignore -> previous
-      end
+    # An archived publication may outlive its call after compaction. Only
+    # ignore results proven to repeat a settlement on this branch.
+    Enum.reduce(ToolCallIndex.history(messages).entries, nil, fn
+      {_, :duplicate}, previous ->
+        previous
+
+      {message, _}, previous ->
+        case published_snapshot(message) do
+          {:ok, snapshot} -> snapshot
+          :ignore -> previous
+        end
     end)
   end
 

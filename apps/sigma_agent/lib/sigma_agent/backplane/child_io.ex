@@ -888,6 +888,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
         end
       end,
       context_window: fn -> GenServer.call(io, {:context_window, key}, :infinity) end,
+      tool_message: &canonical_message/2,
       build_context: fn messages, window, tools, on_activity ->
         prepare_context(
           io,
@@ -1228,16 +1229,11 @@ defmodule Sigma.Agent.Backplane.ChildIO do
     with {:ok, selected} <- apply(Writer, :context_snapshot, [state.writer]) do
       previous = Map.new(state.messages, &{&1.id, &1})
 
-      results =
-        for %{role: :tool_result} = message <- state.messages,
-            into: %{},
-            do: {message.tool_call_id, message}
-
       messages =
         Enum.map(messages, fn message ->
           canonical =
             case message do
-              %{role: :tool_result, tool_call_id: id} -> Map.get(results, id, message)
+              %{role: :tool_result} -> message
               _ -> Map.get(previous, message.id, message)
             end
 
@@ -1551,9 +1547,11 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       |> Enum.map(fn {raw, index} ->
         message = raw |> canonical_message(index) |> then(&restore_hook_message(state, &1))
 
-        if MapSet.member?(state.persisted, message.id),
-          do: Map.get(previous, message.id, message),
-          else: project_plan(state, message, raw)
+        cond do
+          raw.role == :tool_result -> message
+          MapSet.member?(state.persisted, message.id) -> Map.get(previous, message.id, message)
+          true -> project_plan(state, message, raw)
+        end
       end)
 
     messages

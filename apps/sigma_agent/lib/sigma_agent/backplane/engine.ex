@@ -396,6 +396,7 @@ defmodule Sigma.Agent.Backplane.Engine do
             Enum.all?(NativeTools.plugin_names(), &(&1 in catalog.authority.grants))
         ),
       context_window: fn -> ContextControls.request(self_owner, :window, turn_id) end,
+      tool_message: fn message, _index -> tool_message(message, turn_id) end,
       build_context: fn messages, window, tools, on_activity ->
         prepare_context(self_owner, turn_id, messages, window, tools, on_activity)
       end,
@@ -722,11 +723,6 @@ defmodule Sigma.Agent.Backplane.Engine do
           Enum.map(messages, fn
             %{role: :user, id: id} = message ->
               Map.get(users, id, message)
-
-            %{role: :tool_result, tool_call_id: call} = message ->
-              if message.id == "msg_tool_res_#{call}",
-                do: %{message | id: "msg_tool_res_#{turn_id}_#{call}"},
-                else: message
 
             message ->
               message
@@ -1427,7 +1423,12 @@ defmodule Sigma.Agent.Backplane.Engine do
 
   defp tool_message(%{role: :tool} = message, turn_id) do
     [normalized] = Sigma.Agent.Backplane.Provider.normalize_messages([message])
-    %{normalized | id: "msg_tool_res_#{turn_id}_#{message.tool_call_id}"}
+
+    %{
+      normalized
+      | id: "msg_tool_res_#{turn_id}_#{message.tool_call_id}",
+        metadata: Map.put(normalized.metadata, :turn_id, turn_id)
+    }
   end
 
   defp to_user_message(message), do: Message.user(message.id, message.content)

@@ -3,6 +3,8 @@ defmodule Sigma.Session.Journal do
   Pure validation and replay of one active session-journal branch.
   """
 
+  alias Sigma.Agent.ToolCallIndex
+
   alias Sigma.Session.{
     EntryDecoder,
     HookFeedback,
@@ -593,8 +595,10 @@ defmodule Sigma.Session.Journal do
     analysis = analyze_message_branch(nodes)
     {selected_compaction, compaction_diagnostics} = select_compaction(analysis)
 
-    display_messages = render_analyzed_messages(analysis.decoded_messages, selected_compaction)
-    {messages, repair_diagnostics} = repair_tool_message_sequence(display_messages, nodes)
+    {display_messages, message_nodes} =
+      render_analyzed_messages(analysis.decoded_messages, selected_compaction)
+
+    {messages, repair_diagnostics} = repair_tool_message_sequence(display_messages, message_nodes)
 
     diagnostics =
       analysis.message_diagnostics
@@ -642,7 +646,8 @@ defmodule Sigma.Session.Journal do
           if entry["type"] == "message" do
             case EntryDecoder.message(entry) do
               {:ok, message} ->
-                {[{position, message} | analysis.decoded_messages], analysis.message_diagnostics}
+                {[{position, {message, node}} | analysis.decoded_messages],
+                 analysis.message_diagnostics}
 
               {:error, reason} ->
                 {analysis.decoded_messages,
@@ -743,45 +748,40 @@ defmodule Sigma.Session.Journal do
   defp legacy_target_position(_target_id, _analysis), do: nil
 
   defp render_analyzed_messages(decoded_messages, nil) do
-    Enum.map(decoded_messages, fn {_position, message} -> message end)
+    decoded_messages |> Enum.map(&elem(&1, 1)) |> Enum.unzip()
   end
 
   defp render_analyzed_messages(decoded_messages, selected_compaction) do
     kept_messages =
-      for {position, message} <- decoded_messages,
+      for {position, pair} <- decoded_messages,
           position >= selected_compaction.target_position,
-          do: message
+          do: pair
 
-    [selected_compaction.summary | kept_messages]
+    Enum.unzip([{selected_compaction.summary, selected_compaction.node} | kept_messages])
   end
 
   # Provider APIs require every assistant tool call to have a matching result.
   # Interrupted sessions can persist an assistant message without that result.
   defp repair_tool_message_sequence(messages, nodes) do
-    call_ids =
-      for %{role: :assistant, content: content} <- messages,
-          %{type: :tool_call, id: id} <- List.wrap(content),
-          into: MapSet.new(),
-          do: id
-
-    result_ids =
-      for %{role: :tool_result, tool_call_id: id} <- messages,
-          into: MapSet.new(),
-          do: id
+    pairs = ToolCallIndex.history(messages)
 
     {repaired, diagnostics} =
-      Enum.map_reduce(messages, [], fn message, diagnostics ->
+      Enum.map_reduce(Stream.zip(pairs.entries, nodes), [], fn {{message, status}, node},
+                                                               diagnostics ->
         case message do
           %{role: :assistant, content: content} when is_list(content) ->
             {kept, removed} =
               Enum.split_with(content, fn
-                %{type: :tool_call, id: id} -> MapSet.member?(result_ids, id)
-                _ -> true
+                %{type: :tool_call, id: id} ->
+                  MapSet.member?(pairs.calls, ToolCallIndex.key(message, id))
+
+                _ ->
+                  true
               end)
 
             diagnostics =
               Enum.reduce(removed, diagnostics, fn %{id: id}, acc ->
-                [tool_repair_diagnostic(message, nodes, {:orphaned_tool_call, id}) | acc]
+                [tool_repair_diagnostic(node, {:orphaned_tool_call, id}) | acc]
               end)
 
             calls = MapSet.new(removed, & &1.id)
@@ -794,13 +794,8 @@ defmodule Sigma.Session.Journal do
 
             {%{message | content: kept, metadata: metadata}, diagnostics}
 
-          %{role: :tool_result, tool_call_id: id} = result ->
-            if MapSet.member?(call_ids, id) do
-              {result, diagnostics}
-            else
-              {nil,
-               [tool_repair_diagnostic(message, nodes, {:orphaned_tool_result, id}) | diagnostics]}
-            end
+          %{role: :tool_result, tool_call_id: id} when status in [:unmatched, :duplicate] ->
+            {nil, [tool_repair_diagnostic(node, {:orphaned_tool_result, id}) | diagnostics]}
 
           _ ->
             {message, diagnostics}
@@ -810,13 +805,11 @@ defmodule Sigma.Session.Journal do
     {Enum.reject(repaired, &is_nil/1), Enum.reverse(diagnostics)}
   end
 
-  defp tool_repair_diagnostic(message, nodes, reason) do
-    node = Enum.find(nodes, fn node -> get_in(node, [:entry, "message", "id"]) == message.id end)
-
+  defp tool_repair_diagnostic(node, reason) do
     %{
       kind: :message_repair,
-      entry_index: node && node.entry_index,
-      entry_id: node && node.entry["id"],
+      entry_index: node.entry_index,
+      entry_id: node.entry["id"],
       reason: reason
     }
   end
