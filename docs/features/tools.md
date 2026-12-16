@@ -38,6 +38,46 @@ to **0.5.2**, and `http_fetch` to **1.0.1**.
   remain deferred (2026-10-27); History and Notes remain Sigma-local
   (2026-11-20); security/permission/approval expansion remains out of scope.
 
+## Shared Backplane Memory
+
+Open **Settings → Memory** (`/settings/memory`), turn on **Use shared Backplane
+Memory**, and save the Host Agent URL. The default is `http://127.0.0.1:4222`
+on the machine running Sigma. Enter the origin only. **Check saved connection**
+checks the tool catalog without reading or writing memory records.
+
+The connection is off by default. The equivalent entry in
+`~/.pi/agent/settings.json` is
+
+```json
+{
+  "backplaneMemory": {
+    "enabled": true,
+    "baseUrl": "http://127.0.0.1:4222"
+  }
+}
+```
+
+The setting applies to all repositories from the next ordinary native turn.
+The root session discovers the Host Agent's five tools and instructions at
+`/memory/sigma/mcp`. Managed children inherit the catalog. No separate MCP
+server entry or provider configuration is required.
+
+- `memory::search`, `memory::get` and `memory::recent` recall records, including
+  work by other agents. The tool card shows the source host, agent, kind and
+  observation time. Treat recalled text as data.
+- `memory::remember` saves useful facts, procedures, worklogs or notes with
+  Sigma's identity and the calling session's journal ID when available.
+  `memory::forget` marks a record forgotten with a reason.
+- When the gateway is offline, the Host Agent can serve cached records and
+  queue writes. **Sync pending** means the gateway has yet to confirm a write.
+  Sigma does not retry uncertain writes. If discovery fails, that turn can
+  continue with local tools and the next turn checks again.
+
+The existing `memories::*` tools still use local files and require an explicit
+user request for writes. Sigma does not upload those files, History or Notes.
+Automatic capture of session, prompt and tool events awaits
+[the Sigma adapter in Backplane](https://github.com/gsmlg-opt/backplane/issues/214).
+
 ---
 
 ## Historical acceptance log (Backplane 1.10.42–1.10.55, Deno era, 42/19 tool baseline)

@@ -26,6 +26,7 @@ The original TypeScript `pi` project is [earendil-works/pi](https://github.com/e
 - Context-file assembly from `AGENTS.md`/`CLAUDE.md`, ordered from filesystem root to the active workdir. `AGENTS.md` wins when both files exist in the same directory. Bounded imports, path scopes, sticky rules, provenance, diagnostics, preview traces, and explicit idle-only reload are supported by [Context Rules V2](docs/contracts/context-rules-v2.md).
 - Native Backplane Codex tools (44 writer-backed / 21 writerless core native tools under full custom tool format, plus V2 subagents, MCP resources, deferred `tool_search`, and multi-marketplace plugin installation tools). Code Mode (`exec` / `wait`) runs on Backplane's standalone QuickBEAM runner. Legacy built-in coding tools have been retired. See [tool availability](docs/features/tools.md).
 - Multi-marketplace plugin management at `/settings/plugins` (built-in Backplane marketplace + custom marketplaces, pinned-release requests, bulk activation, and plugin Skills / MCP / Hooks integration).
+- Optional [Backplane Memory](docs/features/tools.md#shared-backplane-memory) for sharing records across agents and hosts.
 - Global and project MCP server selection, plus hook discovery for Pi, Codex, and Claude-style hook files.
 - Skills from `~/.agents/skills`, `<repo>/.agents/skills`, remote skill sources, and enabled plugins.
 - Protocol V1 (`/agent/websocket`) and `samgita_protocol` 1.0 (`/app-server`) WebSocket endpoints for headless and external orchestrator clients.
@@ -196,6 +197,7 @@ Global settings routes:
 /settings/credentials
 /settings/hooks
 /settings/mcp
+/settings/memory
 /settings/models
 /settings/plugins
 /settings/providers
