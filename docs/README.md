@@ -38,6 +38,7 @@
 | --- | --- |
 | [hooks/](features/hooks/) | Hook 系统设计、PRD、实现与生命周期计划 |
 | [session-ui/](features/session-ui/) | Session UI Observability V2：PRD、契约、实施计划与报告 |
+| [session-behavior.md](features/session-behavior.md) | 连续对话、上下文压缩、工具结果归属、重试与分支的行为回归场景 |
 | [tools.md](features/tools.md) | 当前工具可用性、旧内置工具退役边界与后续 Codex 接入 |
 | [providers.md](features/providers.md) | Provider 扩展 playbook：OpenAI-compat 配置、`stream_normalized`、错误/取消/fixture 清单 |
 

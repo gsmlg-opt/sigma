@@ -14,8 +14,14 @@ four files, 5 MiB per file, 10 MiB total). Images cannot accompany slash command
 Text drafts survive refresh in sessionStorage for each session. Pending image
 files survive in-app navigation but must be reattached after a full reload.
 An admitted submission clears only its unchanged draft. Rejections and
-disconnections preserve it. Prompts sent during a turn retain the runtime's
-steering/follow-up admission semantics, and **Stop** cancels the active turn.
+disconnections preserve it. If a turn starts in a different tab before **Send**
+arrives, choose how to deliver the saved draft.
+
+During a turn, **Steer current turn** sends a correction at the next provider
+or tool boundary. **Queue for next turn** saves a follow-up for later. Both
+counts update across tabs. **Stop** targets the displayed turn. If an admitted
+correction expires or a prompt hook stops its delivery, the sending tab shows a
+warning and leaves newer drafts intact.
 
 Scrolling up pauses automatic following; **Jump to latest** resumes it. Message
 updates carry per-message sequences, and reconnect requests a canonical
@@ -85,6 +91,15 @@ These operations change conversation/session history only. They never roll back
 workspace files, Git state, commands already run, or external requests. A fork
 shares the source working directory unless the host explicitly provides an
 isolated directory.
+
+## Checking File Changes
+
+Open **Diff** to compare current Git changes in **Workspace (Git)** with
+recorded patch results in **By turn**. The latter follows the newest turn
+with patches until you select a turn. A fork carries independent copies of
+complete net diffs for its selected history. **Tool results only** indicates
+that a complete snapshot is unavailable. A requested patch can remain
+unconfirmed even if the tool returned a response.
 
 ## Refresh and Recovery
 

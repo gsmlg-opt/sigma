@@ -129,7 +129,8 @@ context = %{
   PublicRuntime.execute(prompt, context)
 
 # 流式事件：{:sigma_protocol, ^sub_id, %Envelope{}}
-# 终端：turn.completed | turn.failed | turn.cancelled | session.error
+# 轮次终态由 turn.completed、turn.failed 或 turn.cancelled 表示。
+# session.error 还可能仅表示一条已排队的引导消息过期。
 # 仅应用 cursor > watermark 的后续事件；metrics.changed 仅在 metrics.v1 已启用时出现。
 
 # 可选取消：
@@ -137,7 +138,7 @@ context = %{
 PublicRuntime.execute(cancel, context)
 ```
 
-事件顺序（典型）：`prompt.admitted` → `turn.started` → `message.*` / `tool.*` → 终端事件。列表见 `Envelope.events/0`。
+一次普通对话依次出现 `prompt.admitted`、`turn.started`、消息和工具事件、轮次终态。同一轮调用工具后再次请求模型时，沿用原来的 turn ID。带 `expectedTurnId` 的引导消息如果在本轮结束前未被消费，订阅端会收到 `session.error`，可用 `prompt_rejected` 的 `details.messageId` 对应到原消息。事件列表见 `Envelope.events/0`。
 
 ---
 
@@ -249,8 +250,9 @@ Sigma 在现有 Phoenix endpoint 上以 samgita_protocol 1.0 暴露会话面，�
 - **预配置 REST-only 独立模式（`mode: "rest_only"`）**：仅通过 `Sigma.Ai.HTTP` 调用 `POST /api/agent/connect` 与后续管理回调，不建立 WebSocket 连接。
 - **Attempt 持久账本、租约续期、Rebind 与幂等回报**：所有 claim/start/renew/rebind/report 写请求携带稳定 UUID `command_id`、适用 `expected_version` 与所有权 `proof`（单独存 `0600` 租约文件且在 `format_status/1` 中脱敏，绝不写入事件或日志）。断线重连或进程重启后先只读核对本地会话 JSONL，再按协议调用 `POST .../rebind` 绑定到新连接并沿用原 `report_command_id` 恢复回报，同一 `attempt_id` 绝不启动第二份本地任务。遇到 `lease_expired` 停止当前所有者续期/盲目回报；遇到 `stale_connection` 保留 `completed_unreported` 状态待重连 rebind 后恢复。
 
-**thread_id**：`<base64url-无填充(已注册仓库绝对路径)>.<session_id>`，与路由 `:repository` 同一编码；
-UI / Protocol V1 创建的会话可直接拼出。解析失败、仓库未注册、会话 journal 不存在 → `not_found`。
+**thread_id** 通常为 `<base64url(已注册仓库绝对路径)>.<session_id>`，路径编码与路由 `:repository` 一致，省略填充。整个 ID 超过 256 字节时，仓库部分改为 `~<base64url(sha256(已注册仓库绝对路径))>`，由宿主在注册仓库中解析。两种形式都以第一个点分隔，保留 session ID 内的点号。
+
+客户端应复用返回的 ID。对 UI 或 Protocol V1 已创建的会话，Elixir 宿主可调用 `Sigma.Web.SamgitaHost.ThreadId.encode/2`。此规则只改变协议标识，原会话目录和仓库目录名长度限制保持不变。解析失败、仓库未注册或会话 journal 不存在时返回 `not_found`。
 
 | 请求 | Sigma 命令 | 结果 |
 | --- | --- | --- |

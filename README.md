@@ -139,12 +139,18 @@ Direct provider calls can also read environment fallbacks, but the LiveView flow
 4. Prompt the agent; tool calls stream back through LiveView and may request approval depending on policy.
 5. Fork a session when you want a new branch of the same conversation history.
 
-During an active turn, send a message in the Web composer to steer the agent at
-its next provider or tool boundary. Select **Queue for next turn** to send a
-follow-up after the current turn finishes. If the displayed turn has already
-ended, the composer retains the rejected correction as a draft. Cancelling a turn
-cooperatively reaches provider transports and interruptible tools without
-terminating the session Agent.
+During an active turn, **Steer current turn** sends a correction at the next
+provider or tool boundary. Choose **Queue for next turn** to run a follow-up
+afterwards. The composer shows both queue counts as work arrives and is consumed.
+If another client starts a turn before **Send** arrives, the draft stays in the
+composer. **Steer current turn** and **Stop** target the displayed turn. A stale
+correction stays in the draft. If an accepted correction expires in the queue,
+the sending page shows a warning and leaves any newer draft intact.
+
+The **By turn** diff view follows the latest turn until you select one. It
+shows a saved net diff only when the selected history covers the recorded
+patches. Otherwise, it shows paths supported by tool results and flags missing
+outcomes. See the [session regression scenarios](docs/features/session-behavior.md).
 
 Session lifecycle changes are serialized through `Sigma.Agent.Runtime`.
 Switching, forking, or adopting a session during an active provider, tool,

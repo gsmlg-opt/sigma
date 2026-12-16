@@ -386,9 +386,9 @@ Omitting them keeps the default behaviour.
 - `prompt.submit` `"admission": "reject_if_busy"`: when a turn is running the
   prompt is rejected with `{:prompt_rejected, :turn_active}` and nothing is
   queued. Any other `admission` value fails with `invalid_admission`.
-- `prompt.steer` `"expectedTurnId"`: with no running turn, or a running turn under
-  a different id, the prompt is rejected with `{:prompt_rejected, :turn_mismatch}`;
-  no turn starts and nothing is queued.
+- `prompt.steer` with `"expectedTurnId"` requires a matching running turn. An
+  absent, different or cancelling turn yields `turn_mismatch`. Session operations
+  can still reject admission with `session_busy`.
 - `turn.cancel` `"expectedTurnId"`: when a turn is running under a different id the
   command fails with `turn_mismatch` and the turn keeps running. Otherwise the
   results are unchanged (`cancelling`, `already_cancelling`, `already_cancelled`,
@@ -401,6 +401,14 @@ rejections surface as `session.error` with code `prompt_rejected` and
 accepts the same options: `Sigma.Agent.prompt/3` and `steer/3` take
 `admission: :reject_if_busy` and `expected_turn_id:`, and `Sigma.Agent.cancel/2`
 takes `expected_turn_id:`.
+
+`queued_as_steering` acknowledges queue admission. If the target settles before
+consumption, the Agent removes that correction and emits `session.error` with
+code `prompt_rejected`, `details.reason` set to `turn_mismatch` and
+`details.messageId` set to the admitted message id. If a prompt hook stops
+delivery, the same event carries reason `prompt_hook_rejected`. Match the id to
+the original admission. The turn has its own terminal event. Follow-ups keep
+their place in the queue.
 
 ## Message deltas
 
@@ -502,6 +510,12 @@ the PublicRuntime contract; LiveView host wiring remains pending.
 
 ## Metrics V1
 
+Each logical turn emits one `turn.started` before its first message, including
+for clients without `metrics.v1`. Additional provider requests after tools
+belong to the same turn. Repeated delivery of the same start fact consumes no
+additional cursor. Only clients with `metrics.v1` also receive the corresponding
+`metrics.changed` event.
+
 With `metrics.v1` enabled, durable and live request, turn, tool, compaction, and
 operation facts arrive as `metrics.changed`:
 
@@ -555,6 +569,12 @@ envelope ID is the fallback operation ID, so an identical repeat is idempotent;
 reusing it with different arguments is a conflict. Busy or stale-source
 operations fail instead of performing the requested branch mutation; durable
 operation audit facts may still record the attempt and result.
+
+Fork copies complete per-turn diffs for the selected branch into independent
+storage. If copying fails after publication, `turn_diff_fork_failed` includes
+`details.created = true` and `details.targetSessionId`. Open that target to
+inspect the retained history. Repeating the same command returns the recorded
+outcome.
 
 Retry, Resend, and Fork never roll back files, Git state, tool effects, or
 external services. Forked sessions share the selected working directory unless
