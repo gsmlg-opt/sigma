@@ -530,18 +530,32 @@ defmodule Sigma.Agent.ProtocolSubscription do
     end
   end
 
-  def handle_info({:metrics, fact, attrs} = raw_event, state) do
-    if "metrics.v1" in state.capabilities do
-      case track_metric_event(fact, attrs, state) do
-        {:duplicate, state} ->
-          {:noreply, state}
+  # :turn_start is a Provider request boundary, including requests after
+  # tools. Only the Agent's turn_started fact starts a logical V1 turn.
+  def handle_info({:turn_start}, state), do: {:noreply, state}
 
-        {:deliver, state} ->
-          {event, turn_id} = ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id)
-          {:noreply, deliver(event, %{state | turn_id: turn_id})}
+  def handle_info({:metrics, fact, attrs} = raw_event, state) do
+    metrics? = "metrics.v1" in state.capabilities
+
+    with true <- metrics? or fact == :turn_started,
+         {:deliver, state} <- track_metric_event(fact, attrs, state) do
+      state =
+        if fact == :turn_started do
+          id = metric_value(attrs, :turn_id)
+          {started, _} = ProtocolEventMapper.map({:turn_start}, state.session_id, id)
+          deliver(started, %{state | turn_id: id})
+        else
+          state
+        end
+
+      if metrics? do
+        {event, turn_id} = ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id)
+        {:noreply, deliver(event, %{state | turn_id: turn_id})}
+      else
+        {:noreply, state}
       end
     else
-      {:noreply, state}
+      _ -> {:noreply, state}
     end
   end
 

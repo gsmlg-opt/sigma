@@ -422,7 +422,8 @@ defmodule Sigma.Agent.BackplaneLifetimeContinuationTest do
         send(owner, {:queued_recovery, info, old_task})
       end)
 
-    assert_receive {:queued_recovery, _info, old_task}
+    assert_receive {:queued_recovery, %{turn_id: queued_id}, old_task}
+    assert_receive {:recovery_started, %{source_run_id: ^source, turn_id: ^queued_id}}, 5_000
     assert_receive {:continuation_provider, provider, request}, 5_000
     assert request.turn_id != source
 

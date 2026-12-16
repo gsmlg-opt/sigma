@@ -249,7 +249,7 @@ function Composer(props) {
         if (connected && !synchronizing) addFiles(Array.from(event.dataTransfer.files))
       }
     },
-    onStop: () => bridge.send("stop", {}).catch((error) => setError(error.message)),
+    onStop: () => bridge.send("stop", { target_turn_id: turnId }).catch((error) => setError(error.message)),
     onSubmitError: (error) => setError(error.message),
     onSubmit: async ({ value, files }) => {
       setError("")

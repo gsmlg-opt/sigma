@@ -37,6 +37,45 @@ defmodule Sigma.Agent.BackplanePatchFunctionalTest do
     %{dir: dir, path: Path.join(dir, "patch-root.jsonl")}
   end
 
+  test "a tool round trip is one protocol turn with and without metrics", c do
+    agent = session!(c)
+
+    subscriptions =
+      for capabilities <- [[], ["metrics.v1"]] do
+        {:ok, id} =
+          Sigma.Agent.ProtocolSubscription.attach(agent, "patch-root", self(),
+            capabilities: capabilities
+          )
+
+        {id, capabilities}
+      end
+
+    root = prompt!(agent)
+    turn = root.params.turn_id
+    root = call!(root, "apply_patch", fixture_patch!(c.dir, "relay"))
+    finish_root!(agent, root)
+
+    for {id, capabilities} <- subscriptions do
+      events = collect_turn(id, [])
+      assert :ok = Sigma.Agent.ProtocolSubscription.detach(id, self())
+      assert Enum.count(events, &(&1.type == "turn.started")) == 1
+      assert Enum.all?(events, &(&1.turn_id == turn))
+      assert Enum.map(events, & &1.payload["cursor"]) == Enum.to_list(1..length(events))
+      assert Enum.any?(events, &(&1.type == "metrics.changed")) == "metrics.v1" in capabilities
+
+      assert Enum.find_index(events, &(&1.type == "turn.started")) <
+               Enum.find_index(events, &(&1.type == "message.started"))
+    end
+  end
+
+  defp collect_turn(id, acc) do
+    assert_receive {:sigma_protocol, ^id, event}, 5_000
+
+    if event.type == "turn.completed",
+      do: Enum.reverse([event | acc]),
+      else: collect_turn(id, [event | acc])
+  end
+
   test "root multioperation raw patch retains complete results and recreates without replay", c do
     patch = fixture_patch!(c.dir, "root")
     agent = session!(c)

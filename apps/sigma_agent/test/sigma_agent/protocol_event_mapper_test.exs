@@ -61,6 +61,23 @@ defmodule Sigma.Agent.ProtocolEventMapperTest do
     assert get_in(decoded.payload, ["message", "content", Access.at(0), "arguments"]) == arguments
   end
 
+  test "undelivered steering is reported with the original message id without ending the turn" do
+    for {reason, code} <- [
+          {:turn_mismatch, "turn_mismatch"},
+          {"hook output", "prompt_hook_rejected"}
+        ] do
+      {event, "turn"} =
+        ProtocolEventMapper.map({:prompt_rejected, "steer-id", reason}, "session", "turn")
+
+      assert {:ok, encoded} = Codec.encode(event)
+      assert {:ok, decoded} = Codec.decode(encoded)
+      assert decoded.type == "session.error"
+      assert decoded.turn_id == "turn"
+      assert decoded.error.code == "prompt_rejected"
+      assert decoded.error.details == %{"messageId" => "steer-id", "reason" => code}
+    end
+  end
+
   test "queued follow-up keeps the current stream correlated to its active turn" do
     accepted =
       {:prompt_admitted, :accepted, %{message_id: "initial-message", turn_id: "turn-current"}}

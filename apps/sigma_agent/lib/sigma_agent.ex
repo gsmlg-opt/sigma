@@ -866,7 +866,7 @@ defmodule Sigma.Agent do
         |> fence_goal_admission(:cancelled)
 
       Enum.each(state.prompt_queue.follow_up, &release_resources(&1.prepared_resources))
-      state = %{state | prompt_queue: PromptQueue.new()}
+      state = put_prompt_queue(state, PromptQueue.new())
 
       case handle_call(:cancel, from, state) do
         {:reply, {:error, reason}, state} when reason != :no_active_turn ->
@@ -1116,11 +1116,10 @@ defmodule Sigma.Agent do
     if state.turn_state.turn_id == turn_id do
       case PromptQueue.ack(state.prompt_queue, :steering, message_id) do
         {:ok, queue} ->
-          state = %{
+          state =
             state
-            | prompt_queue: queue,
-              async_reply_messages: Map.delete(state.async_reply_messages, message_id)
-          }
+            |> put_prompt_queue(queue)
+            |> Map.update!(:async_reply_messages, &Map.delete(&1, message_id))
 
           {:reply, :ok, refresh_async_interactions(state)}
 
@@ -1283,7 +1282,7 @@ defmodule Sigma.Agent do
         case PromptQueue.remove(state.prompt_queue, :follow_up, turn_id) do
           {:ok, item, queue} ->
             release_resources(item.prepared_resources)
-            {:reply, :ok, %{state | prompt_queue: queue}}
+            {:reply, :ok, put_prompt_queue(state, queue)}
 
           {:error, :prompt_not_found} ->
             {:reply, {:error, :prompt_not_found}, state}
@@ -1640,7 +1639,10 @@ defmodule Sigma.Agent do
         %{host_recovery_task: %{pid: pid}, pending_host_prompt: pending} = state
       )
       when not is_nil(pending) do
-    unless pending.cancelled?, do: emit(state, {:recovery_started, info})
+    unless pending.cancelled? do
+      emit(state, {:recovery_started, Map.put(info, :turn_id, pending.item.turn_id)})
+    end
+
     {:noreply, state}
   end
 
@@ -2626,7 +2628,8 @@ defmodule Sigma.Agent do
             reject_prompt(state, opts, :turn_active)
 
           mode == :steering and is_binary(expected_turn_id) and
-              expected_turn_id != state.turn_state.turn_id ->
+              (expected_turn_id != state.turn_state.turn_id or
+                 state.turn_state.phase == :cancelling) ->
             reject_prompt(state, opts, :turn_mismatch)
 
           true ->
@@ -2641,6 +2644,13 @@ defmodule Sigma.Agent do
     {{:rejected, reason}, state}
   end
 
+  defp put_prompt_queue(%{prompt_queue: queue} = state, queue), do: state
+
+  defp put_prompt_queue(state, queue) do
+    notify_subscribers(state, {:prompt_queue_changed, PromptQueue.counts(queue)})
+    %{state | prompt_queue: queue}
+  end
+
   defp enqueue_prompt(state, item, mode) do
     state = fence_goal_admission(state, :superseded)
     item = if mode == :steering, do: %{item | turn_id: state.turn_state.turn_id}, else: item
@@ -2648,7 +2658,7 @@ defmodule Sigma.Agent do
     queue = PromptQueue.enqueue(state.prompt_queue, mode, item)
     result = if mode == :steering, do: :queued_as_steering, else: :queued_as_follow_up
     info = prompt_info(item, item.turn_id)
-    state = %{state | prompt_queue: queue}
+    state = put_prompt_queue(state, queue)
     emit(state, {:prompt_admitted, result, info})
     emit_prompt_telemetry(state, result)
     {{result, info}, state}
@@ -2671,6 +2681,7 @@ defmodule Sigma.Agent do
          %{
            message_id: "msg_user_#{random_id(8)}",
            turn_id: "turn_#{random_id(8)}",
+           expected_turn_id: Keyword.get(opts, :expected_turn_id),
            content: content,
            attachments: Keyword.get(opts, :attachments),
            retry_of_turn_id: Keyword.get(opts, :retry_of_turn_id),
@@ -2786,9 +2797,11 @@ defmodule Sigma.Agent do
           state = %{
             state
             | async_reply_messages:
-                Map.put(state.async_reply_messages, queued.message_id, queued.turn_id),
-              prompt_queue: PromptQueue.enqueue(state.prompt_queue, :steering, queued)
+                Map.put(state.async_reply_messages, queued.message_id, queued.turn_id)
           }
+
+          state =
+            put_prompt_queue(state, PromptQueue.enqueue(state.prompt_queue, :steering, queued))
 
           {:queued_as_steering, state, queued}
         end
@@ -2837,18 +2850,18 @@ defmodule Sigma.Agent do
   defp finish_async_interactions(%{writer: nil} = state, _turn_id, _outcome), do: state
 
   defp finish_async_interactions(state, turn_id, outcome) do
+    steering =
+      Enum.reject(state.prompt_queue.steering, fn item ->
+        item.turn_id == turn_id and
+          Map.has_key?(Map.get(item, :metadata, %{}), "async_interaction")
+      end)
+
+    state = put_prompt_queue(state, %{state.prompt_queue | steering: steering})
+
     state = %{
       state
       | async_reply_messages:
-          Map.reject(state.async_reply_messages, fn {_id, turn} -> turn == turn_id end),
-        prompt_queue: %{
-          state.prompt_queue
-          | steering:
-              Enum.reject(state.prompt_queue.steering, fn item ->
-                item.turn_id == turn_id and
-                  Map.has_key?(Map.get(item, :metadata, %{}), "async_interaction")
-              end)
-        }
+          Map.reject(state.async_reply_messages, fn {_id, turn} -> turn == turn_id end)
     }
 
     state = refresh_async_interactions(state)
@@ -3099,6 +3112,9 @@ defmodule Sigma.Agent do
     end
 
     state = release_turn_resources(state)
+    {expired, queue} = PromptQueue.expire_steering(state.prompt_queue, turn_id)
+    Enum.each(expired, &emit(state, {:prompt_rejected, &1.message_id, :turn_mismatch}))
+    state = put_prompt_queue(state, queue)
     state = finish_async_interactions(state, turn_id, outcome)
 
     state = %{
@@ -3137,7 +3153,7 @@ defmodule Sigma.Agent do
         maybe_goal_idle(state)
 
       {item, queue} ->
-        state = %{state | prompt_queue: queue}
+        state = put_prompt_queue(state, queue)
         emit(state, {:prompt_consumed, :follow_up, prompt_info(item, item.turn_id)})
         start_turn(state, item)
     end
@@ -3192,7 +3208,7 @@ defmodule Sigma.Agent do
           %{item | continuation_source: source, continuation_pending?: true}
         end
 
-      start_turn(%{state | prompt_queue: queue}, item)
+      start_turn(put_prompt_queue(state, queue), item)
     else
       maybe_start_follow_up(state, :failed)
     end

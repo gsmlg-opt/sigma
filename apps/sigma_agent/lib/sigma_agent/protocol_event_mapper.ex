@@ -98,6 +98,13 @@ defmodule Sigma.Agent.ProtocolEventMapper do
     end
   end
 
+  def map({:prompt_rejected, message_id, reason}, session_id, turn_id)
+      when reason == :turn_mismatch or is_binary(reason) do
+    code = if reason == :turn_mismatch, do: "turn_mismatch", else: "prompt_hook_rejected"
+    details = %{"messageId" => message_id, "reason" => code}
+    {session_error(session_id, turn_id, {:prompt_rejected, details}), turn_id}
+  end
+
   def map({:turn_start}, session_id, turn_id),
     do: event("turn.started", session_id, %{}, turn_id)
 
@@ -241,6 +248,9 @@ defmodule Sigma.Agent.ProtocolEventMapper do
 
   def map({:prompt_consumed, :follow_up, %{turn_id: turn_id}}, _session_id, _active_turn_id),
     do: {nil, turn_id}
+
+  def map({:recovery_started, %{turn_id: id}}, _session_id, _active_turn_id),
+    do: {nil, id}
 
   def map({:approval_required, tool_call_id, tool_name}, session_id, turn_id) do
     error = Error.new("approval_required", "Approval is required before execution can continue.")

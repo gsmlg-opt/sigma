@@ -809,6 +809,11 @@ defmodule Sigma.Web.SessionLiveTest do
       %{runtime: %{active: true, turnId: turn_id}} = chat_snapshot(view)
       assert is_binary(turn_id)
 
+      for text <- ["late submit", "/init"] do
+        render_hook(view, "chat.send", Map.merge(params, %{"text" => text, "intent" => "send"}))
+        assert_reply(view, %{status: "error", message: "A turn is already running." <> _})
+      end
+
       correction = Map.merge(params, %{"text" => "correct course", "intent" => "steer"})
       render_hook(view, "chat.send", correction)
       assert_reply(view, %{status: "error"})
@@ -828,16 +833,73 @@ defmodule Sigma.Web.SessionLiveTest do
       )
 
       assert_reply(view, %{status: "ok", admission: "queued_as_follow_up"})
+      assert %{steeringCount: 1, followUpCount: 1} = chat_snapshot(view).runtime
+      {:ok, observer, _} = live_loaded(conn, session_path(session_id))
+
+      assert %{turnId: ^turn_id, steeringCount: 1, followUpCount: 1} =
+               chat_snapshot(observer).runtime
+
       send(first, :release_web_provider)
       assert_receive {:prompt_consumed, :steering, %{turn_id: ^turn_id}}, 5_000
       assert_receive {:web_provider_waiting, steered, "correct course"}, 5_000
+      assert %{steeringCount: 0, followUpCount: 1} = chat_snapshot(observer).runtime
       send(steered, :release_web_provider)
       assert_receive {:turn_completed, ^turn_id}, 5_000
       assert_receive {:web_provider_waiting, second, "second"}, 5_000
       next_turn_id = chat_snapshot(view).runtime.turnId
       assert is_binary(next_turn_id) and next_turn_id != turn_id
+      assert %{steeringCount: 0, followUpCount: 0} = chat_snapshot(observer).runtime
+      refute has_element?(view, "#flash-info", "Prompt queued as follow-up.")
+
+      for terminal <- [{:turn_completed, turn_id}, {:turn_failed, turn_id}, {:agent_end, []}] do
+        send(view.pid, terminal)
+        assert %{active: true, turnId: ^next_turn_id} = chat_snapshot(view).runtime
+      end
+
+      render_hook(view, "chat.stop", Map.put(params, "target_turn_id", turn_id))
+      assert_reply(view, %{status: "error"})
+      assert %{active: true, turnId: ^next_turn_id} = chat_snapshot(view).runtime
+
       send(second, :release_web_provider)
       assert_receive {:turn_completed, ^next_turn_id}, 5_000
+    end)
+  end
+
+  test "only the sender gets a warning when Stop expires undelivered steering", %{conn: conn} do
+    write_selectable_provider_configs()
+    session_id = unique_session_id("react-expired-steering")
+    Phoenix.PubSub.subscribe(Sigma.Web.PubSub, session_topic(@workdir, session_id))
+    Application.put_env(:sigma_web, :blocking_provider_pid, self())
+    on_exit(fn -> Application.delete_env(:sigma_web, :blocking_provider_pid) end)
+
+    with_mock_provider(BlockingTurnProvider, fn ->
+      {:ok, view, _} = live_loaded(conn, session_path(session_id))
+      {:ok, observer, _} = live_loaded(conn, session_path(session_id))
+      params = %{"id" => "messages", "conversation_id" => session_id, "text" => "first"}
+      render_hook(view, "chat.send", params)
+      assert_reply(view, %{status: "ok", admission: "accepted"})
+      assert_receive {:web_provider_waiting, _first, "first"}, 5_000
+      turn = chat_snapshot(view).runtime.turnId
+      target = Map.put(params, "target_turn_id", turn)
+
+      render_hook(
+        view,
+        "chat.send",
+        Map.merge(target, %{"text" => "new instruction", "intent" => "steer"})
+      )
+
+      assert_reply(view, %{status: "ok", admission: "queued_as_steering"})
+      render_hook(view, "chat.stop", target)
+      assert_reply(view, %{status: "ok"})
+      assert_receive {:turn_cancelled}, 5_000
+      assert_eventually(fn -> render(view) =~ "Your steering message was not delivered" end)
+      refute has_element?(view, "#flash-info", "Prompt queued as steering input.")
+      send(view.pid, {:upstream_cancel_status, %{target: "Turn"}, %{outcome: :unknown}})
+      assert has_element?(view, "#flash-info", "upstream stop is unconfirmed")
+      refute has_element?(view, "#flash-info", "Success!")
+      refute render(observer) =~ "Your steering message was not delivered"
+      assert %{active: false, steeringCount: 0} = chat_snapshot(view).runtime
+      refute Enum.any?(chat_snapshot(view).messages, &(&1.content == "new instruction"))
     end)
   end
 
@@ -931,12 +993,57 @@ defmodule Sigma.Web.SessionLiveTest do
 
     assert {:noreply, recovering} =
              Sigma.Web.SessionLive.handle_info(
-               {:recovery_started, %{source_run_id: source}},
+               {:recovery_started, %{source_run_id: source, turn_id: "queued-follow-up"}},
                observed
              )
 
+    assert recovering.assigns.turn_id == "queued-follow-up"
     assert recovering.assigns.runtime_status == :session_operation
     assert recovering.assigns.turn_in_flight
+  end
+
+  test "a late status from a previous turn cannot retarget the running composer" do
+    socket =
+      recovery_socket(
+        agent: nil,
+        turn_id: "current",
+        turn_in_flight: true,
+        runtime_status: :running_tools
+      )
+
+    for phase <- [:completed, :streaming_provider] do
+      status = %{phase: phase, turn_id: "previous", context_policy: %{context_limit: 256_000}}
+
+      assert {:noreply, updated} =
+               Sigma.Web.SessionLive.handle_async(:agent_status, {:ok, status}, socket)
+
+      assert %{active: true, turnId: "current", phase: :running_tools} =
+               recovery_chat_snapshot(updated).runtime
+    end
+  end
+
+  test "a previous active status cannot revive the composer after a newer turn settles" do
+    socket =
+      recovery_socket(
+        agent: nil,
+        turn_id: "current",
+        turn_in_flight: false,
+        runtime_status: :completed
+      )
+
+    status = %{
+      phase: :streaming_provider,
+      turn_id: "previous",
+      context_policy: %{context_limit: 256_000}
+    }
+
+    assert {:noreply, updated} =
+             Sigma.Web.SessionLive.handle_async(:agent_status, {:ok, status}, socket)
+
+    assert updated.assigns.turn_id == "current"
+
+    assert %{active: false, turnId: nil, phase: :completed} =
+             recovery_chat_snapshot(updated).runtime
   end
 
   @tag :automatic_recovery_ui
@@ -958,10 +1065,16 @@ defmodule Sigma.Web.SessionLiveTest do
 
       assert_reply(view, %{status: "ok", admission: "accepted"})
       assert_receive {:web_provider_waiting, _provider, _}, 3_000
-      send(view.pid, {:recovery_started, %{source_run_id: "failed-source"}})
-      assert %{active: true, phase: :session_operation} = chat_snapshot(view).runtime
+      turn_id = chat_snapshot(view).runtime.turnId
+      send(view.pid, {:recovery_started, %{source_run_id: "failed-source", turn_id: turn_id}})
 
-      render_hook(view, "chat.stop", %{"id" => "messages", "conversation_id" => session_id})
+      assert %{active: true, phase: :session_operation, turnId: ^turn_id} =
+               chat_snapshot(view).runtime
+
+      stop = %{"id" => "messages", "conversation_id" => session_id}
+      render_hook(view, "chat.stop", stop)
+      assert_reply(view, %{status: "error"})
+      render_hook(view, "chat.stop", Map.put(stop, "target_turn_id", turn_id))
       assert_reply(view, %{status: "ok"})
       assert_receive {:turn_cancelled}, 5_000
 
@@ -2664,8 +2777,10 @@ defmodule Sigma.Web.SessionLiveTest do
       assert html =~ "Prompt queued as follow-up"
 
       send(first_provider, :release_web_provider)
-      assert_receive {:web_provider_waiting, second_provider, "second"}, 1_000
+      assert_receive {:prompt_consumed, :follow_up, %{turn_id: next}}, 5_000
+      assert_receive {:web_provider_waiting, second_provider, "second"}, 5_000
       send(second_provider, :release_web_provider)
+      assert_receive {:turn_completed, ^next}, 5_000
     end)
   end
 
@@ -2696,8 +2811,10 @@ defmodule Sigma.Web.SessionLiveTest do
       assert_reply(view, %{status: "queued_as_follow_up"})
       assert html =~ "Prompt queued as follow-up"
       send(retry_provider, :release_web_provider)
-      assert_receive {:web_provider_waiting, second_provider, "second"}, 1_000
+      assert_receive {:prompt_consumed, :follow_up, %{turn_id: next}}, 5_000
+      assert_receive {:web_provider_waiting, second_provider, "second"}, 5_000
       send(second_provider, :release_web_provider)
+      assert_receive {:turn_completed, ^next}, 5_000
     end)
   end
 
@@ -4935,6 +5052,18 @@ defmodule Sigma.Web.SessionLiveTest do
         end)
       end)
     end)
+  end
+
+  test "a prompt hook rejection clears only the sender's tracked steering message" do
+    socket = recovery_socket(sent_steering: MapSet.new(["mine", "next"]), turn_in_flight: true)
+    event = {:prompt_rejected, "mine", "hook output"}
+    assert {:noreply, result} = Sigma.Web.SessionLive.handle_info(event, socket)
+    assert result.assigns.sent_steering == MapSet.new(["next"])
+    assert result.assigns.turn_in_flight
+    assert Phoenix.Flash.get(result.assigns.flash, :error) =~ "prompt hook"
+    assert {:noreply, ^result} = Sigma.Web.SessionLive.handle_info(event, result)
+    observer = recovery_socket(sent_steering: MapSet.new())
+    assert {:noreply, ^observer} = Sigma.Web.SessionLive.handle_info(event, observer)
   end
 
   test "renders and answers an AskUserQuestion request", %{conn: conn} do

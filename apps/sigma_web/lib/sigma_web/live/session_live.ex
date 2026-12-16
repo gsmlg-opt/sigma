@@ -26,6 +26,8 @@ defmodule Sigma.Web.SessionLive do
   alias Phoenix.LiveView.AsyncResult
 
   @fork_id_attempts 5
+  @steering_notice "Prompt queued as steering input."
+  @follow_up_notice "Prompt queued as follow-up."
   # Agent startup initializes MCP clients serially; allow that bounded startup
   # window to finish before treating the session as unavailable.
   @session_start_timeout_ms 120_000
@@ -445,6 +447,15 @@ defmodule Sigma.Web.SessionLive do
      |> put_flash(:error, "Compaction failed: #{inspect(reason)}")}
   end
 
+  def handle_async(
+        :agent_status,
+        {:ok, %{turn_id: id}},
+        %{assigns: %{turn_in_flight: running, turn_id: current, runtime_status: phase}} = socket
+      )
+      when is_binary(current) and id != current and
+             (running or phase in [:completed, :failed, :cancelled]),
+      do: {:noreply, socket}
+
   def handle_async(:agent_status, {:ok, %{phase: phase} = status}, socket) do
     phase =
       cond do
@@ -665,9 +676,9 @@ defmodule Sigma.Web.SessionLive do
 
   defp apply_loaded_session(socket, session_data, chat_metadata \\ nil) do
     agent = session_data.agent
-    if is_pid(agent), do: :ok = Sigma.Agent.subscribe(agent)
-    # Turn tasks capture the direct subscriber list when they start. The session
-    # topic also delivers events to a page that joins an already running turn.
+    status = if is_pid(agent), do: Sigma.Agent.subscribe_snapshot(agent), else: %{}
+    # The subscription snapshot and subsequent events share the Agent's ordering.
+    # The async session load can already be one turn behind at this point.
     if not socket.assigns.session_ready do
       :ok =
         Phoenix.PubSub.subscribe(
@@ -694,13 +705,17 @@ defmodule Sigma.Web.SessionLive do
       |> assign(:session_load, AsyncResult.ok(socket.assigns.session_load, true))
       |> assign(:active_provider_id, session_data.active_provider_id)
       |> assign(:agent, session_data.agent)
+      |> assign(:prompt_counts, %{
+        steering: status[:steering_queue_count] || 0,
+        follow_up: status[:follow_up_queue_count] || 0
+      })
       |> assign(:agent_ref, agent_ref)
       |> assign(:context_token_count, session_data.context_token_count)
       |> assign(:context_window, session_data.context_window)
       |> assign(:context_limit, session_data.context_limit)
       |> assign(:context_snapshot, session_data.context_snapshot)
       |> assign(:current_request_id, session_data.current_request_id)
-      |> assign(:provider_retry, session_data.provider_retry)
+      |> assign(:provider_retry, Map.get(status, :provider_retry, session_data.provider_retry))
       |> assign(:session_metrics, session_data.session_metrics)
       |> assign(:session_metrics_state, session_data.session_metrics_state)
       |> assign(:context_policy, session_data.context_policy)
@@ -734,10 +749,7 @@ defmodule Sigma.Web.SessionLive do
       |> assign(session_data.transcript)
       |> initialize_terminals(session_data.terminal_capability)
 
-    socket =
-      if is_pid(agent),
-        do: start_async(socket, :agent_status, fn -> Sigma.Agent.status(agent) end),
-        else: socket
+    socket = if is_pid(agent), do: apply_agent_status(socket, status), else: socket
 
     socket = socket |> refresh_turn_diffs() |> refresh_workspace_diff_summary()
 
@@ -1722,11 +1734,23 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp chat_runtime(socket) do
+    counts = socket.assigns[:prompt_counts] || %{steering: 0, follow_up: 0}
+    label = runtime_label(socket.assigns.runtime_status, socket.assigns.provider_retry)
+
     %{
       active: socket.assigns.turn_in_flight,
       turnId: if(socket.assigns.turn_in_flight, do: socket.assigns.turn_id),
       phase: socket.assigns.runtime_status,
-      label: runtime_label(socket.assigns.runtime_status, socket.assigns.provider_retry)
+      steeringCount: counts.steering,
+      followUpCount: counts.follow_up,
+      label:
+        [
+          label,
+          if(counts.steering > 0, do: "#{counts.steering} steering"),
+          if(counts.follow_up > 0, do: "#{counts.follow_up} queued")
+        ]
+        |> Enum.reject(&is_nil/1)
+        |> Enum.join(" · ")
     }
   end
 
@@ -2580,6 +2604,19 @@ defmodule Sigma.Web.SessionLive do
     end
   end
 
+  defp finish_live_turn(socket, phase) do
+    socket
+    |> assign(
+      turn_in_flight: false,
+      streaming_message_id: nil,
+      runtime_status: phase,
+      provider_retry: nil
+    )
+    |> refresh_continue_button()
+    |> refresh_turn_diffs()
+    |> refresh_workspace_diff_summary()
+  end
+
   defp refresh_continue_button(socket) do
     socket = queue_chat_state(socket)
 
@@ -3001,6 +3038,9 @@ defmodule Sigma.Web.SessionLive do
       {:error, %{error: %{code: "prompt_rejected", details: %{"reason" => "turn_mismatch"}}}} ->
         {:rejected, :turn_mismatch}
 
+      {:error, %{error: %{code: "prompt_rejected", details: %{"reason" => "turn_active"}}}} ->
+        {:rejected, :turn_active}
+
       {:error, %{error: %{code: "prompt_rejected", details: %{"message" => message}}}}
       when is_binary(message) ->
         {:rejected, {:runtime_message, message}}
@@ -3220,11 +3260,13 @@ defmodule Sigma.Web.SessionLive do
   end
 
   def handle_event("chat.stop", params, socket) do
-    if chat_scope?(socket, params) do
-      {:noreply, socket} = handle_event("cancel_turn", %{}, socket)
+    with true <- chat_scope?(socket, params),
+         id when is_binary(id) and id != "" <- params["target_turn_id"],
+         {:ok, socket} <- request_cancel(socket, %{"expectedTurnId" => id}, :turn) do
       {:reply, %{status: "ok"}, queue_chat_state(socket)}
     else
-      {:reply, %{status: "error", message: "Conversation is unavailable."}, socket}
+      {:error, message} -> {:reply, %{status: "error", message: message}, socket}
+      _ -> {:reply, %{status: "error", message: "Turn is unavailable."}, socket}
     end
   end
 
@@ -3450,27 +3492,9 @@ defmodule Sigma.Web.SessionLive do
 
   @impl true
   def handle_event("cancel_turn", _, socket) do
-    with true <- is_pid(socket.assigns.agent),
-         {:ok, command} <-
-           Sigma.Protocol.Envelope.command("turn.cancel", socket.assigns.session_id) do
-      case Sigma.Agent.PublicRuntime.execute(command, %{
-             repo_path: socket.assigns.workdir,
-             sessions_dir: socket.assigns.sessions_dir
-           }) do
-        {:ok, %{payload: %{"cancellation" => %{"status" => "cancelled_children"}}}} ->
-          {:noreply, socket}
-
-        {:ok, %{payload: %{"cancellation" => %{"status" => "already_cancelled"}}}} ->
-          {:noreply, assign(socket, :runtime_status, :cancelled)}
-
-        {:ok, _event} ->
-          {:noreply, assign(socket, :runtime_status, :cancelling)}
-
-        {:error, %{error: error}} ->
-          {:noreply, put_flash(socket, :error, error.message)}
-      end
-    else
-      _ -> {:noreply, socket}
+    case request_cancel(socket, %{}, :detached_children) do
+      {:ok, socket} -> {:noreply, socket}
+      {:error, message} -> {:noreply, put_flash(socket, :error, message)}
     end
   end
 
@@ -4542,12 +4566,37 @@ defmodule Sigma.Web.SessionLive do
     end
   end
 
+  defp request_cancel(socket, payload, scope) do
+    context = %{
+      repo_path: socket.assigns.workdir,
+      sessions_dir: socket.assigns.sessions_dir,
+      cancel_scope: scope
+    }
+
+    with {:ok, command} <-
+           Sigma.Protocol.Envelope.command("turn.cancel", socket.assigns.session_id, payload),
+         {:ok, %{payload: %{"cancellation" => %{"status" => status}}}} <-
+           Sigma.Agent.PublicRuntime.execute(command, context) do
+      case status do
+        "cancelled_children" -> {:ok, socket}
+        "already_cancelled" -> {:ok, assign(socket, :runtime_status, :cancelled)}
+        _ -> {:ok, assign(socket, :runtime_status, :cancelling)}
+      end
+    else
+      {:error, %{error: error}} -> {:error, error.message}
+      _ -> {:error, "Turn is unavailable."}
+    end
+  end
+
   defp composer_delivery(%{"intent" => "steer", "target_turn_id" => id})
        when is_binary(id) and id != "",
        do: {:ok, {"prompt.steer", %{"expectedTurnId" => id}}}
 
   defp composer_delivery(%{"intent" => "follow_up"}), do: {:ok, {"prompt.follow_up", %{}}}
-  defp composer_delivery(%{"intent" => "send"}), do: {:ok, {"prompt.submit", %{}}}
+
+  defp composer_delivery(%{"intent" => "send"}),
+    do: {:ok, {"prompt.submit", %{"admission" => "reject_if_busy"}}}
+
   defp composer_delivery(%{"intent" => _}), do: {:error, :invalid_delivery}
   defp composer_delivery(_params), do: {:ok, {"prompt.submit", %{}}}
 
@@ -5056,7 +5105,7 @@ defmodule Sigma.Web.SessionLive do
           original_user_text: Sigma.Session.Titles.truncate(prompt)
         ]
 
-        prompt_admission(socket, submit_prompt(socket, content, {"prompt.submit", %{}}, options))
+        prompt_admission(socket, submit_prompt(socket, content, delivery, options))
 
       {:error, reason} ->
         {:rejected, put_flash(socket, :error, reason)}
@@ -5072,22 +5121,32 @@ defmodule Sigma.Web.SessionLive do
     {:accepted, "already_admitted", put_flash(socket, :info, "This continuation already exists.")}
   end
 
-  defp prompt_admission(socket, {:queued_as_steering, _info}) do
+  defp prompt_admission(socket, {:queued_as_steering, %{message_id: id}}) do
     {:accepted, "queued_as_steering",
      socket
      |> assign(:turn_in_flight, true)
-     |> put_flash(:info, "Prompt queued as steering input.")}
+     |> update(:sent_steering, &MapSet.put(&1, id))
+     |> put_flash(:info, @steering_notice)}
   end
 
   defp prompt_admission(socket, {:queued_as_follow_up, _info}) do
     {:accepted, "queued_as_follow_up",
      socket
      |> assign(:turn_in_flight, true)
-     |> put_flash(:info, "Prompt queued as follow-up.")}
+     |> put_flash(:info, @follow_up_notice)}
   end
 
   defp prompt_admission(socket, {:rejected, :model_unavailable}) do
     {:rejected, put_flash(socket, :error, "Choose a configured model before sending a message.")}
+  end
+
+  defp prompt_admission(socket, {:rejected, :turn_active}) do
+    {:rejected,
+     put_flash(
+       socket,
+       :error,
+       "A turn is already running. Steer it or queue your draft for the next turn."
+     )}
   end
 
   defp prompt_admission(socket, {:rejected, :turn_mismatch}) do
@@ -5108,6 +5167,39 @@ defmodule Sigma.Web.SessionLive do
   end
 
   @impl true
+  def handle_info({:prompt_queue_changed, counts}, socket) do
+    socket =
+      case Phoenix.Flash.get(socket.assigns.flash, :info) do
+        @steering_notice when counts.steering == 0 -> clear_flash(socket, :info)
+        @follow_up_notice when counts.follow_up == 0 -> clear_flash(socket, :info)
+        _ -> socket
+      end
+
+    {:noreply, socket |> assign(:prompt_counts, counts) |> queue_chat_state()}
+  end
+
+  def handle_info({:prompt_consumed, :steering, %{message_id: id}}, socket) do
+    {:noreply, update(socket, :sent_steering, &MapSet.delete(&1, id))}
+  end
+
+  def handle_info({:prompt_rejected, id, reason}, socket)
+      when reason == :turn_mismatch or is_binary(reason) do
+    if MapSet.member?(socket.assigns.sent_steering, id) do
+      notice =
+        if reason == :turn_mismatch,
+          do:
+            "Your steering message was not delivered before the turn ended. Send it again to continue.",
+          else: "A prompt hook stopped your steering message before it was delivered."
+
+      {:noreply,
+       socket
+       |> update(:sent_steering, &MapSet.delete(&1, id))
+       |> put_flash(:error, notice)}
+    else
+      {:noreply, socket}
+    end
+  end
+
   def handle_info({:code_review_updated, %{"review_id" => _id} = record}, socket) do
     socket = upsert_review_in_assigns(socket, record)
     {:noreply, socket}
@@ -5196,11 +5288,12 @@ defmodule Sigma.Web.SessionLive do
   end
 
   @impl true
-  def handle_info({:recovery_started, %{source_run_id: _source}}, socket) do
+  def handle_info({:recovery_started, %{source_run_id: source} = info}, socket) do
     {:noreply,
      socket
      |> assign(
        turn_in_flight: true,
+       turn_id: Map.get(info, :turn_id, source),
        runtime_status: :session_operation,
        streaming_message_id: nil,
        provider_retry: nil
@@ -5236,61 +5329,24 @@ defmodule Sigma.Web.SessionLive do
     {:noreply, socket |> assign(:runtime_status, :waiting_permission) |> queue_chat_state()}
   end
 
+  # The unscoped :agent_end follows a terminal event. It may already belong
+  # to the previous turn when the page admits another prompt.
   @impl true
-  def handle_info({:agent_end, _}, socket) do
-    {:noreply,
-     socket
-     |> assign(turn_in_flight: false, streaming_message_id: nil, provider_retry: nil)
-     |> refresh_continue_button()
-     |> refresh_turn_diffs()
-     |> refresh_workspace_diff_summary()}
-  end
+  def handle_info({fact, id}, %{assigns: %{turn_id: current}} = socket)
+      when fact in [:turn_completed, :turn_failed] and is_binary(current) and current != id,
+      do: {:noreply, socket}
 
-  @impl true
-  def handle_info({:turn_completed, _turn_id}, socket) do
-    {:noreply,
-     socket
-     |> assign(
-       turn_in_flight: false,
-       streaming_message_id: nil,
-       runtime_status: :completed,
-       provider_retry: nil
-     )
-     |> refresh_continue_button()
-     |> refresh_workspace_diff_summary()}
-  end
+  def handle_info({:turn_completed, _turn_id}, socket),
+    do: {:noreply, finish_live_turn(socket, :completed)}
 
-  @impl true
-  def handle_info({:turn_failed, _turn_id}, socket) do
-    {:noreply,
-     socket
-     |> assign(
-       turn_in_flight: false,
-       streaming_message_id: nil,
-       runtime_status: :failed,
-       provider_retry: nil
-     )
-     |> refresh_continue_button()
-     |> refresh_workspace_diff_summary()}
-  end
+  def handle_info({:turn_failed, _turn_id}, socket),
+    do: {:noreply, finish_live_turn(socket, :failed)}
+
+  def handle_info({:turn_cancelled}, socket), do: {:noreply, finish_live_turn(socket, :cancelled)}
 
   @impl true
   def handle_info({:upstream_cancel_status, scope, result}, socket) do
     {:noreply, put_flash(socket, :info, Sigma.Ai.CancellationFeedback.message(scope, result))}
-  end
-
-  @impl true
-  def handle_info({:turn_cancelled}, socket) do
-    {:noreply,
-     socket
-     |> assign(
-       turn_in_flight: false,
-       streaming_message_id: nil,
-       runtime_status: :cancelled,
-       provider_retry: nil
-     )
-     |> refresh_continue_button()
-     |> refresh_workspace_diff_summary()}
   end
 
   @impl true
@@ -6443,6 +6499,7 @@ defmodule Sigma.Web.SessionLive do
     |> assign(:agent, nil)
     |> assign(:agent_ref, nil)
     |> assign(:turn_in_flight, false)
+    |> assign(:sent_steering, MapSet.new())
     |> assign(:turn_id, nil)
     |> assign(:streaming_message_id, nil)
     |> assign(:tool_results, %{})

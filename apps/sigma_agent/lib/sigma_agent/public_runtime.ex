@@ -729,6 +729,16 @@ defmodule Sigma.Agent.PublicRuntime do
     end
   end
 
+  defp cancel_session_and_children(agent, command, %{cancel_scope: :detached_children} = context) do
+    case Sigma.Agent.status(agent).phase do
+      phase when phase in [:idle, :completed, :failed, :cancelled] ->
+        cancel_detached_children(command, context)
+
+      _ ->
+        {:error, :session_busy}
+    end
+  end
+
   defp cancel_session_and_children(agent, command, context) do
     case Sigma.Agent.cancel(agent) do
       {:error, :no_active_turn} ->

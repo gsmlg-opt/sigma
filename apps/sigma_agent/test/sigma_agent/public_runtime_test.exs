@@ -976,6 +976,34 @@ defmodule Sigma.Agent.PublicRuntimeTest do
     assert receive_type(subscription_id, "metrics.changed").payload["cursor"] == 4
   end
 
+  test "duplicate turn facts do not restart a turn or consume extra cursors", context do
+    session_id = "duplicate-turn"
+    runtime_context = create_session!(context, session_id, provider: ScriptedProvider)
+
+    for capabilities <- [[], ["metrics.v1"]] do
+      {:ok, cmd} =
+        Envelope.command("subscription.attach", session_id, %{
+          "requiredCapabilities" => capabilities
+        })
+
+      assert {:ok, %{payload: %{"subscriptionId" => id}}} =
+               PublicRuntime.execute(cmd, runtime_context)
+
+      [{relay, _}] = Registry.lookup(Sigma.Agent.ProtocolSubscriptionRegistry, id)
+
+      fact =
+        {:metrics, :turn_started,
+         %{turn_id: "t", session_id: session_id, revision: 0, status: :running}}
+
+      for event <- [fact, {:turn_start}, fact, {:turn_completed, "t"}], do: send(relay, event)
+
+      events = collect_until(id, "turn.completed", [])
+      metrics = if capabilities == [], do: [], else: ["metrics.changed"]
+      assert Enum.map(events, & &1.type) == ["turn.started"] ++ metrics ++ ["turn.completed"]
+      assert Enum.map(events, & &1.payload["cursor"]) == Enum.to_list(1..length(events))
+    end
+  end
+
   test "subscription suppresses an identical metrics delivery", context do
     session_id = "duplicate-metrics"
     runtime_context = create_session!(context, session_id, provider: ScriptedProvider)

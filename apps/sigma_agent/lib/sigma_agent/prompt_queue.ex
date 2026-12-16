@@ -24,6 +24,14 @@ defmodule Sigma.Agent.PromptQueue do
   def pop(%__MODULE__{} = queue, :steering), do: pop_queue(queue, :steering)
   def pop(%__MODULE__{} = queue, :follow_up), do: pop_queue(queue, :follow_up)
 
+  # Only explicit turn targets expire. Untargeted input keeps its FIFO retry semantics.
+  def expire_steering(%__MODULE__{} = queue, turn_id) when is_binary(turn_id) do
+    {expired, remaining} =
+      Enum.split_with(queue.steering, &(Map.get(&1, :expected_turn_id) == turn_id))
+
+    {expired, %{queue | steering: remaining}}
+  end
+
   def remove(%__MODULE__{} = queue, :follow_up, turn_id) do
     {matching, rest} = Enum.split_with(queue.follow_up, &(&1.turn_id == turn_id))
 

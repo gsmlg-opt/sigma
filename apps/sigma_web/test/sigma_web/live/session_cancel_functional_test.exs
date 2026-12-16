@@ -87,6 +87,16 @@ defmodule Sigma.Web.SessionCancelFunctionalTest do
     }
   end
 
+  test "a late Stop subagents click does not cancel a newer root turn", c do
+    :ok = Sigma.Agent.subscribe(c.agent)
+    assert {:accepted, %{turn_id: turn_id}} = Sigma.Agent.prompt(c.agent, "keep going")
+    assert {:noreply, socket} = SessionLive.handle_event("cancel_turn", %{}, c.socket)
+    refute socket.assigns.runtime_status == :cancelling
+    assert_receive {:cancel_ui_provider, provider, _}, 10_000
+    send(provider, {:response, [%{type: :text, text: "done"}]})
+    assert_receive {:turn_completed, ^turn_id}, 5_000
+  end
+
   test "Stop subagents keeps the completed root phase after confirmed execution closure", c do
     child = detached_child!(c)
     ref = Process.monitor(child.pid)

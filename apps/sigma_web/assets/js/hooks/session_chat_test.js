@@ -1,5 +1,6 @@
-import { expect, mock, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
 import { createElement } from "react"
+import * as ReactDOM from "react-dom"
 import { renderToStaticMarkup } from "react-dom/server"
 
 // Exercise the message renderer registered with the chat bridge.
@@ -11,6 +12,30 @@ const { SigmaReactChat } = await import("./session_chat.js")
 
 test("the session transcript resumes following after scrolling back to the bottom", () => {
   expect(SigmaReactChat.resumeFollowOnScroll).toBe(true)
+})
+
+test("Stop targets the turn displayed when the composer was rendered", async () => {
+  const previous = globalThis.document
+  const send = mock(async () => ({}))
+  const portal = spyOn(ReactDOM, "createPortal").mockReturnValue(null)
+  globalThis.document = { getElementById: () => ({}) }
+  try {
+    for (const turnId of ["current", "next"]) {
+      renderToStaticMarkup(createElement(SigmaReactChat.Composer, {
+        metadata: {}, bridge: { send }, active: true, connected: true, canSubmit: true,
+        runtime: { turnId }, state: { conversationId: "session" }
+      }))
+    }
+    for (const [element] of portal.mock.calls) await element.props.onStop()
+    expect(send.mock.calls).toEqual([
+      ["stop", { target_turn_id: "current" }],
+      ["stop", { target_turn_id: "next" }]
+    ])
+  } finally {
+    portal.mockRestore()
+    if (previous === undefined) delete globalThis.document
+    else globalThis.document = previous
+  }
 })
 
 for (const [turnStatus, workLabel, detailsLabel] of [
