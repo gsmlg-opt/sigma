@@ -83,6 +83,39 @@ defmodule Sigma.Web.SessionLiveToolProjectionTest do
     send(view.pid, {:message_end, msg})
   end
 
+  test "shared memory cards show provenance and sync state while retaining the raw result", %{
+    conn: conn
+  } do
+    {view, sid} = open_session(conn)
+
+    record = %{
+      "id" => "r1",
+      "kind" => "fact",
+      "observed_at" => "2026-12-01T00:00:00Z",
+      "provenance" => %{"host" => "workstation", "agent" => "codex"},
+      "content" => "Use mix test",
+      "sync" => "pending"
+    }
+
+    raw = Formata.JSON.encode!(%{"results" => [record], "offline" => true, "source" => "local"})
+    block = %{call("lookup", "") | name: "memory::search", arguments: %{"query" => "tests"}}
+    parent = assistant("a1", [block])
+    response = %{result("r1", "lookup", raw) | tool_name: "memory::search"}
+    send(view.pid, {:message_end, parent})
+    deliver_result(view, response)
+
+    assert [%{tools: [%{result: ^raw, detail: "tests", output: output}]}] =
+             snapshot(view, sid).messages
+
+    assert output =~ "Offline · local cache"
+    assert output =~ "Sync pending"
+    assert output =~ "Host workstation · Agent codex"
+    assert output =~ "fact · 2026-12-01T00:00:00Z"
+    assert output =~ "Use mix test"
+    send(view.pid, {:retry_committed, "reload", [parent, response]})
+    assert [%{tools: [%{result: ^raw, output: ^output}]}] = snapshot(view, sid).messages
+  end
+
   test "T01/T02/T07 tool result updates its call block only, idempotently", %{conn: conn} do
     {view, sid} = open_session(conn)
     parent = assistant("a1", [call("call-1", "ls")])

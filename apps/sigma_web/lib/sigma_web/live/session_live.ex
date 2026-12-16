@@ -1987,7 +1987,7 @@ defmodule Sigma.Web.SessionLive do
     {status, patch_preview} = tool_presentation(block, result, turn_status)
 
     text = if(result, do: elem(result, 0))
-    {output, exit_code} = tool_output(text)
+    {output, exit_code} = tool_output(block.name, text)
     {summary_title, detail} = tool_summary(block.name, Map.get(block, :arguments))
     title = tool_status_title(block.name, summary_title, status)
 
@@ -2055,6 +2055,21 @@ defmodule Sigma.Web.SessionLive do
 
       "tool_search" ->
         {"Searched tools", summary_text(args["query"])}
+
+      "memory::search" ->
+        {"Search shared memory", summary_text(args["query"])}
+
+      "memory::recent" ->
+        {"Recent shared worklogs", summary_text(args["agent"])}
+
+      "memory::get" ->
+        {"Read shared memory", summary_text(args["id"])}
+
+      "memory::remember" ->
+        {"Save shared memory", summary_text(args["kind"])}
+
+      "memory::forget" ->
+        {"Forget shared memory", summary_text(args["id"])}
 
       "clock::sleep" ->
         {"Waited",
@@ -2184,8 +2199,16 @@ defmodule Sigma.Web.SessionLive do
     end
   end
 
+  # Keep the original result for replay and present memory as plain text in the tool card.
+  defp tool_output("memory::" <> _, text) when is_binary(text) do
+    case Formata.JSON.decode(text) do
+      {:ok, %{} = result} -> {memory_output(result), nil}
+      _ -> {text, nil}
+    end
+  end
+
   # Native command results are JSON with `output` and `exit_code`.
-  defp tool_output(text) when is_binary(text) do
+  defp tool_output(_name, text) when is_binary(text) do
     case Formata.JSON.decode(text) do
       {:ok, %{"output" => output} = result} when is_binary(output) ->
         {output, result["exit_code"]}
@@ -2195,7 +2218,56 @@ defmodule Sigma.Web.SessionLive do
     end
   end
 
-  defp tool_output(_text), do: {nil, nil}
+  defp tool_output(_name, _text), do: {nil, nil}
+
+  defp memory_output(result) do
+    records =
+      case result do
+        %{"results" => []} ->
+          "No matching records."
+
+        %{"results" => rows} when is_list(rows) ->
+          Enum.map_join(rows, "\n\n", &memory_record/1)
+
+        %{"record" => row, "history" => [_ | _] = history} ->
+          memory_record(row) <>
+            "\n\nHistory\n" <> Enum.map_join(history, "\n\n", &memory_record/1)
+
+        %{"record" => row} ->
+          memory_record(row)
+
+        row ->
+          memory_record(row)
+      end
+
+    if result["offline"] == true, do: "Offline · local cache\n\n" <> records, else: records
+  end
+
+  defp memory_record(%{"provenance" => %{} = source} = row) do
+    origin =
+      [
+        if(is_binary(source["host"]), do: "Host " <> source["host"]),
+        if(is_binary(source["agent"]), do: "Agent " <> source["agent"])
+      ]
+      |> Enum.filter(&is_binary/1)
+      |> Enum.join(" · ")
+
+    details =
+      [
+        row["kind"],
+        row["observed_at"],
+        row["status"],
+        if(row["sync"] == "pending", do: "Sync pending")
+      ]
+      |> Enum.filter(&is_binary/1)
+      |> Enum.join(" · ")
+
+    [origin, details, row["title"], row["content"], row["id"]]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.join("\n")
+  end
+
+  defp memory_record(other), do: Formata.JSON.encode!(other, pretty: true)
 
   defp ordered_blocks(socket, message, blocks, turn_status) do
     blocks
