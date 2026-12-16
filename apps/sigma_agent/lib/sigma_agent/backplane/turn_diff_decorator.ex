@@ -14,7 +14,7 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
 
   alias Backplane.AgentRuntime.Codex.{Backend, Session}
   alias Backplane.AgentRuntime.{Error, ToolRegistry}
-  alias Sigma.Agent.Backplane.{PatchExecutor, TurnDiffStore}
+  alias Sigma.Agent.Backplane.{PatchExecutor, Provider, TurnDiffStore}
   alias Sigma.Coding.TurnDiff
 
   require Logger
@@ -28,6 +28,7 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
     Elixir.Agent.start_link(fn ->
       %{
         diff: TurnDiff.new(turn_id, cwd),
+        nested_patch_parents: %{},
         transcript_path: transcript_path,
         on_update: on_update
       }
@@ -52,7 +53,7 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
   """
   @spec snapshot(pid()) :: map()
   def snapshot(pid) when is_pid(pid) do
-    Elixir.Agent.get(pid, fn state -> TurnDiff.snapshot(state.diff) end)
+    Elixir.Agent.get(pid, &tracker_snapshot/1)
   end
 
   @doc """
@@ -113,7 +114,8 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
             TurnDiff.record_failure(state.diff, operation.tool_call_id, transitions, :failed)
         end
 
-      snap = TurnDiff.snapshot(diff)
+      state = record_parent(%{state | diff: diff}, operation)
+      snap = tracker_snapshot(state)
 
       case TurnDiffStore.put_turn(state.transcript_path, snap) do
         :ok ->
@@ -123,10 +125,24 @@ defmodule Sigma.Agent.Backplane.TurnDiffDecorator do
           Logger.warning("Could not save turn diff for #{snap["turn_id"]}: #{inspect(reason)}")
       end
 
-      %{state | diff: diff}
+      state
     end)
 
     result
+  end
+
+  # Code Mode assigns a separate call id to each nested patch. The public
+  # Runtime attempt id identifies the enclosing assistant message in Sigma.
+  defp record_parent(state, %{enclosing_invocation_id: outer, invocation_id: inner} = op)
+       when is_binary(outer) and outer != inner do
+    put_in(state, [:nested_patch_parents, op.tool_call_id], Provider.assistant_id(op))
+  end
+
+  defp record_parent(state, _operation), do: state
+
+  defp tracker_snapshot(state) do
+    TurnDiff.snapshot(state.diff)
+    |> Map.put("nested_patch_parents", state.nested_patch_parents)
   end
 
   defp execute_with_evidence(

@@ -278,6 +278,9 @@ defmodule Sigma.Agent.ProtocolEventMapper do
   defp public_error_details({:prompt_rejected, reason}) when is_atom(reason),
     do: %{"reason" => Atom.to_string(reason)}
 
+  defp public_error_details({:turn_diff_fork_failed, {:ok, %{session_id: id}}, _reason}),
+    do: %{"targetSessionId" => id, "created" => true}
+
   defp public_error_details(_reason), do: %{}
 
   def public_message(message, capabilities \\ []) do
@@ -752,6 +755,12 @@ defmodule Sigma.Agent.ProtocolEventMapper do
   defp error_message("session_busy"), do: "The session is busy."
   defp error_message("session_not_running"), do: "The session is not running."
   defp error_message("no_active_turn"), do: "There is no active turn."
+  defp error_message("turn_mismatch"), do: "That turn is no longer active."
+  defp error_message("prompt_rejected"), do: "The prompt could not be delivered."
+
+  defp error_message("turn_diff_fork_failed"),
+    do: "The fork was created, but its per-turn diffs could not be copied."
+
   defp error_message("revision_conflict"), do: "The session changed; refresh before retrying."
 
   defp error_message("leaf_conflict"),

@@ -94,6 +94,7 @@ defmodule Sigma.Web.SessionLiveToolProjectionTest do
     send(view.pid, {:message_start, res})
     # a mid-flight snapshot must not create a card either
     send(view.pid, {:message_update, res, :tool_output})
+    assert [%{tools: [%{status: "pending", result: nil}]}] = snapshot(view, sid).messages
     send(view.pid, {:message_end, res})
     # replay of the same events
     deliver_result(view, res)
@@ -140,7 +141,11 @@ defmodule Sigma.Web.SessionLiveToolProjectionTest do
 
     deliver_result(view, result("rb", "B", "same"))
     [message] = snapshot(view, sid).messages
-    assert [%{id: "A", status: "pending", statusLabel: "result unconfirmed"}, %{id: "B", status: "success"}] = message.tools
+
+    assert [
+             %{id: "A", status: "pending", statusLabel: "result unconfirmed"},
+             %{id: "B", status: "success"}
+           ] = message.tools
 
     deliver_result(view, result("ra", "A", "same"))
     [message] = snapshot(view, sid).messages
@@ -228,6 +233,72 @@ defmodule Sigma.Web.SessionLiveToolProjectionTest do
 
   describe "Codex-style chat projection" do
     defp turn(message, turn_id), do: %{message | metadata: %{turn_id: turn_id}}
+
+    test "an early legacy result binds once to the first scoped call", %{conn: conn} do
+      {view, sid} = open_session(conn)
+      deliver_result(view, result("r", "early-id", "first output"))
+
+      for id <- ["first", "second"] do
+        send(view.pid, {:message_end, turn(assistant(id, [call("early-id", "pwd")]), id)})
+      end
+
+      [first, second] = snapshot(view, sid).messages
+      assert [%{result: "first output"}] = first.tools
+      assert [%{result: nil}] = second.tools
+    end
+
+    test "a legacy result id cannot hide its assistant message in history" do
+      owner = assistant("same", [call("c", "ls")])
+      output = result("same", "c", "done")
+      assert {[^owner], _, _} = Sigma.Web.SessionLive.split_messages([owner, output])
+    end
+
+    test "a result belonging to another turn remains visible on its own in history" do
+      owner = turn(assistant("a", [call("c", "ls")]), "one")
+      orphan = turn(result("b", "c", "orphan"), "two")
+      assert {[^owner, ^orphan], _, _} = Sigma.Web.SessionLive.split_messages([owner, orphan])
+    end
+
+    test "a conflicting duplicate cannot change a settled tool when live or reloaded", %{
+      conn: conn
+    } do
+      {view, sid} = open_session(conn)
+      owner = turn(assistant("a", [call("c", "ls")]), "one")
+      first = turn(result("r1", "c", "failed", error: true), "one")
+      duplicate = turn(result("r1", "c", "done"), "one")
+      messages = [owner, first, duplicate]
+
+      for message <- messages, do: send(view.pid, {:message_end, message})
+      assert [%{tools: [%{status: "error", result: "failed"}]}] = snapshot(view, sid).messages
+
+      send(view.pid, {:retry_committed, "retry", messages})
+      assert [%{tools: [%{status: "error", result: "failed"}]}] = snapshot(view, sid).messages
+    end
+
+    test "calls with reused ids keep their own output across turns and history reload", %{
+      conn: conn
+    } do
+      {view, sid} = open_session(conn)
+      old = turn(assistant("old", [call("id", "ls")]), "first")
+      next = turn(assistant("next", [call("id", "pwd")]), "second")
+      old_result = turn(result("r1", "id", "old output"), "first")
+      new_result = turn(result("r1", "id", "new output", error: true), "second")
+
+      for msg <- [old, old_result, next], do: send(view.pid, {:message_end, msg})
+      [first, second] = snapshot(view, sid).messages
+      assert [%{result: "old output"}] = first.tools
+      assert [%{result: nil}] = second.tools
+
+      deliver_result(view, new_result)
+      [first, second] = snapshot(view, sid).messages
+      assert [%{result: "old output", status: "success"}] = first.tools
+      assert [%{result: "new output", status: "error"}] = second.tools
+
+      send(view.pid, {:retry_committed, "retry", [old, old_result, next, new_result]})
+      [reloaded_first, reloaded_second] = snapshot(view, sid).messages
+      assert reloaded_first.tools == first.tools
+      assert reloaded_second.tools == second.tools
+    end
 
     test "hook feedback and hook context never render as user turns", %{conn: conn} do
       {view, sid} = open_session(conn)
@@ -392,6 +463,7 @@ defmodule Sigma.Web.SessionLiveToolProjectionTest do
 
     # A malformed history card must not prevent access to session operations.
     {:ok, repository, _html} = live(conn, "/repository/#{key}")
+    render_async(repository, 3_000)
     assert has_element?(repository, "#delete-session-#{sid}")
   end
 

@@ -11,6 +11,8 @@ defmodule Sigma.Web.SessionLiveWorkspaceDiffTest do
   import Phoenix.LiveViewTest
 
   alias Sigma.Agent.Message
+  alias Sigma.Agent.Backplane.TurnDiffStore
+  alias Sigma.Coding.TurnDiff
   alias Sigma.Session.{ConfigManager, RepoManager, SessionFiles}
 
   defmodule CountingProvider do
@@ -303,6 +305,147 @@ defmodule Sigma.Web.SessionLiveWorkspaceDiffTest do
     settle_async(view_non_git)
     assert has_element?(view_non_git, "#session-diff-drawer")
     assert has_element?(view_non_git, "#diff-not-git-repo", "Not a Git repository")
+  end
+
+  test "an open turn diff follows refresh, explicit selection and a retried branch", %{
+    conn: conn,
+    base: base
+  } do
+    repo = init_repo!(Path.join(base, "turn_diffs"))
+    {view, sid} = open_session(conn, repo)
+    {:ok, path} = SessionFiles.jsonl_path(ConfigManager.sessions_dir(repo), sid)
+    render_hook(view, "send_prompt", %{"value" => "/diff"})
+    view |> element(".sigma-session-drawer-overlay #diff-mode-turns") |> render_click()
+    assert has_element?(view, "#diff-mode-turns[aria-pressed=true]")
+    assert has_element?(view, "#diff-turns-empty")
+
+    for turn <- ["first", "next", "last"] do
+      msg =
+        Message.assistant("msg-" <> turn, %{
+          metadata: %{turn_id: turn},
+          content: [%{type: :tool_call, id: turn, name: "apply_patch", arguments: "patch"}]
+        })
+
+      send(view.pid, {:message_end, msg})
+
+      snapshot =
+        TurnDiff.new(turn, repo)
+        |> TurnDiff.record_confirmed(turn, [
+          %{
+            kind: :add,
+            path: turn <> ".ex",
+            destination: nil,
+            before_bytes: :absent,
+            after_bytes: "changed\n"
+          }
+        ])
+        |> TurnDiff.snapshot()
+
+      :ok = TurnDiffStore.put_turn(path, snapshot)
+      render_click(view, "refresh_diff")
+      selected = if turn == "last", do: "first", else: turn
+      assert has_element?(view, "#diff-turn-detail", selected <> ".ex")
+      if turn == "next", do: view |> element("#diff-turn-btn-first") |> render_click()
+    end
+
+    before = File.read!(TurnDiffStore.path(path))
+    send(view.pid, {:retry_committed, "retry", [Message.user("replacement", "retry")]})
+    assert has_element?(view, "#diff-turns-empty")
+    refute has_element?(view, "#diff-turn-list")
+    view |> element("#diff-close-btn") |> render_click()
+    refute has_element?(view, "#session-diff-drawer")
+    assert File.read!(TurnDiffStore.path(path)) == before
+    refute_received :provider_called
+  end
+
+  test "invalid patch evidence stays unconfirmed in both views", %{conn: conn, base: base} do
+    repo = init_repo!(Path.join(base, "unknown_patch"))
+    {view, sid} = open_session(conn, repo)
+
+    msg =
+      Message.assistant("patch", %{
+        metadata: %{turn_id: "t"},
+        content: [%{type: :tool_call, id: "c", name: "apply_patch", arguments: "patch"}]
+      })
+
+    result =
+      Message.tool_result("r", %{
+        tool_call_id: "c",
+        tool_name: "apply_patch",
+        is_error: false,
+        content: [%{type: :text, text: ~s({"status":"applied","files":[{"path":{}}]})}]
+      })
+
+    for item <- [msg, result], do: send(view.pid, {:message_end, item})
+
+    assert [
+             %{
+               tools: [
+                 %{
+                   title: "Patch unconfirmed",
+                   status: "pending",
+                   patchPreview: %{confirmation: "unconfirmed"}
+                 }
+               ]
+             }
+           ] =
+             chat_snapshot(view, sid).messages
+
+    render_hook(view, "send_prompt", %{"value" => "/diff"})
+    render_click(view, "select_diff_mode", %{"mode" => "turns"})
+    assert has_element?(view, "#diff-turn-unknown-notice")
+    refute has_element?(view, "#diff-turn-net-zero")
+    refute_received :provider_called
+  end
+
+  test "patch errors show the reported reason and preserve unknown outcomes", %{
+    conn: conn,
+    base: base
+  } do
+    {view, sid} = open_session(conn, init_repo!(Path.join(base, "patch_error")))
+
+    for {id, class, reason} <- [
+          {"unknown", "unknown_outcome", "Write interrupted"},
+          {"bad", "validation", "Missing context"}
+        ] do
+      call =
+        Message.assistant("call-" <> id, %{
+          metadata: %{turn_id: "t"},
+          content: [%{type: :tool_call, id: id, name: "apply_patch", arguments: "patch"}]
+        })
+
+      result =
+        Message.tool_result("result-" <> id, %{
+          tool_call_id: id,
+          tool_name: "apply_patch",
+          is_error: true,
+          content: [
+            %{type: :text, text: Formata.JSON.encode!(%{error: %{class: class, message: reason}})}
+          ]
+        })
+
+      for item <- [call, result], do: send(view.pid, {:message_end, item})
+    end
+
+    [unknown, failed] = Enum.flat_map(chat_snapshot(view, sid).messages, & &1.tools)
+
+    assert %{
+             title: "Patch unconfirmed",
+             status: "pending",
+             patchPreview: %{confirmation: "unconfirmed", confirmedMessage: "Write interrupted"}
+           } = unknown
+
+    assert %{
+             title: "Patch failed",
+             status: "error",
+             patchPreview: %{confirmation: "failed", confirmedMessage: "Missing context"}
+           } = failed
+
+    render_hook(view, "send_prompt", %{"value" => "/diff"})
+    render_click(view, "select_diff_mode", %{"mode" => "turns"})
+    assert has_element?(view, "#diff-turn-unknown-notice", "1")
+    assert has_element?(view, "#diff-turn-failed-notice", "1")
+    refute has_element?(view, "#diff-turn-net-zero")
   end
 
   test "apply_patch tool card projection distinguishes requested patch from confirmed, failed, and unconfirmed results",

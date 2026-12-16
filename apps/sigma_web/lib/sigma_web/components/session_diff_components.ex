@@ -88,7 +88,7 @@ defmodule Sigma.Web.SessionDiffComponents do
       )
 
     ~H"""
-    <div :if={@open?} id="session-diff-overlay" class="fixed inset-0 z-50 flex justify-end" phx-window-keydown="diff_drawer_keydown">
+    <div :if={@open?} id="session-diff-overlay" class="sigma-session-drawer-overlay" phx-window-keydown="diff_drawer_keydown">
       <button
         id="session-diff-backdrop"
         type="button"
@@ -104,7 +104,7 @@ defmodule Sigma.Web.SessionDiffComponents do
         class="sigma-diff-drawer relative z-10 flex h-full w-full max-w-5xl flex-col border-l border-outline-variant bg-surface text-on-surface shadow-2xl"
       >
         <header class="flex flex-wrap items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low px-4 py-3">
-          <div class="min-w-0 flex-1">
+          <div class="w-full min-w-0 md:flex-1">
             <div class="flex flex-wrap items-center gap-2">
               <.dm_mdi name="file-compare" class="h-4 w-4 shrink-0 text-primary" />
               <h2 class="text-sm font-semibold">Workspace diff</h2>
@@ -174,7 +174,8 @@ defmodule Sigma.Web.SessionDiffComponents do
               disabled={@summary_loading?}
               aria-label="Refresh workspace diff"
             >
-              <.dm_mdi name="refresh" class="mr-1 h-4 w-4" /> Refresh
+              <.dm_mdi name="refresh" class="h-4 w-4 sm:mr-1" />
+              <span class="hidden sm:inline">Refresh</span>
             </.dm_btn>
             <.dm_btn
               id="diff-close-btn"
@@ -227,7 +228,7 @@ defmodule Sigma.Web.SessionDiffComponents do
                     <div class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
                       <span :if={is_integer(turn["total_additions"])} class="sigma-diff-stat-add">+{turn["total_additions"]}</span>
                       <span :if={is_integer(turn["total_deletions"])} class="sigma-diff-stat-del">-{turn["total_deletions"]}</span>
-                      <span :if={turn["evidence"] == "legacy_tool_result_only"} class="text-on-surface-variant">legacy</span>
+                      <span :if={turn["evidence"] == "legacy_tool_result_only"} class="text-on-surface-variant">results only</span>
                       <span :if={(turn["failed_patch_calls"] || []) != []} class="text-error">
                         {length(turn["failed_patch_calls"])} failed
                       </span>
@@ -248,12 +249,12 @@ defmodule Sigma.Web.SessionDiffComponents do
                     <p :if={@selected_turn["cwd"]} class="font-mono text-[11px] text-on-surface-variant">{@selected_turn["cwd"]}</p>
                   </div>
                   <.dm_badge size="sm" variant={if(@selected_turn["evidence"] == "confirmed_apply_patch", do: "primary", else: "secondary")}>
-                    {if(@selected_turn["evidence"] == "confirmed_apply_patch", do: "Confirmed apply_patch net diff", else: "Legacy tool-result evidence only")}
+                    {if(@selected_turn["evidence"] == "confirmed_apply_patch", do: "Confirmed apply_patch net diff", else: "Tool results only")}
                   </.dm_badge>
                 </div>
 
                 <div :if={@selected_turn["evidence"] == "legacy_tool_result_only"} id="diff-turn-legacy-notice" class="mt-3 rounded-lg border border-outline-variant bg-surface-container p-2.5 text-xs text-on-surface-variant">
-                  Historical session recorded before per-turn diff persistence. Only file paths explicitly confirmed in tool results are shown.
+                  A complete net diff is unavailable for this branch. Only file paths confirmed in tool results are shown.
                 </div>
 
                 <div :if={(@selected_turn["failed_patch_calls"] || []) != []} id="diff-turn-failed-notice" class="mt-3 rounded-lg border border-error/30 bg-error/10 p-2.5 text-xs text-error">
@@ -264,8 +265,8 @@ defmodule Sigma.Web.SessionDiffComponents do
                   {length(@selected_turn["unconfirmed_patch_calls"])} <code class="font-mono">apply_patch</code> call(s) have an unknown outcome. Only confirmed file operations are shown.
                 </div>
 
-                <p :if={(@selected_turn["files"] || []) == []} id="diff-turn-net-zero" class="mt-4 text-xs text-on-surface-variant">
-                  Net zero confirmed file changes in this turn (e.g. edits cancelled out, or no patches succeeded).
+                <p :if={@selected_turn["evidence"] == "confirmed_apply_patch" and @selected_turn["files"] == [] and @selected_turn["unconfirmed_patch_calls"] == []} id="diff-turn-net-zero" class="mt-4 text-xs text-on-surface-variant">
+                  No net file changes were recorded for this turn.
                 </p>
 
                 <div :for={file <- @selected_turn["files"] || []} class="mt-3 overflow-hidden rounded-lg border border-outline-variant">

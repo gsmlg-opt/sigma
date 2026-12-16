@@ -2,7 +2,7 @@ defmodule Sigma.Web.SessionLive do
   use Sigma.Web, :live_view
 
   alias Sigma.Ai.ReasoningEffort
-  alias Sigma.Agent.{CodeReview, PluginInventory, SessionContext}
+  alias Sigma.Agent.{CodeReview, PluginInventory, SessionContext, ToolCallIndex}
   alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills, TurnDiffStore}
   alias Sigma.Coding.GitWorkspace
   alias Sigma.Session.ConfigManager
@@ -646,8 +646,9 @@ defmodule Sigma.Web.SessionLive do
           get_in(socket.assigns.session_metrics, [:turns, message_turn_id(message), :status])
 
         tools =
-          for %{type: :tool_call, id: id, name: name} <- List.wrap(message.content) do
-            status = tool_call_status(socket.assigns.tool_results, id, turn_status)
+          for %{type: :tool_call, id: id, name: name} = block <- List.wrap(message.content) do
+            key = ToolCallIndex.key(message, id)
+            {status, _} = tool_presentation(block, socket.assigns.tool_results[key], turn_status)
             %{name: name, status: if(status == "pending", do: "result unconfirmed", else: status)}
           end
 
@@ -1900,7 +1901,8 @@ defmodule Sigma.Web.SessionLive do
          else: turn_status
 
     tools =
-      for %{type: :tool_call} = block <- blocks, do: tool_view(socket, block, turn_status)
+      for %{type: :tool_call} = block <- blocks,
+          do: tool_view(socket, message, block, turn_status)
 
     # Ordered projection of an assistant message: text and tool calls keep the
     # exact order of the content blocks. Tool results only fill their own block.
@@ -1955,15 +1957,15 @@ defmodule Sigma.Web.SessionLive do
     }
   end
 
-  defp tool_view(socket, %{type: :tool_call, id: id} = block, turn_status) do
-    result = socket.assigns.tool_results[id]
-    status = tool_call_status(socket.assigns.tool_results, id, turn_status)
+  defp tool_view(socket, message, %{type: :tool_call, id: id} = block, turn_status) do
+    key = ToolCallIndex.key(message, id)
+    result = socket.assigns.tool_results[key]
+    {status, patch_preview} = tool_presentation(block, result, turn_status)
 
     text = if(result, do: elem(result, 0))
     {output, exit_code} = tool_output(text)
     {summary_title, detail} = tool_summary(block.name, Map.get(block, :arguments))
-    patch_preview = apply_patch_preview(block, text, status, turn_status)
-    title = tool_status_title(block.name, summary_title, status, patch_preview)
+    title = tool_status_title(block.name, summary_title, status)
 
     %{
       id: id,
@@ -2069,17 +2071,26 @@ defmodule Sigma.Web.SessionLive do
 
   defp tool_plan(_name, _args), do: nil
 
-  defp tool_status_title("apply_patch", _summary_title, "success", %{confirmation: "confirmed"}),
-    do: "Edited"
+  defp tool_presentation(block, result, turn_status) do
+    status =
+      case result do
+        nil when turn_status == :running -> "running"
+        nil -> "pending"
+        {_, true, _} -> "error"
+        _ -> "success"
+      end
 
-  defp tool_status_title("apply_patch", _summary_title, "error", _preview), do: "Patch failed"
-  defp tool_status_title("apply_patch", _summary_title, "running", _preview), do: "Patching"
+    case apply_patch_preview(block, result && elem(result, 0), status, turn_status) do
+      %{confirmation: "unconfirmed"} = preview -> {"pending", preview}
+      %{confirmation: "failed"} = preview -> {"error", preview}
+      preview -> {status, preview}
+    end
+  end
 
-  defp tool_status_title("apply_patch", _summary_title, "pending", _preview),
-    do: "Patch unconfirmed"
-
-  defp tool_status_title("apply_patch", summary_title, _status, _preview), do: summary_title
-  defp tool_status_title(_name, summary_title, _status, _preview), do: summary_title
+  defp tool_status_title("apply_patch", _, "error"), do: "Patch failed"
+  defp tool_status_title("apply_patch", _, "running"), do: "Patching"
+  defp tool_status_title("apply_patch", _, "pending"), do: "Patch unconfirmed"
+  defp tool_status_title(_, summary_title, _), do: summary_title
 
   @doc false
   def apply_patch_preview(%{name: "apply_patch"} = block, result_text, status, turn_status) do
@@ -2095,15 +2106,8 @@ defmodule Sigma.Web.SessionLive do
 
     {confirmation, confirmed_files, confirmed_message} =
       case status do
-        "success" ->
-          parse_confirmed_patch_result(result_text)
-
-        "error" ->
-          {"failed", [],
-           if(is_binary(result_text) and String.trim(result_text) != "",
-             do: String.trim(result_text),
-             else: "Patch failed."
-           )}
+        outcome when outcome in ["success", "error"] ->
+          parse_confirmed_patch_result(result_text, outcome == "error")
 
         "running" ->
           {"running", [], "Applying requested patch…"}
@@ -2130,14 +2134,14 @@ defmodule Sigma.Web.SessionLive do
 
   def apply_patch_preview(_block, _result_text, _status, _turn_status), do: nil
 
-  defp parse_confirmed_patch_result(text) when is_binary(text) do
-    case Formata.JSON.decode(text) do
-      {:ok, %{"status" => "applied", "files" => files}} when is_list(files) ->
+  defp parse_confirmed_patch_result(text, error?) do
+    case TurnDiffStore.decode_patch_result(text, error?) do
+      {:ok, files} ->
         normalized =
           Enum.map(files, fn file ->
             %{
-              kind: to_string(file["action"] || file["kind"] || "update"),
-              path: to_string(file["from"] || file["path"] || ""),
+              kind: file["action"] || file["kind"] || "update",
+              path: file["from"] || file["path"],
               destination:
                 if(is_binary(file["from"]),
                   do: file["path"],
@@ -2148,16 +2152,13 @@ defmodule Sigma.Web.SessionLive do
 
         {"confirmed", normalized, "Confirmed applied to #{length(normalized)} file(s)."}
 
-      {:ok, %{"error" => %{"message" => message}}} when is_binary(message) ->
+      {:error, message} ->
         {"failed", [], message}
 
-      _ ->
-        {"unconfirmed", [], "Tool returned a response without structured patch confirmation."}
+      {:unconfirmed, message} ->
+        {"unconfirmed", [], message}
     end
   end
-
-  defp parse_confirmed_patch_result(_),
-    do: {"unconfirmed", [], "No confirmed patch result recorded."}
 
   # Native command results are JSON with `output` and `exit_code`.
   defp tool_output(text) when is_binary(text) do
@@ -2183,7 +2184,7 @@ defmodule Sigma.Web.SessionLive do
         [%{type: "reasoning", id: "#{message.id}:reasoning:#{index}", text: text}]
 
       {%{type: :tool_call} = block, _index} ->
-        [socket |> tool_view(block, turn_status) |> Map.put(:type, "tool")]
+        [socket |> tool_view(message, block, turn_status) |> Map.put(:type, "tool")]
 
       _other ->
         []
@@ -2338,10 +2339,7 @@ defmodule Sigma.Web.SessionLive do
     end)
   end
 
-  defp message_turn_id(%{metadata: metadata}) when is_map(metadata),
-    do: metadata[:turn_id] || metadata["turn_id"]
-
-  defp message_turn_id(_message), do: nil
+  defp message_turn_id(message), do: ToolCallIndex.turn_id(message)
 
   defp user_content(content) when is_binary(content), do: content
 
@@ -2367,15 +2365,6 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp user_images(_), do: []
-
-  defp tool_call_status(tool_results, tool_call_id, turn_status) do
-    case Map.get(tool_results, tool_call_id) do
-      nil when turn_status == :running -> "running"
-      nil -> "pending"
-      {_, true, _} -> "error"
-      _ -> "success"
-    end
-  end
 
   defp format_tool_args(args) when is_map(args) do
     Formata.JSON.encode!(args, pretty: true)
@@ -2419,36 +2408,21 @@ defmodule Sigma.Web.SessionLive do
 
   @doc false
   def split_messages(messages) do
-    call_ids =
-      for %{role: :assistant, content: content} <- messages,
-          %{type: :tool_call, id: id} <- List.wrap(content),
-          into: MapSet.new(),
-          do: id
+    pairs = ToolCallIndex.history(messages)
 
-    messages
-    |> Enum.reduce({[], %{}, %{}}, fn msg, {stream_msgs, tool_results, tc_map} ->
-      case msg.role do
-        :tool_result ->
-          stream_msgs =
-            if MapSet.member?(call_ids, msg.tool_call_id),
-              do: stream_msgs,
-              else: [msg | stream_msgs]
+    {visible, results} =
+      Enum.reduce(pairs.entries, {[], %{}}, fn
+        {msg, {:matched, key}}, {visible, results} ->
+          {visible, Map.put(results, key, tool_result_view(msg))}
 
-          {stream_msgs, Map.put(tool_results, msg.tool_call_id, tool_result_view(msg)), tc_map}
+        {_, :duplicate}, acc ->
+          acc
 
-        :assistant ->
-          new_tc_map =
-            List.wrap(msg.content)
-            |> Enum.filter(&(is_map(&1) && Map.get(&1, :type) == :tool_call))
-            |> Enum.reduce(tc_map, &Map.put(&2, &1.id, msg))
+        {msg, _}, {visible, results} ->
+          {[msg | visible], results}
+      end)
 
-          {[msg | stream_msgs], tool_results, new_tc_map}
-
-        _ ->
-          {[msg | stream_msgs], tool_results, tc_map}
-      end
-    end)
-    |> then(fn {reversed, results, calls} -> {Enum.reverse(reversed), results, calls} end)
+    {Enum.reverse(visible), results, pairs.owners}
   end
 
   defp live_display_messages(snapshot, agent) do
@@ -2530,8 +2504,8 @@ defmodule Sigma.Web.SessionLive do
     end)
   end
 
-  defp stream_display_message(socket, %{role: :tool_result} = message),
-    do: record_tool_result(socket, message, false)
+  # Only message_end settles a tool. A start or progress frame cannot prove success.
+  defp stream_display_message(socket, %{role: :tool_result}), do: socket
 
   defp stream_display_message(socket, message) do
     previous_id = Map.get(socket.assigns.turn_last_message_ids, message_turn_id(message))
@@ -2574,25 +2548,27 @@ defmodule Sigma.Web.SessionLive do
     end
   end
 
-  # A tool result is a projection onto its owning tool call, keyed by the real
-  # `tool_call_id`. It never creates a top-level chat card. Results that arrive
-  # before their parent stay in `tool_results` and are rendered as soon as the
-  # parent message is projected. Start/update snapshots cannot overwrite a final
-  # result, so replays and late events never move a settled tool backwards.
-  defp record_tool_result(socket, %{tool_call_id: call_id} = message, final?)
-       when is_binary(call_id) do
-    existing = Map.get(socket.assigns.tool_results, call_id)
+  # Keep the first settled result, as in ToolCallIndex.history/1. An early
+  # result waits in tool_results until the owning assistant is projected.
+  defp record_tool_result(socket, %{tool_call_id: call_id} = message) when is_binary(call_id) do
+    key = ToolCallIndex.result_key(socket.assigns.tool_call_to_msg, message)
 
-    if final? or is_nil(existing) do
+    if Map.has_key?(socket.assigns.tool_results, key) do
       socket
-      |> update(:tool_results, &Map.put(&1, call_id, tool_result_view(message)))
-      |> queue_tool_parent(call_id)
     else
-      socket
+      socket =
+        socket
+        |> update(:tool_results, &Map.put(&1, key, tool_result_view(message)))
+        |> queue_tool_parent(key)
+
+      case PlanProjection.latest([message]) do
+        nil -> socket
+        plan -> assign(socket, :native_plan, plan)
+      end
     end
   end
 
-  defp record_tool_result(socket, _message, _final?), do: socket
+  defp record_tool_result(socket, _message), do: socket
 
   defp queue_tool_parent(socket, call_id) do
     case Map.get(socket.assigns.tool_call_to_msg, call_id) do
@@ -3317,12 +3293,9 @@ defmodule Sigma.Web.SessionLive do
           if params["switch"] == "true" do
             {:noreply, handle_fork_result(socket, {:ok, new_id})}
           else
-            {:ok, sessions} =
-              Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir)
-
             {:noreply,
              socket
-             |> assign(:sessions, sessions)
+             |> refresh_session_list()
              |> put_flash(:info, "Fork created without starting a model request.")}
           end
 
@@ -3663,7 +3636,7 @@ defmodule Sigma.Web.SessionLive do
   def handle_event("diff_drawer_keydown", _params, socket), do: {:noreply, socket}
 
   def handle_event("refresh_diff", _params, socket) do
-    {:noreply, refresh_workspace_diff_summary(socket)}
+    {:noreply, socket |> refresh_turn_diffs() |> refresh_workspace_diff_summary()}
   end
 
   def handle_event("select_diff_scope", %{"scope" => scope}, socket)
@@ -4990,18 +4963,10 @@ defmodule Sigma.Web.SessionLive do
         socket.assigns.tool_results
       )
 
-    selected =
-      cond do
-        is_binary(socket.assigns[:selected_turn_diff_id]) and
-            Enum.any?(turn_diffs, &(&1["turn_id"] == socket.assigns.selected_turn_diff_id)) ->
-          socket.assigns.selected_turn_diff_id
-
-        turn_diffs != [] ->
-          List.last(turn_diffs)["turn_id"]
-
-        true ->
-          nil
-      end
+    # A nil choice follows the latest turn in the drawer. Only pin a turn
+    # after an explicit selection, and only while it belongs to this branch.
+    selected = socket.assigns.selected_turn_diff_id
+    selected = if Enum.any?(turn_diffs, &(&1["turn_id"] == selected)), do: selected
 
     socket
     |> assign(:turn_diffs, turn_diffs)
@@ -5150,10 +5115,7 @@ defmodule Sigma.Web.SessionLive do
 
   @impl true
   def handle_info({:session_title_updated, _title}, socket) do
-    case Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir) do
-      {:ok, sessions} -> {:noreply, assign(socket, :sessions, sessions)}
-      {:error, _} -> {:noreply, socket}
-    end
+    {:noreply, refresh_session_list(socket)}
   end
 
   @impl true
@@ -5481,30 +5443,30 @@ defmodule Sigma.Web.SessionLive do
   end
 
   @impl true
-  def handle_info({:message_end, %{role: :tool_result} = message}, socket) do
-    socket = record_tool_result(socket, message, true)
-
-    socket =
-      case PlanProjection.latest([message]) do
-        nil -> socket
-        plan -> assign(socket, :native_plan, plan)
-      end
-
-    {:noreply, socket}
-  end
+  def handle_info({:message_end, %{role: :tool_result} = message}, socket),
+    do: {:noreply, record_tool_result(socket, message)}
 
   @impl true
   def handle_info({:message_end, %{role: :assistant, content: content} = message}, socket)
       when is_list(content) do
-    new_tc_map =
-      content
-      |> Enum.filter(&(is_map(&1) && Map.get(&1, :type) == :tool_call))
-      |> Enum.reduce(socket.assigns.tool_call_to_msg, &Map.put(&2, &1.id, message))
+    owners = ToolCallIndex.put_calls(socket.assigns.tool_call_to_msg, message)
+
+    # A live result without turn metadata can arrive before its parent.
+    # Consume that one pending value as soon as the call becomes known.
+    results =
+      Enum.reduce(content, socket.assigns.tool_results, fn
+        %{type: :tool_call, id: id}, results when is_map_key(results, id) ->
+          {early, results} = Map.pop(results, id)
+          Map.put_new(results, ToolCallIndex.key(message, id), early)
+
+        _, results ->
+          results
+      end)
 
     socket =
       socket
+      |> assign(tool_call_to_msg: owners, tool_results: results)
       |> stream_display_message(message)
-      |> assign(:tool_call_to_msg, new_tc_map)
       |> finish_chat_message(message.id)
 
     {:noreply, socket}
@@ -5525,6 +5487,7 @@ defmodule Sigma.Web.SessionLive do
     socket =
       socket
       |> assign(transcript_data(messages))
+      |> refresh_turn_diffs()
       |> assign(
         turn_id: turn_id,
         turn_in_flight: true,
@@ -5922,6 +5885,13 @@ defmodule Sigma.Web.SessionLive do
 
   defp fork_error_message(_reason), do: "Unable to prepare that fork."
 
+  defp refresh_session_list(socket) do
+    case Sigma.Session.Log.list_session_summaries(socket.assigns.sessions_dir) do
+      {:ok, sessions} -> assign(socket, :sessions, sessions)
+      {:error, _} -> socket
+    end
+  end
+
   defp handle_fork_result(socket, {:ok, new_id}) do
     push_navigate(socket,
       to: ~p"/repository/#{socket.assigns.encoded_repository}/sessions/#{new_id}"
@@ -5949,6 +5919,14 @@ defmodule Sigma.Web.SessionLive do
       socket,
       :error,
       "The conversation branch changed before forking. Refresh and try again."
+    )
+  end
+
+  defp handle_fork_result(socket, {:error, {:turn_diff_fork_failed, {:ok, %{session_id: id}}, _}}) do
+    put_flash(
+      refresh_session_list(socket),
+      :error,
+      "Fork #{id} was created, but its per-turn diffs could not be copied."
     )
   end
 

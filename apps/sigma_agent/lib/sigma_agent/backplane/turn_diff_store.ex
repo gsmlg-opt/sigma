@@ -10,6 +10,10 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
     actually present in the journal and tool results.
   """
 
+  alias Sigma.Agent.ToolCallIndex
+
+  @outcomes ~w(confirmed_patch_calls failed_patch_calls unconfirmed_patch_calls)
+
   @spec path(String.t()) :: String.t()
   def path(transcript_path) when is_binary(transcript_path) do
     Path.join(transcript_path <> ".subagents", "turn_diffs.json")
@@ -23,15 +27,42 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
   def load(""), do: %{}
 
   def load(transcript_path) when is_binary(transcript_path) do
+    case read_turns(transcript_path) do
+      {:ok, turns} -> Map.filter(turns, &valid_turn?/1)
+      {:error, _} -> %{}
+    end
+  end
+
+  defp valid_turn?({id, %{"turn_id" => id, "files" => files} = turn}) do
+    is_list(files) and Enum.all?(files, &valid_file?/1) and
+      (is_nil(turn["cwd"]) or is_binary(turn["cwd"])) and
+      Enum.all?(@outcomes, fn key ->
+        is_list(turn[key]) and Enum.all?(turn[key], &is_binary/1)
+      end)
+  end
+
+  defp valid_turn?(_), do: false
+
+  # Skip damaged records on display, but never overwrite or silently migrate them.
+  defp read_for_write(path) do
+    with {:ok, turns} <- read_turns(path) do
+      if Enum.all?(turns, &valid_turn?/1), do: {:ok, turns}, else: {:error, :invalid_turn_diffs}
+    end
+  end
+
+  defp read_turns(transcript_path) do
     case File.read(path(transcript_path)) do
       {:ok, content} ->
         case Formata.JSON.decode(content) do
-          {:ok, %{"turns" => turns}} when is_map(turns) -> turns
-          _ -> %{}
+          {:ok, %{"version" => 1, "turns" => turns}} when is_map(turns) -> {:ok, turns}
+          _ -> {:error, :invalid_turn_diffs}
         end
 
-      _ ->
-        %{}
+      {:error, :enoent} ->
+        {:ok, %{}}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -44,13 +75,34 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
 
   def put_turn(transcript_path, %{"turn_id" => turn_id} = snapshot)
       when is_binary(transcript_path) and is_binary(turn_id) do
-    file = path(transcript_path)
-    dir = Path.dirname(file)
+    with {:ok, existing} <- read_for_write(transcript_path) do
+      write_turns(transcript_path, Map.put(existing, turn_id, snapshot))
+    end
+  end
 
-    with :ok <- File.mkdir_p(dir) do
-      existing = load(transcript_path)
-      updated = Map.put(existing, turn_id, snapshot)
-      atomic_write(file, Formata.JSON.encode!(%{"version" => 1, "turns" => updated}))
+  @doc "Copies only complete net diffs represented in the fork's selected journal."
+  def fork(source, target) do
+    with {:ok, turns} when map_size(turns) > 0 <- read_for_write(source),
+         {:ok, snapshot} <- apply(Sigma.Session.Log, :snapshot, [target]) do
+      selected =
+        for {id, _, %{} = turn} <- selected_turns(snapshot.display_messages, turns),
+            into: %{},
+            do: {id, turn}
+
+      write_turns(target, selected)
+    else
+      {:ok, _empty} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp write_turns(_path, turns) when map_size(turns) == 0, do: :ok
+
+  defp write_turns(transcript_path, turns) do
+    file = path(transcript_path)
+
+    with :ok <- File.mkdir_p(Path.dirname(file)) do
+      atomic_write(file, Formata.JSON.encode!(%{"version" => 1, "turns" => turns}))
     end
   end
 
@@ -59,8 +111,8 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
   and historical journal messages + tool results.
 
   Evidence rules:
-  - Persisted `turn_diffs.json` entries are authoritative for that turn and never
-    re-read current disk files.
+  - Persisted net diffs must cover the selected calls exactly. Never re-read
+    current disk files or include a later patch from an unselected branch.
   - Any `apply_patch` call in a turn with no tool result (and not confirmed/failed)
     is reported in `unconfirmed_patch_calls`.
   - Legacy turns without a persisted `turn_diffs.json` entry report ONLY confirmed
@@ -69,79 +121,97 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
   """
   @spec project_turns(String.t() | nil, [map()], map()) :: [map()]
   def project_turns(transcript_path, messages, tool_results \\ %{}) when is_list(messages) do
-    persisted = load(transcript_path)
-    tool_results_map = build_tool_results_map(messages, tool_results)
-    calls_by_turn = collect_apply_patch_calls_by_turn(messages)
+    turns = selected_turns(messages, load(transcript_path))
 
-    ordered_turn_ids =
-      (Map.keys(calls_by_turn) ++ Map.keys(persisted))
-      |> Enum.uniq()
-      |> order_turn_ids(messages, persisted)
+    results =
+      if Enum.any?(turns, &match?({_, _, nil}, &1)) do
+        calls = Enum.flat_map(turns, fn {_, calls, _} -> calls end)
+        build_tool_results_map(messages, tool_results, calls)
+      else
+        %{}
+      end
 
-    Enum.map(ordered_turn_ids, fn turn_id ->
-      calls = Map.get(calls_by_turn, turn_id, [])
+    Enum.map(turns, fn
+      {id, calls, nil} -> project_legacy_turn(id, calls, results)
+      {_, _, stored} -> stored
+    end)
+  end
 
-      case Map.get(persisted, turn_id) do
-        %{} = stored ->
-          enrich_persisted_turn(stored, calls, tool_results_map)
+  # The same turn can span several Provider requests. A cut inside it must
+  # never expose the net diff of a later, unselected request.
+  defp selected_turns(messages, persisted) do
+    assistants = Enum.filter(messages, &(&1.role == :assistant))
+    grouped = Enum.group_by(assistants, &turn_id/1)
 
-        nil ->
-          project_legacy_turn(turn_id, calls, tool_results_map)
+    assistants
+    |> Enum.map(&turn_id/1)
+    |> Enum.uniq()
+    |> Enum.flat_map(fn id ->
+      selected = Map.fetch!(grouped, id)
+      calls = patch_calls(selected)
+
+      case selected_diff(persisted[id], id, selected, calls) do
+        nil when calls == [] -> []
+        stored -> [{id, calls, stored}]
       end
     end)
-    |> Enum.reject(&is_nil/1)
   end
 
-  defp enrich_persisted_turn(stored, calls, tool_results_map) do
-    confirmed_ids = MapSet.new(stored["confirmed_patch_calls"] || [])
-    failed_ids = MapSet.new(stored["failed_patch_calls"] || [])
-    unknown_ids = MapSet.new(stored["unconfirmed_patch_calls"] || [])
-
-    {extra_failed, unconfirmed} =
-      Enum.reduce(calls, {[], []}, fn call, {f_acc, u_acc} ->
-        cond do
-          MapSet.member?(confirmed_ids, call.id) or MapSet.member?(failed_ids, call.id) or
-              MapSet.member?(unknown_ids, call.id) ->
-            {f_acc, u_acc}
-
-          true ->
-            case Map.get(tool_results_map, call.id) do
-              {_, true} -> {[call.id | f_acc], u_acc}
-              nil -> {f_acc, [call.id | u_acc]}
-              _ -> {f_acc, u_acc}
-            end
-        end
-      end)
-
-    stored
-    |> Map.put(
-      "failed_patch_calls",
-      Enum.uniq((stored["failed_patch_calls"] || []) ++ Enum.reverse(extra_failed))
-    )
-    |> Map.put(
-      "unconfirmed_patch_calls",
-      Enum.uniq((stored["unconfirmed_patch_calls"] || []) ++ Enum.reverse(unconfirmed))
-    )
+  defp patch_calls(messages) do
+    for msg <- messages,
+        %{type: :tool_call, name: "apply_patch", id: id} <- List.wrap(msg.content) do
+      %{id: id, key: ToolCallIndex.key(msg, id)}
+    end
   end
 
-  defp project_legacy_turn(_turn_id, [], _tool_results_map), do: nil
+  defp selected_diff(%{"turn_id" => id, "files" => files} = stored, id, messages, calls)
+       when is_list(files) do
+    direct = MapSet.new(calls, & &1.id)
+    parents = stored["nested_patch_parents"]
+
+    code_mode =
+      for msg <- messages,
+          %{type: :tool_call, name: name} <- List.wrap(msg.content),
+          name in ["exec", "wait"],
+          into: MapSet.new(),
+          do: msg.id
+
+    # Older nested calls have no persisted parent. Only a completed response
+    # proves that the selected branch includes the entire Code Mode turn.
+    complete_legacy =
+      is_nil(parents) and MapSet.size(code_mode) > 0 and
+        Map.get(List.last(messages), :stop_reason) in [:stop, "stop"]
+
+    covered? = fn call_id ->
+      MapSet.member?(direct, call_id) or complete_legacy or
+        (is_map(parents) and MapSet.member?(code_mode, parents[call_id]))
+    end
+
+    recorded = MapSet.new(Enum.flat_map(@outcomes, &stored[&1]))
+
+    if MapSet.size(recorded) > 0 and MapSet.subset?(direct, recorded) and
+         Enum.all?(recorded, covered?),
+       do: stored
+  end
+
+  defp selected_diff(_, _, _, _), do: nil
 
   defp project_legacy_turn(turn_id, calls, tool_results_map) do
     {confirmed_files, confirmed_ids, failed_ids, unconfirmed_ids} =
       Enum.reduce(calls, {[], [], [], []}, fn call, {files_acc, c_ids, f_ids, u_ids} ->
-        case Map.get(tool_results_map, call.id) do
+        case tool_results_map[call.key] do
           nil ->
             {files_acc, c_ids, f_ids, [call.id | u_ids]}
 
-          {_text, true} ->
-            {files_acc, c_ids, [call.id | f_ids], u_ids}
-
-          {text, false} ->
-            case decode_applied_files(text) do
+          {text, error?} ->
+            case decode_patch_result(text, error?) do
               {:ok, applied} ->
-                {files_acc ++ applied, [call.id | c_ids], f_ids, u_ids}
+                {Enum.map(applied, &legacy_file/1) ++ files_acc, [call.id | c_ids], f_ids, u_ids}
 
-              :error ->
+              {:error, _} ->
+                {files_acc, c_ids, [call.id | f_ids], u_ids}
+
+              {:unconfirmed, _} ->
                 {files_acc, c_ids, f_ids, [call.id | u_ids]}
             end
         end
@@ -166,116 +236,108 @@ defmodule Sigma.Agent.Backplane.TurnDiffStore do
     }
   end
 
-  defp decode_applied_files(text) when is_binary(text) do
-    case Formata.JSON.decode(text) do
-      {:ok, %{"status" => "applied", "files" => files}} when is_list(files) ->
-        normalized =
-          Enum.map(files, fn f ->
-            from = f["from"]
-            dest = f["destination"]
+  @doc "Validates structured patch results before either chat or history projects them."
+  def decode_patch_result(text, error?) do
+    case is_binary(text) && Formata.JSON.decode(text) do
+      {:ok, %{"error" => %{"class" => "unknown_outcome"} = error}} ->
+        {:unconfirmed, message_or(error["message"], "Patch outcome is unconfirmed.")}
 
-            {path, old_path} =
-              cond do
-                is_binary(from) and from != "" -> {to_string(f["path"] || ""), from}
-                is_binary(dest) and dest != "" and dest != f["path"] -> {dest, f["path"]}
-                true -> {to_string(f["path"] || ""), nil}
-              end
+      {:ok, %{"error" => %{"message" => message}}} when is_binary(message) ->
+        {:error, message_or(message, "Patch failed.")}
 
-            raw_action = to_string(f["action"] || f["kind"] || "update")
+      _ when error? == true ->
+        {:error, message_or(text, "Patch failed.")}
 
-            action =
-              case raw_action do
-                a when a in ["add", "added"] -> "add"
-                a when a in ["delete", "deleted"] -> "delete"
-                a when a in ["move", "moved", "rename"] -> "rename"
-                _ -> "update"
-              end
-
-            %{
-              "path" => path,
-              "old_path" => old_path,
-              "action" => action,
-              "additions" => nil,
-              "deletions" => nil,
-              "patch" => nil
-            }
-          end)
-
-        {:ok, normalized}
+      {:ok, %{"status" => "applied", "files" => [_ | _] = files}} ->
+        if Enum.all?(files, &valid_file?/1),
+          do: {:ok, files},
+          else: {:unconfirmed, "Patch result contains invalid file details."}
 
       _ ->
-        :error
+        {:unconfirmed, "Tool returned a response without structured patch confirmation."}
     end
   end
 
-  defp decode_applied_files(_), do: :error
-
-  defp build_tool_results_map(messages, extra_results) do
-    from_messages =
-      for %{role: :tool_result, tool_call_id: id} = msg <- messages, is_binary(id), into: %{} do
-        text =
-          msg.content
-          |> List.wrap()
-          |> Enum.filter(&(is_map(&1) and Map.get(&1, :type) == :text))
-          |> Enum.map_join("", &Map.get(&1, :text, ""))
-
-        {id, {text, msg.is_error == true}}
-      end
-
-    from_extra =
-      for {id, tuple} <- extra_results, is_binary(id), into: %{} do
-        case tuple do
-          {text, is_error, _images} -> {id, {text, is_error == true}}
-          {text, is_error} -> {id, {text, is_error == true}}
-          _ -> {id, {"", false}}
-        end
-      end
-
-    Map.merge(from_messages, from_extra)
+  defp message_or(text, fallback) do
+    case is_binary(text) && String.trim(text) do
+      message when is_binary(message) and message != "" -> message
+      _ -> fallback
+    end
   end
 
-  defp collect_apply_patch_calls_by_turn(messages) do
-    Enum.reduce(messages, %{}, fn msg, acc ->
-      if msg.role == :assistant do
-        turn_id = message_turn_id(msg) || msg.id
+  defp valid_file?(%{"path" => path} = file) when is_binary(path) and path != "" do
+    Enum.all?(~w(from destination action kind old_path), fn key ->
+      is_nil(file[key]) or (is_binary(file[key]) and file[key] != "")
+    end) and
+      Enum.all?(~w(patch content_unavailable_reason), &(is_nil(file[&1]) or is_binary(file[&1])))
+  end
 
-        calls =
-          for %{type: :tool_call, name: "apply_patch", id: id} = block <- List.wrap(msg.content) do
-            %{id: id, arguments: Map.get(block, :arguments)}
+  defp valid_file?(_), do: false
+
+  defp legacy_file(f) do
+    from = f["from"]
+    dest = f["destination"]
+
+    {path, old_path} =
+      cond do
+        is_binary(from) and from != "" -> {f["path"], from}
+        is_binary(dest) and dest != "" and dest != f["path"] -> {dest, f["path"]}
+        true -> {f["path"], nil}
+      end
+
+    raw_action = f["action"] || f["kind"] || "update"
+
+    action =
+      case raw_action do
+        a when a in ["add", "added"] -> "add"
+        a when a in ["delete", "deleted"] -> "delete"
+        a when a in ["move", "moved", "rename"] -> "rename"
+        _ -> "update"
+      end
+
+    %{
+      "path" => path,
+      "old_path" => old_path,
+      "action" => action,
+      "additions" => nil,
+      "deletions" => nil,
+      "patch" => nil
+    }
+  end
+
+  defp build_tool_results_map(messages, extra_results, calls) do
+    pairs = ToolCallIndex.history(messages)
+
+    history =
+      for {msg, {:matched, key}} <- pairs.entries, into: %{} do
+        text =
+          case msg.content do
+            text when is_binary(text) ->
+              text
+
+            blocks ->
+              for %{type: :text, text: part} <- List.wrap(blocks),
+                  is_binary(part),
+                  into: "",
+                  do: part
           end
 
-        if calls != [] do
-          Map.update(acc, turn_id, calls, &(&1 ++ calls))
-        else
-          acc
-        end
-      else
-        acc
+        {key, {text, msg.is_error == true}}
+      end
+
+    counts = Enum.frequencies_by(calls, & &1.id)
+
+    Enum.reduce(calls, history, fn call, results ->
+      # Older live projections have only a call id and cannot disambiguate reuse.
+      case extra_results[call.key] || if(counts[call.id] == 1, do: extra_results[call.id]) do
+        {text, error, _images} -> Map.put_new(results, call.key, {text, error == true})
+        {text, error} -> Map.put_new(results, call.key, {text, error == true})
+        _ -> results
       end
     end)
   end
 
-  defp order_turn_ids(turn_ids, messages, persisted) do
-    msg_positions =
-      messages
-      |> Enum.with_index()
-      |> Enum.reduce(%{}, fn {msg, idx}, acc ->
-        tid = message_turn_id(msg) || msg.id
-        Map.put_new(acc, tid, idx)
-      end)
-
-    Enum.sort_by(turn_ids, fn tid ->
-      {
-        Map.get(msg_positions, tid, 999_999),
-        get_in(persisted, [tid, "recorded_at"]) || "",
-        tid
-      }
-    end)
-  end
-
-  defp message_turn_id(%{metadata: %{turn_id: id}}) when is_binary(id), do: id
-  defp message_turn_id(%{metadata: %{"turn_id" => id}}) when is_binary(id), do: id
-  defp message_turn_id(_), do: nil
+  defp turn_id(message), do: ToolCallIndex.turn_id(message) || message.id
 
   defp atomic_write(target, content) do
     tmp = "#{target}.tmp.#{System.unique_integer([:positive, :monotonic])}"

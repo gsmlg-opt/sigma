@@ -58,7 +58,7 @@ defmodule Sigma.Web.SessionCommandComponents do
       |> assign(:is_worktree, is_worktree)
 
     ~H"""
-    <div :if={@open?} id="session-status-overlay" class="fixed inset-0 z-50 flex justify-end" phx-window-keydown="command_drawer_keydown">
+    <div :if={@open?} id="session-status-overlay" class="sigma-session-drawer-overlay" phx-window-keydown="command_drawer_keydown">
       <button type="button" phx-click="close_command_overlays" aria-label="Close session status" class="fixed inset-0 bg-scrim/45" />
       <aside
         id="session-status-drawer"
@@ -245,7 +245,7 @@ defmodule Sigma.Web.SessionCommandComponents do
       |> assign(:subagent_items, subagent_items)
 
     ~H"""
-    <div :if={@open?} id="session-ps-overlay" class="fixed inset-0 z-50 flex justify-end" phx-window-keydown="command_drawer_keydown">
+    <div :if={@open?} id="session-ps-overlay" class="sigma-session-drawer-overlay" phx-window-keydown="command_drawer_keydown">
       <button type="button" phx-click="close_command_overlays" aria-label="Close background processes" class="fixed inset-0 bg-scrim/45" />
       <aside
         id="session-ps-drawer"

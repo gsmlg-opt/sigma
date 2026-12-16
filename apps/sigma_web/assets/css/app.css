@@ -960,6 +960,15 @@ button.btn:focus-visible {
 .sigma-session-shell .chat-work-body .chat-tool-header { font-family: inherit; font-weight: 400; }
 .sigma-session-shell .chat-work-body .sigma-tool-detail { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
+/* Match DuskMoon's drawer backdrop above the sticky app bar (1000). */
+.sigma-session-drawer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  justify-content: flex-end;
+}
+
 /* Workspace diff drawer & structured apply_patch preview */
 .sigma-diff-count-badge {
   display: inline-grid;

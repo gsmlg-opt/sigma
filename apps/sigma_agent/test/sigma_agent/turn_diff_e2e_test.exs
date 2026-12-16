@@ -135,6 +135,7 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
         mcp_servers: %{},
         hook_specs: [],
         writer: writer,
+        on_event: &Writer.append(writer, &1),
         subagents: subagents,
         transcript_path: jsonl,
         cwd: repo
@@ -242,7 +243,8 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
 
     # Cold replay of Session A still reproduces ONLY Session A's exact original net diff!
     {:ok, snap_a} = Log.snapshot(sess_a.jsonl)
-    [projected_a] = TurnDiffStore.project_turns(sess_a.jsonl, snap_a.messages)
+    assert Enum.any?(snap_a.display_messages, &(&1.tool_name == "apply_patch"))
+    [projected_a] = TurnDiffStore.project_turns(sess_a.jsonl, snap_a.display_messages)
 
     assert projected_a["turn_id"] == turn_a
     assert projected_a["evidence"] == "confirmed_apply_patch"
@@ -256,7 +258,7 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
 
     # Cold replay of Session B reproduces ONLY Session B's exact original net diff!
     {:ok, snap_b} = Log.snapshot(sess_b.jsonl)
-    [projected_b] = TurnDiffStore.project_turns(sess_b.jsonl, snap_b.messages)
+    [projected_b] = TurnDiffStore.project_turns(sess_b.jsonl, snap_b.display_messages)
 
     assert projected_b["turn_id"] == turn_b
     assert Enum.map(projected_b["files"], & &1["path"]) == ["shared.ex"]
@@ -445,7 +447,7 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
     stop_session(sess_big)
 
     {:ok, snap_1} = Log.snapshot(sess_1.jsonl)
-    [proj_1] = TurnDiffStore.project_turns(sess_1.jsonl, snap_1.messages)
+    [proj_1] = TurnDiffStore.project_turns(sess_1.jsonl, snap_1.display_messages)
     assert proj_1["turn_id"] == turn_1
     assert [f1] = proj_1["files"]
     assert f1["path"] == "concurrent.ex"
@@ -454,7 +456,7 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
     refute f1["patch"] =~ "-footer_b"
 
     {:ok, snap_2} = Log.snapshot(sess_2.jsonl)
-    [proj_2] = TurnDiffStore.project_turns(sess_2.jsonl, snap_2.messages)
+    [proj_2] = TurnDiffStore.project_turns(sess_2.jsonl, snap_2.display_messages)
     assert proj_2["turn_id"] == turn_2
     assert [f2] = proj_2["files"]
     assert f2["path"] == "concurrent.ex"
@@ -463,7 +465,7 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
     refute f2["patch"] =~ "-header_a"
 
     {:ok, snap_big} = Log.snapshot(sess_big.jsonl)
-    [proj_big] = TurnDiffStore.project_turns(sess_big.jsonl, snap_big.messages)
+    [proj_big] = TurnDiffStore.project_turns(sess_big.jsonl, snap_big.display_messages)
     assert proj_big["turn_id"] == turn_big
     assert [f_big] = proj_big["files"]
     assert f_big["path"] == "oversized.txt"
@@ -501,7 +503,13 @@ defmodule Sigma.Agent.TurnDiffE2ETest do
     stop_session(session)
     assert File.read!(Path.join(repo, "committed.txt")) == "persisted\n"
     {:ok, snap} = Log.snapshot(session.jsonl)
-    [entry] = TurnDiffStore.project_turns(session.jsonl, snap.messages)
+
+    assert Enum.any?(
+             snap.display_messages,
+             &(&1.role == :assistant and &1.stop_reason == :tool_use)
+           )
+
+    [entry] = TurnDiffStore.project_turns(session.jsonl, snap.display_messages)
     assert entry["turn_id"] == turn
     assert entry["failed_patch_calls"] == ["partial-call"]
     assert entry["confirmed_patch_calls"] == []

@@ -76,7 +76,7 @@ defmodule Sigma.Web.SessionReviewComponents do
       |> assign(:current_head, current_head)
 
     ~H"""
-    <div :if={@open?} id="session-review-overlay" class="fixed inset-0 z-50 flex justify-end" phx-window-keydown="review_drawer_keydown">
+    <div :if={@open?} id="session-review-overlay" class="sigma-session-drawer-overlay" phx-window-keydown="review_drawer_keydown">
       <button
         id="session-review-backdrop"
         type="button"

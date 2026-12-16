@@ -427,8 +427,9 @@ defmodule Sigma.Agent.RepositoryProcess do
     with :ok <- retire_goal(handle, source_session_id, operation),
          :ok <- retire_message_board(source_session_id, operation),
          {:ok, _} = result <- perform_file_operation(source_session_id, operation) do
-      case fork_goal(handle, source_session_id, operation) do
+      case fork_sidecars(handle, source_session_id, operation) do
         :ok -> result
+        {:error, {:turn_diffs, reason}} -> {:error, {:turn_diff_fork_failed, result, reason}}
         {:error, reason} -> {:error, {:goal_fork_failed, result, reason}}
       end
     end
@@ -478,22 +479,30 @@ defmodule Sigma.Agent.RepositoryProcess do
 
   defp retire_runtime_store(_handle), do: :ok
 
-  defp fork_goal(handle, source_id, {:fork, target_id, sessions_dir, _message_id, opts}) do
+  defp fork_sidecars(handle, source_id, {:fork, target_id, sessions_dir, _message_id, opts}) do
     with {:ok, source} <-
            apply(Sigma.Session.SessionFiles, :jsonl_path, [sessions_dir, source_id]),
          {:ok, target} <-
-           apply(Sigma.Session.SessionFiles, :jsonl_path, [sessions_dir, target_id]) do
-      if File.dir?(goal_root(source)) do
-        with_goal_writer(target, target_id, fn target_writer, cwd ->
-          fork_session_goal(handle, source, source_id, target_writer, target, cwd, opts)
-        end)
-      else
-        :ok
+           apply(Sigma.Session.SessionFiles, :jsonl_path, [sessions_dir, target_id]),
+         :ok <- fork_goal(handle, source, source_id, target, target_id, opts) do
+      case Sigma.Agent.Backplane.TurnDiffStore.fork(source, target) do
+        :ok -> :ok
+        {:error, reason} -> {:error, {:turn_diffs, reason}}
       end
     end
   end
 
-  defp fork_goal(_handle, _source_id, _operation), do: :ok
+  defp fork_sidecars(_handle, _source_id, _operation), do: :ok
+
+  defp fork_goal(handle, source, source_id, target, target_id, opts) do
+    if File.dir?(goal_root(source)) do
+      with_goal_writer(target, target_id, fn target_writer, cwd ->
+        fork_session_goal(handle, source, source_id, target_writer, target, cwd, opts)
+      end)
+    else
+      :ok
+    end
+  end
 
   defp fork_session_goal(%{agent: agent}, _source, _source_id, writer, target, cwd, opts)
        when is_pid(agent) do

@@ -1123,6 +1123,44 @@ defmodule Sigma.Agent.PublicRuntimeTest do
     assert {:ok, %{type: "session.snapshot"}} = PublicRuntime.execute(command, runtime_context)
   end
 
+  test "a failed diff copy identifies the published fork even on a repeated command", context do
+    source = "source-with-broken-diff"
+    runtime = create_session!(context, source, [])
+    path = Path.join(context.sessions_dir, source <> ".jsonl")
+    file = Sigma.Agent.Backplane.TurnDiffStore.path(path)
+    File.mkdir_p!(Path.dirname(file))
+    File.write!(file, "truncated")
+    target = "fork-without-diff"
+
+    assert {:ok, command} =
+             Envelope.command(
+               "session.fork",
+               source,
+               %{
+                 "targetSessionId" => target,
+                 "expectedSourceRevision" => 1,
+                 "expectedSourceLeaf" => nil
+               },
+               id: "fork-with-broken-diff"
+             )
+
+    for _ <- 1..2 do
+      assert {:error,
+              %{
+                error: %{
+                  code: "turn_diff_fork_failed",
+                  details: %{
+                    "targetSessionId" => ^target,
+                    "created" => true
+                  }
+                }
+              }} = PublicRuntime.execute(command, runtime)
+
+      assert File.exists?(Path.join(context.sessions_dir, target <> ".jsonl"))
+      assert File.read!(file) == "truncated"
+    end
+  end
+
   test "protocol retry executes from the selected turn checkpoint", context do
     session_id = "protocol-retry"
     runtime_context = create_session!(context, session_id, provider: ScriptedProvider)

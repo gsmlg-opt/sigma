@@ -43,6 +43,6 @@
 </.dm_appbar>
 
 <main>
-  <.dm_flash_group flash={@flash} />
+  <.dm_flash_group flash={@flash} info_title={if assigns[:session_id], do: "Session update", else: "Success!"} />
   {@inner_content}
 </main>

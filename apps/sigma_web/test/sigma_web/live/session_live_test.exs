@@ -4622,6 +4622,27 @@ defmodule Sigma.Web.SessionLiveTest do
     end)
   end
 
+  test "a published fork stays visible when its per-turn diff copy fails", %{conn: conn} do
+    source = unique_session_id("broken_diff")
+    target = unique_session_id("published_fork")
+
+    with_fork_id_generator([target], fn ->
+      {:ok, view, _} = live_loaded(conn, session_path(source))
+      file = Sigma.Agent.Backplane.TurnDiffStore.path(session_storage_path(source))
+      File.mkdir_p!(Path.dirname(file))
+      File.write!(file, "truncated")
+      render_click(view, "fork_session")
+
+      html =
+        render_submit(view, "confirm_fork", %{"title" => "Recovered copy", "switch" => "true"})
+
+      assert html =~ "Fork #{target} was created"
+      assert html =~ ~s(phx-value-session="#{target}")
+      assert File.exists?(session_storage_path(target))
+      assert File.read!(file) == "truncated"
+    end)
+  end
+
   test "the user message Fork ends the new session at the selected prompt", %{conn: conn} do
     session_id = unique_session_id("fork-prompt")
     target = unique_session_id("forked-prompt")

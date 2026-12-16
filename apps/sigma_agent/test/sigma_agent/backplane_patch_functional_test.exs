@@ -97,6 +97,10 @@ defmodule Sigma.Agent.BackplanePatchFunctionalTest do
     assert {:ok, saved} = Log.snapshot(c.path)
     assert saved_result!(saved.messages, "exec") == result
     [diff] = Sigma.Agent.Backplane.TurnDiffStore.project_turns(c.path, saved.messages)
+    [nested_id] = diff["confirmed_patch_calls"]
+    owner = Enum.find(saved.messages, &(&1.role == :assistant))
+    assert diff["nested_patch_parents"][nested_id] == owner.id
+    assert [] = Sigma.Agent.Backplane.TurnDiffStore.project_turns(c.path, [hd(saved.messages)])
 
     assert Enum.any?(
              diff["files"],
