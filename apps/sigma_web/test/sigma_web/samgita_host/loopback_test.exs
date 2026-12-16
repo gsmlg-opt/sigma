@@ -106,14 +106,16 @@ defmodule Sigma.Web.SamgitaHost.LoopbackTest do
         tmp_dir
       end
 
-    prefix =
-      if context[:code_mode],
-        do: "sigma-code-mode",
-        else: "sigma-samgita-loopback-#{context.test}"
+    prefix = if context[:code_mode], do: "sigma-code-mode", else: "sigma-samgita-loopback"
 
     root = Path.join(tmp_dir, "#{prefix}-#{System.unique_integer([:positive])}")
 
-    repo = Path.join(root, "repo")
+    repo =
+      Path.join(
+        root,
+        if(context[:long_repo], do: String.duplicate("r", 167 - byte_size(root)), else: "repo")
+      )
+
     agent_dir = Path.join(root, "agent")
     File.mkdir_p!(repo)
     previous_agent_dir = Application.get_env(:sigma_session, :agent_dir)
@@ -516,6 +518,7 @@ defmodule Sigma.Web.SamgitaHost.LoopbackTest do
              mutate(client, "request/cancel", %{"request_id" => "req-unknown"})
   end
 
+  @tag :long_repo
   test "a sessions.v1-only client stays connected and receives turn notifications but no item notifications",
        context do
     client = connect!(context, ["sessions.v1"])

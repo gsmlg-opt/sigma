@@ -41,6 +41,22 @@ defmodule Sigma.Web.SamgitaHost.ThreadIdTest do
     assert {:ok, %{session_id: "a.b"}} = repo |> ThreadId.encode("a.b") |> ThreadId.decode()
   end
 
+  test "long registered paths fit the protocol without changing existing thread ids" do
+    session = String.duplicate("a", 32)
+
+    for bytes <- [167, 168, 191] do
+      path = "/" <> String.duplicate("r", bytes - 1)
+      {:ok, _} = RepoManager.add_repo(path)
+      thread = ThreadId.encode(path, session)
+      assert SamgitaProtocol.Schema.valid?(thread, :id)
+      assert {:ok, %{repo_path: ^path, session_id: ^session}} = ThreadId.decode(thread)
+      assert thread == ThreadId.encode(path, session)
+
+      if bytes == 167,
+        do: assert(thread == Base.url_encode64(path, padding: false) <> "." <> session)
+    end
+  end
+
   test "decode rejects malformed ids" do
     for bad <- ["nodot", "!!!.x", ".x", "abc.", 123] do
       assert ThreadId.decode(bad) == {:error, :not_found}
