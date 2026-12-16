@@ -15,6 +15,7 @@ defmodule Sigma.Session.ConfigManager do
   @max_session_key_component_bytes 255
 
   @default_system_prompt ""
+  @default_memory_url "http://127.0.0.1:4222"
   @default_permissions %{"default" => "allow", "rules" => %{}}
   @builtin_backplane_marketplace_id "backplane"
   @builtin_backplane_marketplace_name "Backplane"
@@ -441,6 +442,56 @@ defmodule Sigma.Session.ConfigManager do
 
   defp normalize_theme(theme) when theme in ["sunshine", "moonlight"], do: theme
   defp normalize_theme(_theme), do: "default"
+
+  @doc "The optional Backplane Host Agent connection, independent of LLM providers."
+  def backplane_memory do
+    case load_json(@settings_file, %{}) do
+      %{"backplaneMemory" => %{} = config} ->
+        case memory_url(Map.get(config, "baseUrl", @default_memory_url)) do
+          {:ok, url} -> %{enabled: config["enabled"] == true, base_url: url}
+          :error -> %{enabled: false, base_url: @default_memory_url}
+        end
+
+      _ ->
+        %{enabled: false, base_url: @default_memory_url}
+    end
+  end
+
+  def configure_backplane_memory(enabled, base_url) when is_boolean(enabled) do
+    case memory_url(base_url) do
+      {:ok, url} ->
+        transaction(fn ->
+          settings = load_json(@settings_file, %{})
+          config = %{"enabled" => enabled, "baseUrl" => url}
+          :ok = save_json(@settings_file, Map.put(settings, "backplaneMemory", config))
+          Sigma.Session.ConfigEvents.broadcast()
+        end)
+
+      :error ->
+        {:error, :invalid_memory_url}
+    end
+  end
+
+  defp memory_url(value) do
+    url = value |> trim_config_value() |> String.trim_trailing("/")
+
+    with {:ok,
+          %URI{
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: nil,
+            query: nil,
+            fragment: nil,
+            userinfo: nil
+          }} <- URI.new(url),
+         true <-
+           scheme in ["http", "https"] and is_binary(host) and host != "" and port in 1..65_535 do
+      {:ok, url}
+    else
+      _ -> :error
+    end
+  end
 
   def load_global_skills?, do: load_json(@settings_file, %{})["loadGlobalSkills"] != false
 

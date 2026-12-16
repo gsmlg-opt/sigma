@@ -21,7 +21,7 @@ defmodule Sigma.Agent.Subagents do
   alias Sigma.Agent.Incidents
 
   @collaboration ~w(spawn_agent send_message followup_task interrupt_agent list_agents wait_agent)
-  @configuration ~w(model provider provider_options system_prompt session_context context_limit cwd tools mcp_servers hook_specs dispatcher_opts policy task_supervisor native_tools native_memory_root native_plugins configured_plugin_activation)a
+  @configuration ~w(model provider provider_options system_prompt shared_memory_instructions session_context context_limit cwd tools mcp_servers hook_specs dispatcher_opts policy task_supervisor native_tools native_memory_root native_plugins configured_plugin_activation)a
   @terminal [:completed, :errored, :interrupted, :shutdown]
 
   def child_spec(opts) do

@@ -36,6 +36,7 @@ defmodule Sigma.Agent do
     :transcript_path,
     :model,
     :system_prompt,
+    :shared_memory_instructions,
     :session_context,
     :tools,
     :provider,
@@ -4867,6 +4868,7 @@ defmodule Sigma.Agent do
       messages: Hooks.async_messages(messages, state.hook_async_contexts),
       session_context: state.session_context,
       system_prompt: state.system_prompt,
+      shared_memory_instructions: state.shared_memory_instructions,
       tools: tools || Enum.map(state.tools, &Sigma.Coding.Tool.ai_definition/1),
       cwd: state.cwd,
       model: state.model,
@@ -5029,6 +5031,10 @@ defmodule Sigma.Agent do
 
     opts =
       __backplane_permission_options__(state, turn_id)
+      |> Keyword.put(
+        :memory_session_id,
+        get_in(state.host_retirement, [:identity, :transcript_header_id])
+      )
       |> Keyword.put(:on_tool_update, fn update ->
         send(owner, {:backplane_tool_update, tool_call, update})
       end)

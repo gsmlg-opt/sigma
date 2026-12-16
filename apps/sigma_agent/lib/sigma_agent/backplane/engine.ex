@@ -16,6 +16,7 @@ defmodule Sigma.Agent.Backplane.Engine do
     NativeTools,
     PlanProjection,
     PluginResources,
+    SharedMemory,
     ToolCatalog,
     TurnDiffDecorator,
     UserInput
@@ -27,6 +28,7 @@ defmodule Sigma.Agent.Backplane.Engine do
   @poll_interval 10
 
   def run(state, turn_id) do
+    state = SharedMemory.prepare(state)
     authority = authority(state, turn_id)
 
     with {:ok, hosted} <- prepare_hosted(state),

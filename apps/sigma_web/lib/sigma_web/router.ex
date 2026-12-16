@@ -38,6 +38,7 @@ defmodule Sigma.Web.Router do
     live("/settings/credentials", SettingsLive, :credentials)
     live("/settings/hooks", SettingsLive, :hooks)
     live("/settings/mcp", SettingsLive, :mcp)
+    live("/settings/memory", SettingsLive, :memory)
     live("/settings/models", SettingsLive, :models)
     live("/settings/plugins", SettingsLive, :plugins)
     live("/settings/providers", SettingsLive, :providers)

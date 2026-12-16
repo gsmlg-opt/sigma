@@ -44,7 +44,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   alias Sigma.Coding.{Dispatcher, Tool}
   alias Sigma.Session.{Log, Writer}
 
-  @config_keys ~w(model provider provider_options system_prompt session_context context_limit cwd tools mcp_servers mcp_clients mcp_client_source hook_specs dispatcher_opts policy task_supervisor mcp_hook_executor native_tools native_memory_root native_archive native_plugins configured_plugin_activation)a
+  @config_keys ~w(model provider provider_options system_prompt shared_memory_instructions session_context context_limit cwd tools mcp_servers mcp_clients mcp_client_source hook_specs dispatcher_opts policy task_supervisor mcp_hook_executor native_tools native_memory_root native_archive native_plugins configured_plugin_activation)a
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -1261,6 +1261,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
         |> Hooks.async_messages(state.hook_async_contexts),
       session_context: Map.get(state.config, :session_context) || SessionContext.new(),
       system_prompt: Map.get(state.config, :system_prompt),
+      shared_memory_instructions: state.config[:shared_memory_instructions],
       tools: tools,
       cwd: state.config.cwd,
       model: state.config.model,
@@ -1441,6 +1442,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
         cwd: config.cwd,
         permission_policy: resolve_policy(Map.get(config, :policy)),
         session_id: identity.child_session_id,
+        memory_session_id: get_in(state.host_retirement, [:identity, :transcript_header_id]),
         log_session_id: identity.child_session_id,
         turn_id: public_run_id(identity),
         request_id: state.current_request_id,

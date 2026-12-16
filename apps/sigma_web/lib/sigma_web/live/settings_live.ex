@@ -195,6 +195,10 @@ defmodule Sigma.Web.SettingsLive do
                 <.settings_async_result :let={data} assign={@settings_data}>
                   <.render_session_titles title_config={data.title_config} providers={data.providers} />
                 </.settings_async_result>
+              <% :memory -> %>
+                <.settings_async_result :let={data} assign={@settings_data}>
+                  <.render_memory config={data.config} status={data.status} checking={!!@settings_data.loading} />
+                </.settings_async_result>
               <% :models -> %>
                 <.live_component module={Sigma.Web.ModelsSettingsComponent} id="settings-models" />
               <% :credentials -> %>
@@ -266,6 +270,7 @@ defmodule Sigma.Web.SettingsLive do
       {:general, "General", "cog-outline", ~p"/settings/providers"},
       {:plugins, "Plugins", "puzzle-outline", ~p"/settings/plugins"},
       {:skills, "Skills", "auto-fix", ~p"/settings/skills"},
+      {:memory, "Memory", "brain", ~p"/settings/memory"},
       {:mcp, "MCP", "server-network-outline", ~p"/settings/mcp"},
       {:hooks, "Hooks", "hook", ~p"/settings/hooks"}
     ]
@@ -401,6 +406,62 @@ defmodule Sigma.Web.SettingsLive do
         </ul>
       </div>
     </div>
+    """
+  end
+
+  defp render_memory(assigns) do
+    ~H"""
+    <section class="max-w-3xl space-y-6">
+      <header class="flex flex-wrap items-center gap-3">
+        <h2 class="text-2xl font-bold font-display">Backplane Memory</h2>
+        <div id="memory-status" role="status">
+          <%= case @status do %>
+            <% :disabled -> %>
+              <.dm_badge variant="ghost">Off</.dm_badge>
+            <% :available -> %>
+              <.dm_badge variant="success">5 tools available</.dm_badge>
+            <% :unavailable -> %>
+              <.dm_badge variant="warning">Tools unavailable</.dm_badge>
+          <% end %>
+        </div>
+      </header>
+      <.dm_card variant="bordered" class="bg-surface-container-low">
+        <form id="backplane-memory-settings" phx-submit="save_backplane_memory" class="space-y-5">
+          <div class="space-y-2">
+            <.dm_switch
+              id="backplane-memory-enabled"
+              name="memory[enabled]"
+              label="Use shared Backplane Memory"
+              checked={@config.enabled}
+            />
+            <p class="text-sm leading-relaxed text-on-surface-variant">
+              Sigma can search records from your other agents and save useful facts and procedures
+              for them. This applies to all repositories starting with the next turn.
+              Local memory files stay separate.
+            </p>
+          </div>
+          <.dm_input
+            id="backplane-memory-url"
+            type="url"
+            label="Host Agent URL"
+            name="memory[base_url]"
+            value={@config.base_url}
+            placeholder="http://127.0.0.1:4222"
+            required
+          />
+          <p :if={@status == :unavailable} class="text-sm text-on-surface-variant">
+            Sigma could not load the memory tools. Check the saved URL and make sure the Host Agent is running.
+            Sessions can continue with local memory.
+          </p>
+          <div class="flex flex-wrap items-center gap-2">
+            <.dm_btn native_submit variant="primary" phx-disable-with="Saving…">Save settings</.dm_btn>
+            <.dm_btn :if={@config.enabled} id="refresh-memory" type="button" variant="ghost" phx-click="load_config" disabled={@checking}>
+              {if @checking, do: "Checking…", else: "Check saved connection"}
+            </.dm_btn>
+          </div>
+        </form>
+      </.dm_card>
+    </section>
     """
   end
 
@@ -1412,6 +1473,18 @@ defmodule Sigma.Web.SettingsLive do
   # Handlers
 
   @impl true
+  def handle_event("save_backplane_memory", %{"memory" => memory}, socket) do
+    case ConfigManager.configure_backplane_memory(memory["enabled"] == "true", memory["base_url"]) do
+      :ok ->
+        {:noreply, put_flash(socket, :info, "Memory settings saved.")}
+
+      {:error, :invalid_memory_url} ->
+        {:noreply,
+         put_flash(socket, :error, "Enter the Host Agent origin, such as http://127.0.0.1:4222.")}
+    end
+  end
+
+  @impl true
   def handle_event("save_session_titles", %{"titles" => titles}, socket) do
     titles =
       titles
@@ -1791,7 +1864,7 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp load_settings_action(socket, action)
-       when action in [:providers, :session_titles, :credentials, :mcp] do
+       when action in [:providers, :session_titles, :credentials, :mcp, :memory] do
     socket
     |> clear_settings_transient_state(action)
     |> assign_settings_data_async(action)
@@ -2039,7 +2112,7 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp reload_current_settings_data(%{assigns: %{live_action: action}} = socket)
-       when action in [:providers, :session_titles, :credentials, :mcp],
+       when action in [:providers, :session_titles, :credentials, :mcp, :memory],
        do: refresh_settings_data(socket, action)
 
   defp reload_current_settings_data(socket), do: socket
@@ -2060,6 +2133,24 @@ defmodule Sigma.Web.SettingsLive do
       providers: provider_rows(config["providers"]),
       title_config: config["session_titles"] || %{}
     }
+  end
+
+  defp load_settings_data(:memory) do
+    config = ConfigManager.backplane_memory()
+
+    status =
+      cond do
+        not config.enabled ->
+          :disabled
+
+        match?({:ok, _}, Sigma.Agent.Backplane.SharedMemory.discover(config.base_url)) ->
+          :available
+
+        true ->
+          :unavailable
+      end
+
+    %{config: config, status: status}
   end
 
   defp load_settings_data(:credentials) do
