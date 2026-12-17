@@ -343,7 +343,7 @@ function toolBlock(tool) {
       : exitFailed ? `exit ${tool.exitCode}`
         : tool.status === "error" ? "failed" : null
   const hasPatchPreview = Boolean(tool.patchPreview)
-  return h(Chat.Tool, { key: `tool:${tool.id}`, status: exitFailed ? "error" : tool.status, className: "sigma-tool" },
+  return h(Chat.Tool, { key: `tool:${tool.id}`, id: tool.memoryAnchor, status: exitFailed ? "error" : tool.status, className: "sigma-tool" },
     h(Chat.ToolHeader, null,
       h("span", { className: "sigma-tool-title" }, tool.title || tool.name),
       tool.detail && h("code", { className: "sigma-tool-detail" }, tool.detail),
@@ -386,6 +386,40 @@ function Sources({ sources }) {
     h("span", null, "Sources"),
     h("ol", { className: "list-inside list-decimal" }, ...sources.map((source) =>
       h("li", { key: source.url }, h(Typography.Link, { href: source.url, target: "_blank", rel: "noopener noreferrer", className: "break-words" }, source.title)))))
+}
+
+function revealMemorySource(event, anchor) {
+  const target = document.getElementById(anchor)
+  if (!target) return
+  event.preventDefault()
+  let element = target
+  while (element) {
+    if (element.tagName === "DETAILS") element.open = true
+    element = element.parentElement
+  }
+  target.scrollIntoView({ block: "center", behavior: "smooth" })
+  target.querySelector("summary")?.focus({ preventScroll: true })
+}
+
+function MemorySources({ citations, unresolved }) {
+  if (!citations?.length && !unresolved) return null
+  return h("nav", { "aria-label": "Memory sources", className: "mt-2 text-sm" },
+    citations?.length > 0 && h("span", null, "Memory sources"),
+    citations?.length > 0 && h("ol", { className: "list-inside list-decimal" },
+      ...citations.map((source, index) => {
+        const provenance = [
+          source.host, source.agent, source.recordKind, source.observedAt,
+          source.sessionId && `Session ${source.sessionId}`
+        ].filter(Boolean).join(" · ")
+        return h("li", { key: `${source.anchor}:${index}`, className: "break-words" },
+          source.anchor ? h(Typography.Link, {
+            href: `#${source.anchor}`, title: source.note, className: "font-medium underline underline-offset-2",
+            onClick: (event) => revealMemorySource(event, source.anchor)
+          }, source.label) : h("span", null, source.label),
+          provenance && h("span", { className: "text-on-surface-variant" }, ` · ${provenance}`))
+      })),
+    unresolved > 0 && h("p", { role: "status", className: "text-on-surface-variant" },
+      `${unresolved} memory reference${unresolved === 1 ? " could" : "s could"} not be verified from this conversation.`))
 }
 
 const actionIcons = {
@@ -478,6 +512,7 @@ function Message(props) {
     answer.length > 0 && h(Chat.Content, { streaming: message.status === "streaming" }, ...answer.map(renderBlock)),
     images.length > 0 && h("div", null, ...images),
     h(Sources, { sources: metadata.sources }),
+    h(MemorySources, { citations: metadata.memoryCitations, unresolved: metadata.unresolvedMemoryCitations }),
     ...footer)
 }
 

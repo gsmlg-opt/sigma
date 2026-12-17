@@ -2,7 +2,7 @@ defmodule Sigma.Web.SessionLive do
   use Sigma.Web, :live_view
 
   alias Sigma.Ai.ReasoningEffort
-  alias Sigma.Agent.{CodeReview, PluginInventory, SessionContext, ToolCallIndex}
+  alias Sigma.Agent.{CodeReview, MemoryCitations, PluginInventory, SessionContext, ToolCallIndex}
   alias Sigma.Agent.Backplane.{PlanProjection, PluginSkills, TurnDiffStore}
   alias Sigma.Coding.GitWorkspace
   alias Sigma.Session.ConfigManager
@@ -78,6 +78,7 @@ defmodule Sigma.Web.SessionLive do
     if connected?(socket) do
       Sigma.Session.Titles.subscribe(sessions_dir)
       ConfigEvents.subscribe()
+      ConfigEvents.subscribe_memory(storage_path)
       Phoenix.PubSub.subscribe(Sigma.Web.PubSub, logs_topic(repo_key, session_id))
       Phoenix.PubSub.subscribe(Sigma.Web.PubSub, review_topic(repo_key, session_id))
       Sigma.Logs.start_session(log_session_id)
@@ -94,6 +95,7 @@ defmodule Sigma.Web.SessionLive do
         log_session_id
       )
       |> assign(:storage_path, storage_path)
+      |> assign(:memory_mode, Sigma.Agent.Memory.mode(storage_path))
       |> load_saved_reviews()
       |> load_persisted_history()
       |> mount_chat_history()
@@ -1199,6 +1201,20 @@ defmodule Sigma.Web.SessionLive do
             Compact context
           </.dm_btn>
         </section>
+        <section id="session-memory" class="mt-4 rounded-md border border-outline-variant bg-surface-container p-3 text-xs" aria-label="Session memory">
+          <form id="session-memory-form" phx-change="set_memory_mode">
+            <.dm_select id="session-memory-mode" name="memory_mode" label="Session memory"
+              value={@memory_mode} size="sm" disabled={not @session_ready or @turn_in_flight}>
+              <option :for={{label, mode} <- [{"Use global settings", "inherit"}, {"Read only", "read_only"}, {"Off", "disabled"}]}
+                value={mode} selected={mode == @memory_mode}>{label}</option>
+            </.dm_select>
+          </form>
+          <p class="mt-2 text-on-surface-variant">
+            Read only disables memory writes and capture. Off also hides memory tools and summaries.
+            Existing conversation history is kept.
+          </p>
+          <.dm_link navigate={~p"/settings/memory"} class="mt-2 inline-block font-medium underline underline-offset-2">Memory settings</.dm_link>
+        </section>
         <section class="mt-4 rounded-md border border-outline-variant bg-surface-container p-3 text-xs" aria-label="Connections and metadata">
           <h3 class="font-semibold">Connections and metadata</h3>
           <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-2">
@@ -1874,6 +1890,10 @@ defmodule Sigma.Web.SessionLive do
           last_payload.metadata
           | timestamp: first.timestamp,
             sources: payloads |> Enum.flat_map(& &1.metadata.sources) |> Enum.uniq(),
+            memoryCitations:
+              payloads |> Enum.flat_map(& &1.metadata.memoryCitations) |> Enum.uniq(),
+            unresolvedMemoryCitations:
+              Enum.reduce(payloads, 0, &(&1.metadata.unresolvedMemoryCitations + &2)),
             footerHtml:
               footer |> Enum.map(&Phoenix.HTML.Safe.to_iodata/1) |> IO.iodata_to_binary()
         }
@@ -1912,8 +1932,23 @@ defmodule Sigma.Web.SessionLive do
         do: footer ++ [SessionObservability.turn_summary(%{__changed__: nil, summary: summary})],
         else: footer
 
+    original_content = user_content(message.content)
+
+    memory_projection =
+      if message.role == :assistant and String.contains?(original_content, "<oai-mem-citation>") do
+        MemoryCitations.project(original_content, memory_sources(socket, message))
+      else
+        %{text: original_content, citations: [], unresolved_count: 0}
+      end
+
     blocks =
-      if message.role == :assistant, do: assistant_content_blocks(message.content), else: []
+      if message.role == :assistant do
+        message.content
+        |> assistant_content_blocks()
+        |> visible_blocks(original_content, memory_projection.text)
+      else
+        []
+      end
 
     turn_status =
       get_in(socket.assigns.session_metrics, [:turns, message_turn_id(message), :status])
@@ -1959,7 +1994,7 @@ defmodule Sigma.Web.SessionLive do
           []
       end
 
-    content = user_content(message.content)
+    content = memory_projection.text
 
     %{
       id: message.id,
@@ -1976,9 +2011,58 @@ defmodule Sigma.Web.SessionLive do
         timestamp: message.timestamp,
         images: user_images(message.content),
         sources: Sigma.Web.HostedCitations.sources(message),
+        memoryCitations: memory_projection.citations,
+        unresolvedMemoryCitations: memory_projection.unresolved_count,
         footerHtml: footer |> Enum.map(&Phoenix.HTML.Safe.to_iodata/1) |> IO.iodata_to_binary()
       }
     }
+  end
+
+  # The model may split the trailing citation across text blocks. Apply the
+  # visible prefix once, preserving earlier examples, tool order and block IDs.
+  defp visible_blocks(blocks, text, text), do: blocks
+
+  defp visible_blocks(blocks, _original, visible) do
+    {blocks, _} =
+      Enum.map_reduce(blocks, byte_size(visible), fn
+        %{type: :text, text: text} = block, left when is_binary(text) ->
+          size = min(byte_size(text), left)
+          # user_content/1 joins successive text blocks with a newline.
+          {%{block | text: binary_part(text, 0, size)}, max(left - size - 1, 0)}
+
+        block, left ->
+          {block, left}
+      end)
+
+    blocks
+  end
+
+  defp memory_sources(socket, message) do
+    messages =
+      socket.assigns.chat_order
+      |> Enum.take_while(&(&1 != message.id))
+      |> Enum.map(&Map.get(socket.assigns.display_messages, &1))
+      |> Enum.reject(&is_nil/1)
+
+    turn = message_turn_id(message)
+
+    messages =
+      if turn do
+        Enum.filter(messages, &(message_turn_id(&1) == turn))
+      else
+        messages |> Enum.reverse() |> Enum.take_while(&(&1.role != :user)) |> Enum.reverse()
+      end
+
+    for %{role: :assistant} = owner <- messages,
+        %{type: :tool_call, id: id, name: name} = block <- List.wrap(owner.content),
+        {text, false, _images} <- [socket.assigns.tool_results[ToolCallIndex.key(owner, id)]],
+        source <-
+          MemoryCitations.sources(name, text, %{
+            message_id: owner.id,
+            tool_call_id: id,
+            arguments: block[:arguments]
+          }),
+        do: source
   end
 
   defp tool_view(socket, message, %{type: :tool_call, id: id} = block, turn_status) do
@@ -1994,6 +2078,7 @@ defmodule Sigma.Web.SessionLive do
     %{
       id: id,
       name: block.name,
+      memoryAnchor: MemoryCitations.anchor(%{message_id: message.id, tool_call_id: id}),
       input: format_tool_call_args(block),
       result: text,
       images: if(result, do: elem(result, 2), else: []),
@@ -2257,7 +2342,7 @@ defmodule Sigma.Web.SessionLive do
         row["kind"],
         row["observed_at"],
         row["status"],
-        if(row["sync"] == "pending", do: "Sync pending")
+        memory_sync_label(row["sync"])
       ]
       |> Enum.filter(&is_binary/1)
       |> Enum.join(" · ")
@@ -2267,7 +2352,15 @@ defmodule Sigma.Web.SessionLive do
     |> Enum.join("\n")
   end
 
+  defp memory_record(%{"sync" => sync} = row) when sync in ~w(pending failed synced),
+    do: memory_sync_label(sync) <> "\n" <> Formata.JSON.encode!(row, pretty: true)
+
   defp memory_record(other), do: Formata.JSON.encode!(other, pretty: true)
+
+  defp memory_sync_label("pending"), do: "Sync pending"
+  defp memory_sync_label("failed"), do: "Sync failed"
+  defp memory_sync_label("synced"), do: "Synced"
+  defp memory_sync_label(_), do: nil
 
   defp ordered_blocks(socket, message, blocks, turn_status) do
     blocks
@@ -4437,6 +4530,22 @@ defmodule Sigma.Web.SessionLive do
   end
 
   @impl true
+  def handle_event("set_memory_mode", %{"memory_mode" => mode}, socket) do
+    if session_ready?(socket) and not socket.assigns.turn_in_flight do
+      case Sigma.Agent.Memory.set_mode(socket.assigns.storage_path, mode) do
+        :ok ->
+          {:noreply, assign(socket, :memory_mode, mode)}
+
+        {:error, _} ->
+          {:noreply, put_flash(socket, :error, "Could not save the session memory setting.")}
+      end
+    else
+      {:noreply,
+       put_flash(socket, :info, "Wait for the current turn before changing memory settings.")}
+    end
+  end
+
+  @impl true
   def handle_event("select_context_limit", %{"context_limit" => selected}, socket) do
     if session_ready?(socket) and not socket.assigns.model_unavailable do
       sessions_dir = socket.assigns.sessions_dir
@@ -5280,6 +5389,10 @@ defmodule Sigma.Web.SessionLive do
   @impl true
   def handle_info({:session_title_updated, _title}, socket) do
     {:noreply, refresh_session_list(socket)}
+  end
+
+  def handle_info(:memory_mode_changed, socket) do
+    {:noreply, assign(socket, :memory_mode, Sigma.Agent.Memory.mode(socket.assigns.storage_path))}
   end
 
   @impl true

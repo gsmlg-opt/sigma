@@ -45,14 +45,17 @@ Memory**, and save the Host Agent URL. The default is `http://127.0.0.1:4222`
 on the machine running Sigma. Enter the origin only. **Check saved connection**
 checks the tool catalog without reading or writing memory records.
 
-The connection is off by default. The equivalent entry in
-`~/.pi/agent/settings.json` is
+The connection and automatic capture are off by default. Existing installations
+keep local memory enabled. To share records without sending session events,
+use these settings in `~/.pi/agent/settings.json`.
 
 ```json
 {
   "backplaneMemory": {
     "enabled": true,
-    "baseUrl": "http://127.0.0.1:4222"
+    "baseUrl": "http://127.0.0.1:4222",
+    "useMemories": true,
+    "generateMemories": false
   }
 }
 ```
@@ -70,13 +73,92 @@ server entry or provider configuration is required.
   `memory::forget` marks a record forgotten with a reason.
 - When the gateway is offline, the Host Agent can serve cached records and
   queue writes. **Sync pending** means the gateway has yet to confirm a write.
-  Sigma does not retry uncertain writes. If discovery fails, that turn can
-  continue with local tools and the next turn checks again.
+  **Sync failed** means the Host Agent reported a failed sync. Sigma never
+  retries an uncertain write. A failed catalog check leaves the turn usable
+  and the next turn checks again.
 
-The existing `memories::*` tools still use local files and require an explicit
-user request for writes. Sigma does not upload those files, History or Notes.
-Automatic capture of session, prompt and tool events awaits
-[the Sigma adapter in Backplane](https://github.com/gsmlg-opt/backplane/issues/214).
+### Recall and citations
+
+**Use memories** controls both local and shared tools and summaries. When on,
+Sigma reads up to 10,000 UTF-8 bytes of the local `memory_summary.md` for the
+model. With a shared connection it also searches for the lower-case working
+directory name under the matching `repo:<name>` subject. Repositories sharing
+that name share this lookup. Set the subject when saving a repository record
+to make it eligible. Sigma keeps up to five complete records within an
+approximately 2,000-token budget. Each live root caches the first successful
+lookup for that Host Agent and working directory. Children inherit the snapshot.
+After a successful `remember` or `forget` by the root or a child, the next
+root turn refreshes the snapshot. Previous conversation messages stay intact.
+The lookup uses the repository name and sends no prompt text.
+
+**Memory sources** below an answer links to the tool results that support the
+citations. A local reference must match a file and lines returned by
+`memories::read` or `memories::search`. A shared reference must match an
+observed record ID. Unverified references are counted separately. Reloading
+uses the saved results from the same turn, so it works offline and never
+executes another lookup. The original answer stays in the journal.
+
+The local `memories::*` tools require an explicit user request to add a note.
+Settings shows a local summary preview of up to 32,000 UTF-8 bytes.
+**Reset local memory** requires confirmation and clears the contents of
+`~/.pi/agent/memories/` through the shared local writer. Backplane records,
+session history and session Notes are preserved.
+
+### Capture and session controls
+
+**Generate memories** opts into sending new activity to the configured
+Backplane Host Agent, independently of **Use memories**. It requires the
+connection. In the session details, **Use global settings** inherits both
+preferences, **Read only** removes memory writes and capture, and **Off**
+also removes the tools and summaries. The setting persists across reloads.
+It leaves existing conversation history intact. Protocol V1 clients can use
+[`memory.v1`](../contracts/protocol-v1.md#memory-settings-and-local-summaries).
+
+Use Host Agent and gateway 1.10.136 or later for all nine Sigma hooks at
+`/capture/v1/hooks/sigma/<hook>`. The first eligible activity starts capture
+for that lifetime. Each request carries the journal header ID, working directory,
+a fresh event UUID, UTC time and Sigma identity.
+
+| Hook | Data sent |
+| --- | --- |
+| `session-start` | Empty payload |
+| `user-prompt-submit` | Accepted message ID and prompt text |
+| `post-tool-use` | Run-qualified call ID, tool name, error flag and public result text |
+| `pre-compact` | `manual` or `auto` when a compaction attempt starts |
+| `post-compact` | The same trigger after a summary is committed |
+| `subagent-start` | Stable child runtime ID and immediate parent journal header ID |
+| `subagent-stop` | The same identifiers at each subagent stop |
+| `stop` | Turn ID at each root stop, including repeated stops during hook continuations |
+| `session-end` | Normal shutdown reason after confirmed retirement |
+
+Child requests use the child's own journal header ID. Retained children keep
+their identity across follow-ups. A stop event leaves the session open and
+never requests another model response. A failed compaction has no post event.
+
+Prompt capture uses the submitted text before hooks add context. Public tool
+results can contain file or memory content. Sigma limits each prompt or result
+to 256 KiB of UTF-8 text and skips raw attachments, tool arguments, compaction
+summaries and internal messages such as child completion notifications.
+It does not scan or upload old transcripts or inherited fork history.
+
+A bounded queue preserves per-journal order, with a two-second deadline per
+event. A timeout, crash or full queue can lose an event. Sigma never replays
+these requests. The Host Agent takes over durable delivery after acceptance.
+Sigma reports a normal session end only after it confirms shutdown.
+
+**Memory delivery** shows counters for the current Sigma process and the last
+observed read and write responses for the configured host. A Host Agent
+acknowledgement confirms local receipt. Check the Backplane admin Memory
+Sessions page for gateway processing and extraction. Backplane owns the
+extraction model, scheduling and consolidation.
+
+Host Agent 1.10.135 accepts only session start, prompt, tool and session end.
+Rejected events are counted as delivery failures and do not interrupt a turn.
+Gateway 1.10.136 preserves prompt text, tool results and error flags in its
+v2 projections for extraction. The next scheduled extraction rebuilds any v1
+projection and preserves progress. Completed sessions stay idle until reopened
+or retried. Use **Retry** in Backplane's **Memory → Sessions** to process one
+again. Do not upload the journal again.
 
 ---
 

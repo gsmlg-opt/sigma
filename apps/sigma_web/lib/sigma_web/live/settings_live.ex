@@ -37,6 +37,8 @@ defmodule Sigma.Web.SettingsLive do
      |> assign(:disabled_local_skills, MapSet.new())
      |> assign(:hooks_file, "")
      |> assign(:plugin_hooks, [])
+     |> assign(:confirming_memory_reset, false)
+     |> assign(:resetting_memory, false)
      |> assign(:selected_id, nil)}
   end
 
@@ -140,6 +142,25 @@ defmodule Sigma.Web.SettingsLive do
 
   def handle_async({:skills_inventory, _old_key}, _reply, socket), do: {:noreply, socket}
 
+  def handle_async(:reset_local_memory, {:ok, :ok}, socket) do
+    {:noreply,
+     socket
+     |> assign(:resetting_memory, false)
+     |> put_flash(:info, "Local memory reset.")
+     |> refresh_memory_data()}
+  end
+
+  def handle_async(:reset_local_memory, _reply, socket) do
+    {:noreply,
+     socket
+     |> assign(:resetting_memory, false)
+     |> put_flash(
+       :error,
+       "Local memory could not be completely reset. Refresh to check its state."
+     )
+     |> refresh_memory_data()}
+  end
+
   @impl true
   def render(assigns) do
     nav_action =
@@ -197,7 +218,15 @@ defmodule Sigma.Web.SettingsLive do
                 </.settings_async_result>
               <% :memory -> %>
                 <.settings_async_result :let={data} assign={@settings_data}>
-                  <.render_memory config={data.config} status={data.status} checking={!!@settings_data.loading} />
+                  <.render_memory
+                    config={data.config}
+                    status={data.status}
+                    summary={data.summary}
+                    delivery={data.delivery}
+                    checking={!!@settings_data.loading}
+                    confirming_reset={@confirming_memory_reset}
+                    resetting={@resetting_memory}
+                  />
                 </.settings_async_result>
               <% :models -> %>
                 <.live_component module={Sigma.Web.ModelsSettingsComponent} id="settings-models" />
@@ -410,6 +439,8 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp render_memory(assigns) do
+    assigns = assign(assigns, :capture, Map.get(assigns.delivery, "capture", %{}))
+
     ~H"""
     <section class="max-w-3xl space-y-6">
       <header class="flex flex-wrap items-center gap-3">
@@ -429,15 +460,47 @@ defmodule Sigma.Web.SettingsLive do
         <form id="backplane-memory-settings" phx-submit="save_backplane_memory" class="space-y-5">
           <div class="space-y-2">
             <.dm_switch
+              id="memory-use-enabled"
+              name="memory[use_memories]"
+              label="Use memories"
+              checked={@config.use_memories}
+            />
+            <p class="text-sm leading-relaxed text-on-surface-variant">
+              Use Sigma's local memory summary and memory tools, including shared memory when
+              the Backplane connection is enabled. Changes apply starting with the next turn.
+            </p>
+          </div>
+          <div class="space-y-2">
+            <.dm_switch
+              id="memory-generate-enabled"
+              name="memory[generate_memories]"
+              label="Generate memories"
+              checked={@config.generate_memories}
+            />
+            <p class="text-sm leading-relaxed text-on-surface-variant">
+              Send session lifecycle events, accepted prompts and public tool results to the
+              configured Backplane Host Agent for memory extraction.
+              This opt-in applies to future activity and requires the connection below.
+              Backplane controls the extraction model and schedule.
+            </p>
+            <p id="memory-capture-version" class="text-sm leading-relaxed text-on-surface-variant">
+              Use Backplane Host Agent and gateway 1.10.136 or later for all nine events and
+              extraction from prompt and tool text.
+            </p>
+            <p :if={@config.generate_memories and not @config.enabled} id="memory-generation-inactive" class="text-sm text-on-surface-variant">
+              Generation is inactive while the Backplane connection is off.
+            </p>
+          </div>
+          <div class="space-y-2">
+            <.dm_switch
               id="backplane-memory-enabled"
               name="memory[enabled]"
               label="Use shared Backplane Memory"
               checked={@config.enabled}
             />
             <p class="text-sm leading-relaxed text-on-surface-variant">
-              Sigma can search records from your other agents and save useful facts and procedures
-              for them. This applies to all repositories starting with the next turn.
-              Local memory files stay separate.
+              Connect to the Host Agent running on Sigma's machine. Shared records are available
+              across your agents and hosts. Local memory files stay in Sigma.
             </p>
           </div>
           <.dm_input
@@ -451,7 +514,7 @@ defmodule Sigma.Web.SettingsLive do
           />
           <p :if={@status == :unavailable} class="text-sm text-on-surface-variant">
             Sigma could not load the memory tools. Check the saved URL and make sure the Host Agent is running.
-            Sessions can continue with local memory.
+            Sessions can continue using local memory when Use memories is enabled.
           </p>
           <div class="flex flex-wrap items-center gap-2">
             <.dm_btn native_submit variant="primary" phx-disable-with="Saving…">Save settings</.dm_btn>
@@ -461,9 +524,95 @@ defmodule Sigma.Web.SettingsLive do
           </div>
         </form>
       </.dm_card>
+
+      <.dm_card variant="bordered" class="bg-surface-container-low">
+        <div class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-lg font-semibold">Local memory summary</h3>
+            <.dm_btn id="reset-local-memory" type="button" variant="error" size="sm" phx-click="request_memory_reset" disabled={@resetting}>
+              {if @resetting, do: "Resetting…", else: "Reset local memory"}
+            </.dm_btn>
+          </div>
+          <%= case @summary do %>
+            <% {:ok, nil} -> %>
+              <p id="memory-summary-empty" class="text-sm text-on-surface-variant">No local memory summary is available.</p>
+            <% {:ok, text} -> %>
+              <pre id="memory-summary" class="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-container p-4 text-sm">{text}</pre>
+            <% {:error, _reason} -> %>
+              <p id="memory-summary-error" role="alert" class="text-sm text-error">The local memory summary could not be read.</p>
+          <% end %>
+          <p class="text-sm text-on-surface-variant">
+            The preview shows up to 32,000 bytes from Sigma's local summary.
+            Reset clears local summaries and memory notes. Shared Backplane records, conversation
+            history and session notes remain available.
+          </p>
+        </div>
+      </.dm_card>
+
+      <.dm_card variant="bordered" class="bg-surface-container-low">
+        <div class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-lg font-semibold">Memory delivery</h3>
+            <.dm_btn id="refresh-memory-status" type="button" variant="ghost" size="sm" phx-click="refresh_memory_status" disabled={@checking}>
+              {if @checking, do: "Refreshing…", else: "Refresh status and summary"}
+            </.dm_btn>
+          </div>
+          <dl id="memory-shared-status" class="grid gap-3 text-sm sm:grid-cols-2">
+            <div :for={{key, label} <- [{"lastRead", "Last shared read"}, {"lastWrite", "Last shared write"}]}>
+              <dt class="text-on-surface-variant">{label}</dt>
+              <dd data-memory-shared={key}>
+                {memory_observation(get_in(@delivery, ["shared", key, "status"]))}
+                <time :if={timestamp = get_in(@delivery, ["shared", key, "observedAt"])} class="block text-xs text-on-surface-variant" datetime={timestamp}>{timestamp}</time>
+              </dd>
+            </div>
+          </dl>
+          <p class="text-sm text-on-surface-variant">
+            These are the last responses observed for this Host Agent. Check Backplane's
+            Host Agents page for the current sync queue.
+          </p>
+          <dl id="memory-capture-status" class="grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
+            <div :for={{key, label} <- [{"pending", "Queued in Sigma"}, {"accepted", "Host accepted"}, {"duplicate", "Host duplicate"}, {"failed", "Delivery failed"}, {"dropped", "Skipped"}]}>
+              <dt class="text-on-surface-variant">{label}</dt>
+              <dd data-memory-capture={key} class="font-mono">{Map.get(@capture, key, 0)}</dd>
+            </div>
+          </dl>
+          <p :if={is_binary(@capture["last_error"])} id="memory-capture-error" role="status" class="break-words text-sm text-error">{@capture["last_error"]}</p>
+          <p class="text-sm text-on-surface-variant">
+            Delivery counts describe this Sigma process. Accepted events have reached the Host Agent.
+            Gateway ingestion and memory extraction have separate status.
+          </p>
+          <p id="memory-distillation-status" class="text-sm text-on-surface-variant">
+            Extraction is managed by Backplane. Its current completion or failure status is
+            unavailable here. Check the Backplane Memory sessions page.
+          </p>
+        </div>
+      </.dm_card>
+
+      <.dm_modal :if={@confirming_reset} id="reset-local-memory-modal" phx-hook="ModalHook">
+        <:title>Reset local memory</:title>
+        <:body>
+          <p>
+            Clear all Sigma local memory summaries and memory notes? This change takes effect
+            after earlier memory writes finish. Existing conversations retain their context.
+          </p>
+        </:body>
+        <:footer>
+          <.dm_btn id="cancel-reset-local-memory" type="button" variant="ghost" phx-click="cancel_memory_reset">Cancel</.dm_btn>
+          <.dm_btn id="confirm-reset-local-memory" type="button" variant="error" phx-click="reset_local_memory" disabled={@resetting}>Reset local memory</.dm_btn>
+        </:footer>
+      </.dm_modal>
     </section>
     """
   end
+
+  defp memory_observation("offline"), do: "Offline · local cache"
+  defp memory_observation("gateway"), do: "Gateway"
+  defp memory_observation("pending"), do: "Sync pending"
+  defp memory_observation("synced"), do: "Synced"
+  defp memory_observation("acknowledged"), do: "Write acknowledged"
+  defp memory_observation("unconfirmed"), do: "Write unconfirmed"
+  defp memory_observation("failed"), do: "Failed"
+  defp memory_observation(_), do: "No result yet"
 
   defp render_session_titles(assigns) do
     ~H"""
@@ -1474,7 +1623,18 @@ defmodule Sigma.Web.SettingsLive do
 
   @impl true
   def handle_event("save_backplane_memory", %{"memory" => memory}, socket) do
-    case ConfigManager.configure_backplane_memory(memory["enabled"] == "true", memory["base_url"]) do
+    current = ConfigManager.memory_settings()
+    use_memories = Map.get(memory, "use_memories", to_string(current.use_memories)) == "true"
+
+    generate_memories =
+      Map.get(memory, "generate_memories", to_string(current.generate_memories)) == "true"
+
+    case ConfigManager.configure_backplane_memory(
+           memory["enabled"] == "true",
+           memory["base_url"],
+           use_memories,
+           generate_memories
+         ) do
       :ok ->
         {:noreply, put_flash(socket, :info, "Memory settings saved.")}
 
@@ -1483,6 +1643,30 @@ defmodule Sigma.Web.SettingsLive do
          put_flash(socket, :error, "Enter the Host Agent origin, such as http://127.0.0.1:4222.")}
     end
   end
+
+  def handle_event("refresh_memory_status", _params, socket),
+    do: {:noreply, refresh_memory_data(socket)}
+
+  def handle_event("request_memory_reset", _params, socket),
+    do: {:noreply, assign(socket, :confirming_memory_reset, not socket.assigns.resetting_memory)}
+
+  def handle_event("cancel_memory_reset", _params, socket),
+    do: {:noreply, assign(socket, :confirming_memory_reset, false)}
+
+  def handle_event(
+        "reset_local_memory",
+        _params,
+        %{assigns: %{confirming_memory_reset: true, resetting_memory: false}} = socket
+      ) do
+    {:noreply,
+     socket
+     |> assign(:confirming_memory_reset, false)
+     |> assign(:resetting_memory, true)
+     |> start_async(:reset_local_memory, fn -> Sigma.Agent.Memory.reset(true) end)}
+  end
+
+  def handle_event("reset_local_memory", _params, socket),
+    do: {:noreply, put_flash(socket, :error, "Confirm the local memory reset first.")}
 
   @impl true
   def handle_event("save_session_titles", %{"titles" => titles}, socket) do
@@ -2061,6 +2245,7 @@ defmodule Sigma.Web.SettingsLive do
 
   defp clear_settings_transient_state(socket, action) do
     socket
+    |> assign(:confirming_memory_reset, false)
     |> clear_mcp_state(action)
     |> clear_provider_state(action)
     |> clear_credential_state(action)
@@ -2111,6 +2296,11 @@ defmodule Sigma.Web.SettingsLive do
     end)
   end
 
+  defp refresh_memory_data(%{assigns: %{live_action: :memory}} = socket),
+    do: refresh_settings_data(socket, :memory)
+
+  defp refresh_memory_data(socket), do: socket
+
   defp reload_current_settings_data(%{assigns: %{live_action: action}} = socket)
        when action in [:providers, :session_titles, :credentials, :mcp, :memory],
        do: refresh_settings_data(socket, action)
@@ -2136,7 +2326,7 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   defp load_settings_data(:memory) do
-    config = ConfigManager.backplane_memory()
+    config = ConfigManager.memory_settings()
 
     status =
       cond do
@@ -2150,7 +2340,12 @@ defmodule Sigma.Web.SettingsLive do
           :unavailable
       end
 
-    %{config: config, status: status}
+    %{
+      config: config,
+      status: status,
+      summary: Sigma.Agent.Memory.read(),
+      delivery: Sigma.Agent.Memory.status()
+    }
   end
 
   defp load_settings_data(:credentials) do

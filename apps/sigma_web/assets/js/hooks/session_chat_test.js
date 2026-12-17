@@ -14,6 +14,33 @@ test("the session transcript resumes following after scrolling back to the botto
   expect(SigmaReactChat.resumeFollowOnScroll).toBe(true)
 })
 
+test("memory citations link to the saved tool result and show its provenance", async () => {
+  const message = {
+    id: "answer", role: "assistant", content: "Recalled procedure.",
+    blocks: [
+      { type: "tool", id: "read", title: "Read shared memory", status: "success", memoryAnchor: "memory-tool-observed", output: "Run mix test" },
+      { type: "text", id: "answer-text", text: "Recalled procedure." }
+    ],
+    metadata: {
+      timestamp: 1000,
+      memoryCitations: [{ anchor: "memory-tool-observed", label: "Build procedure", note: "used earlier work", host: "host-a", agent: "codex", recordKind: "procedure", observedAt: "2026-12-16T00:00:00Z", sessionId: "source-session" }],
+      unresolvedMemoryCitations: 1
+    }
+  }
+  const markup = renderToStaticMarkup(createElement(SigmaReactChat.renderMessage, { message, admission: {} }))
+  const links = []
+  const targets = []
+  const rewriter = new HTMLRewriter()
+    .on('nav[aria-label="Memory sources"] a', { element(el) { links.push(el.getAttribute("href")) } })
+    .on("details.sigma-tool", { element(el) { targets.push(el.getAttribute("id")) } })
+  await rewriter.transform(new Response(markup)).text()
+  expect(links).toEqual(["#memory-tool-observed"])
+  expect(targets).toEqual(["memory-tool-observed"])
+  expect(markup).toContain("Build procedure")
+  expect(markup).toContain("host-a · codex · procedure · 2026-12-16T00:00:00Z · Session source-session")
+  expect(markup).toContain("1 memory reference could not be verified from this conversation.")
+})
+
 test("Stop targets the turn displayed when the composer was rendered", async () => {
   const previous = globalThis.document
   const send = mock(async () => ({}))
