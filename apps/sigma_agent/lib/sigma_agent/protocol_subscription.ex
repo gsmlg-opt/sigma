@@ -620,12 +620,13 @@ defmodule Sigma.Agent.ProtocolSubscription do
     {:noreply, deliver_hosted(event, %{state | turn_id: turn_id})}
   end
 
-  def handle_info({kind, _message} = raw_event, state)
+  def handle_info({kind, message} = raw_event, state)
       when kind in [:message_start, :message_end] do
     {event, turn_id} =
       ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id, state.capabilities)
 
     state = %{state | turn_id: turn_id}
+    event = maybe_memory_citations(event, kind, message, state)
 
     state =
       if hosted_mode(state.capabilities) != [],
@@ -650,6 +651,24 @@ defmodule Sigma.Agent.ProtocolSubscription do
     {event, turn_id} = ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id)
     {:noreply, deliver(event, %{state | turn_id: turn_id})}
   end
+
+  defp maybe_memory_citations(%Envelope{} = event, :message_end, message, state) do
+    if ProtocolEventMapper.memory_citation_message?(message, state.capabilities) do
+      messages =
+        try do
+          GenServer.call(state.agent, :messages, 1_000)
+        catch
+          :exit, _ -> []
+        end
+
+      projected = ProtocolEventMapper.public_message(message, state.capabilities, messages)
+      %{event | payload: Map.put(event.payload, "message", projected)}
+    else
+      event
+    end
+  end
+
+  defp maybe_memory_citations(event, _kind, _message, _state), do: event
 
   # Snapshot replay is authoritative; the future host adapter supplies live ownership.
   defp seed_subagents(state, snapshot) when is_map(snapshot) do

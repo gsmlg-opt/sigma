@@ -312,6 +312,24 @@ defmodule Sigma.Agent.PublicRuntime do
   end
 
   defp dispatch(%Envelope{type: type} = command, context)
+       when type in ~w(memory.status memory.read memory.mode.set memory.reset) do
+    with {:ok, capabilities} <- negotiate_capabilities(command),
+         true <- "memory.v1" in capabilities,
+         {:ok, _encoded} <- encode_async_event(command),
+         {:ok, _repo_path, sessions_dir} <- paths(command, context),
+         {:ok, storage_path} <- session_path(sessions_dir, command.session_id),
+         {:ok, snapshot} <- apply(Sigma.Session.Log, :snapshot, [storage_path]),
+         :ok <- require_session_header(snapshot),
+         {:ok, event} <- memory_response(command, storage_path),
+         {:ok, _encoded} <- encode_async_event(event) do
+      {:ok, event}
+    else
+      false -> {:error, {:required_capability_missing, "memory.v1"}}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp dispatch(%Envelope{type: type} = command, context)
        when type in ~w(plugins.requests plugins.install) do
     result =
       with {:ok, capabilities} <- negotiate_capabilities(command),
@@ -1272,7 +1290,11 @@ defmodule Sigma.Agent.PublicRuntime do
       max_bytes = context[:history_max_bytes] || @default_history_bytes
 
       {history, truncated?} =
-        ProtocolEventMapper.history(snapshot.messages, limit: limit, max_bytes: max_bytes)
+        ProtocolEventMapper.history(snapshot.messages,
+          limit: limit,
+          max_bytes: max_bytes,
+          capabilities: requested_capabilities(command)
+        )
 
       payload =
         Map.merge(event.payload, %{"history" => history, "historyTruncated" => truncated?})
@@ -1301,6 +1323,40 @@ defmodule Sigma.Agent.PublicRuntime do
   end
 
   defp requested_capabilities(command), do: command.payload["requiredCapabilities"] || []
+
+  defp memory_response(%Envelope{type: "memory.status"} = command, storage_path) do
+    Envelope.event(
+      "memory.status.result",
+      command.session_id,
+      apply(Sigma.Agent.Memory, :status, [storage_path])
+    )
+  end
+
+  defp memory_response(%Envelope{type: "memory.read"} = command, _storage_path) do
+    with {:ok, summary} <- apply(Sigma.Agent.Memory, :read, []) do
+      Envelope.event("memory.summary", command.session_id, %{"summary" => summary})
+    end
+  end
+
+  defp memory_response(%Envelope{type: "memory.mode.set"} = command, storage_path) do
+    mode = command.payload["mode"]
+
+    with :ok <- apply(Sigma.Agent.Memory, :set_mode, [storage_path, mode]) do
+      Envelope.event("memory.mode.changed", command.session_id, %{
+        "mode" => mode,
+        "status" => "updated"
+      })
+    end
+  end
+
+  defp memory_response(%Envelope{type: "memory.reset"} = command, _storage_path) do
+    with :ok <- apply(Sigma.Agent.Memory, :reset, [command.payload["confirm"]]) do
+      Envelope.event("memory.reset.complete", command.session_id, %{
+        "scope" => "local",
+        "status" => "reset"
+      })
+    end
+  end
 
   defp validate_capabilities(%Envelope{payload: payload}) do
     case negotiate_capabilities(payload) do

@@ -31,6 +31,10 @@ defmodule Sigma.Protocol.Envelope do
     provider_hosted.read
     plugins.requests
     plugins.install
+    memory.status
+    memory.read
+    memory.mode.set
+    memory.reset
     mcp.elicitation.resolve
     model.select
     skill.invoke
@@ -68,6 +72,10 @@ defmodule Sigma.Protocol.Envelope do
     provider_hosted.chunk
     plugins.requests.page
     plugins.installed
+    memory.status.result
+    memory.summary
+    memory.mode.changed
+    memory.reset.complete
     turn.completed
     turn.failed
     turn.cancelled
@@ -75,7 +83,7 @@ defmodule Sigma.Protocol.Envelope do
     skill.invocation.updated
   )
 
-  @capabilities ~w(session_titles.v1 metrics.v1 skills.v1 subagents.v1 subscription.cursor.v1 subscription.resync.v1 questions.v1 async_interactions.v1 async_interactions.pages.v1 async_interactions.uploads.v1 provider_hosted.v1 provider_hosted.pages.v1 plugins.install.v1)
+  @capabilities ~w(session_titles.v1 metrics.v1 skills.v1 subagents.v1 subscription.cursor.v1 subscription.resync.v1 questions.v1 async_interactions.v1 async_interactions.pages.v1 async_interactions.uploads.v1 provider_hosted.v1 provider_hosted.pages.v1 plugins.install.v1 memory.v1)
 
   @enforce_keys [:version, :id, :session_id, :timestamp, :type, :kind]
   defstruct [

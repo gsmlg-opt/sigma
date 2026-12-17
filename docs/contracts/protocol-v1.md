@@ -51,6 +51,7 @@ server's closed capability set in `capabilities`:
 - `provider_hosted.v1`
 - `provider_hosted.pages.v1`
 - `plugins.install.v1`
+- `memory.v1`
 
 `session_titles.v1` adds `title`, `titleSource`, `titleRevision` and
 `titleIncarnation` to session snapshots and delivers `session.title.changed`
@@ -86,6 +87,53 @@ additive event type.
 Unknown envelope versions and types are still rejected. Do not send a V2
 envelope to this endpoint or infer capability support from envelope version
 alone.
+
+### Memory settings and local summaries
+
+The four memory commands require `requiredCapabilities: ["memory.v1"]` and an
+existing session. They work while that session is stopped and never start a
+Provider turn. Repository and session paths follow the ordinary host context.
+The memory root always comes from Sigma configuration.
+
+| Command | Payload fields | Response event | Response payload |
+| --- | --- | --- | --- |
+| `memory.status` | none | `memory.status.result` | Effective session mode, Use and Generate settings, shared connection setting and capture counters |
+| `memory.read` | none | `memory.summary` | `summary`, a local summary string or `null` |
+| `memory.mode.set` | `mode` | `memory.mode.changed` | `mode` and `status: "updated"` |
+| `memory.reset` | `confirm: true` | `memory.reset.complete` | `scope: "local"` and `status: "reset"` |
+
+Modes are `inherit`, `read_only` and `disabled`. The mode is saved in the existing
+session metadata and applies at subsequent memory operations. It does not edit
+the conversation. `read_only` prevents automatic generation. `disabled` also
+disables memory use. Global settings still determine which functions are enabled.
+Reset clears Sigma's local memory files through the existing memory writer and
+preserves session history and shared Backplane records. Read and status commands
+do not modify session files. Responses remain subject to V1's 64 KiB envelope
+limit and return an explicit error if the complete response cannot fit.
+
+`memory.status.result` includes `mode`, `enabled` (the shared connection),
+`useMemories` and `generateMemories`. The `capture` counters cover the current
+Sigma process across sessions and hosts. `pending` counts queued and in-flight
+events, `accepted` and `duplicate` count Host Agent receipts, and `failed` and
+`dropped` count unsuccessful or skipped deliveries. `last_error` is nullable.
+The optional `shared.lastRead` and `shared.lastWrite` observations include
+`status` and an ISO 8601 `observedAt` timestamp for the configured origin.
+Reads report `gateway`, `offline` or `failed`. Writes report `pending`, `synced`,
+`failed`, `acknowledged` or `unconfirmed`. These are observations from previous
+operations. The command never polls the gateway. A `distillation` value of
+`managed_by_backplane` gives no indication of extraction progress.
+
+Clients requesting `memory.v1` also receive `displayText`, `memoryCitations` and
+`unresolvedMemoryCitations` for assistant replies containing memory citation
+markup, in completed messages, snapshots and requested history. The display text
+omits a complete citation block. References resolve only against successful
+memory results observed in the selected transcript and matching turn. Citation
+entries retain the actual tool-call source, local path and line range or shared
+record identity and provenance. Raw message `content` and history `text` retain
+the original saved response. Clients without the capability retain their
+existing message projection. Live resolution reads the current transcript only
+when a completed assistant reply contains citation markup. It performs no tool
+calls or writes.
 
 ### Questions and durable async interactions
 

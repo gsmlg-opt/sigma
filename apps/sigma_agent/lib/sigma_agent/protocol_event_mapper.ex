@@ -293,7 +293,7 @@ defmodule Sigma.Agent.ProtocolEventMapper do
 
   defp public_error_details(_reason), do: %{}
 
-  def public_message(message, capabilities \\ []) do
+  def public_message(message, capabilities \\ [], messages \\ nil) do
     projected = %{
       "id" => message.id,
       "role" => to_string(message.role),
@@ -307,23 +307,59 @@ defmodule Sigma.Agent.ProtocolEventMapper do
       "isError" => message.is_error
     }
 
-    if Enum.any?(~w(provider_hosted.v1 provider_hosted.pages.v1), &(&1 in capabilities)) do
-      case Hosted.project_metadata(message) do
-        {:ok, metadata} ->
-          if "provider_hosted.pages.v1" in capabilities,
-            do: Map.put(projected, "providerHosted", true),
-            else: Map.put(projected, "metadata", %{hosted_metadata_key(metadata) => metadata})
+    projected =
+      if Enum.any?(~w(provider_hosted.v1 provider_hosted.pages.v1), &(&1 in capabilities)) do
+        case Hosted.project_metadata(message) do
+          {:ok, metadata} ->
+            if "provider_hosted.pages.v1" in capabilities,
+              do: Map.put(projected, "providerHosted", true),
+              else: Map.put(projected, "metadata", %{hosted_metadata_key(metadata) => metadata})
 
-        :none ->
-          projected
+          :none ->
+            projected
 
-        {:error, _} ->
-          Map.put(projected, "providerHostedError", true)
+          {:error, _} ->
+            Map.put(projected, "providerHostedError", true)
+        end
+      else
+        projected
       end
+
+    memory_message(projected, message, messages, capabilities)
+  end
+
+  @doc false
+  def memory_citation_message?(%{role: :assistant, content: content}, capabilities) do
+    "memory.v1" in capabilities and
+      Enum.any?(List.wrap(content), fn
+        %{type: :text, text: text} when is_binary(text) ->
+          String.contains?(text, "<oai-mem-citation>")
+
+        text when is_binary(text) ->
+          String.contains?(text, "<oai-mem-citation>")
+
+        _ ->
+          false
+      end)
+  end
+
+  def memory_citation_message?(_message, _capabilities), do: false
+
+  defp memory_message(projected, message, messages, capabilities) when is_list(messages) do
+    if memory_citation_message?(message, capabilities) do
+      memory = Sigma.Agent.MemoryCitations.project_message(message, messages)
+
+      Map.merge(projected, %{
+        "displayText" => bounded_text(memory.text),
+        "memoryCitations" => public_value(memory.citations),
+        "unresolvedMemoryCitations" => memory.unresolved_count
+      })
     else
       projected
     end
   end
+
+  defp memory_message(projected, _message, _messages, _capabilities), do: projected
 
   defp hosted_metadata_key(%{"searches" => _}), do: "provider_hosted_search"
   defp hosted_metadata_key(_), do: "openai_responses_hosted"
@@ -338,17 +374,29 @@ defmodule Sigma.Agent.ProtocolEventMapper do
   UTF-8 boundary with `truncated: true`), plus `tools` (tool-call names) for
   assistant turns. Thinking, images and tool results are omitted. Options:
   `:limit` (newest entries kept) and `:max_bytes` (JSON budget; oldest entries
-  are dropped until it fits). Returns `{entries, truncated?}`.
+  are dropped until it fits). `:capabilities` enables observed memory citation
+  display fields for `memory.v1`. Returns `{entries, truncated?}`.
   """
   def history(messages, opts) when is_list(messages) do
     limit = Keyword.fetch!(opts, :limit)
-    entries = messages |> Enum.flat_map(&history_entry/1)
-    newest = Enum.take(entries, -limit)
+    capabilities = Keyword.get(opts, :capabilities, [])
+    entries = Enum.flat_map(messages, &history_entry/1)
+
+    # Resolve references only for the requested page. Tool results outside
+    # that page can still provide evidence for an answer on it.
+    newest =
+      entries
+      |> Enum.take(-limit)
+      |> Enum.map(fn {entry, message} ->
+        memory_message(entry, message, messages, capabilities)
+      end)
+
     fitted = fit_history(newest, Keyword.get(opts, :max_bytes))
     {fitted, length(fitted) < length(entries)}
   end
 
-  defp history_entry(%{role: role, id: id, content: content}) when role in [:user, :assistant] do
+  defp history_entry(%{role: role, id: id, content: content} = message)
+       when role in [:user, :assistant] do
     blocks = if is_binary(content), do: [%{type: :text, text: content}], else: List.wrap(content)
 
     text =
@@ -367,11 +415,12 @@ defmodule Sigma.Agent.ProtocolEventMapper do
     if text == "" and tools == [] do
       []
     else
-      [
+      entry =
         %{"id" => to_string(id), "role" => Atom.to_string(role)}
         |> put_history_text(text)
         |> then(&if(tools == [], do: &1, else: Map.put(&1, "tools", tools)))
-      ]
+
+      [{entry, message}]
     end
   end
 
@@ -393,7 +442,11 @@ defmodule Sigma.Agent.ProtocolEventMapper do
 
   def snapshot_payload(snapshot, session_id \\ nil, capabilities \\ []) do
     message_count = length(snapshot.messages)
-    messages = snapshot.messages |> Enum.take(-5) |> Enum.map(&snapshot_message(&1, capabilities))
+
+    messages =
+      snapshot.messages
+      |> Enum.take(-5)
+      |> Enum.map(&snapshot_message(&1, capabilities, snapshot.messages))
 
     payload = %{
       "sessionId" => snapshot_value(snapshot.session_id),
@@ -563,9 +616,9 @@ defmodule Sigma.Agent.ProtocolEventMapper do
     end
   end
 
-  defp snapshot_message(message, capabilities) do
+  defp snapshot_message(message, capabilities, messages) do
     message
-    |> public_message(capabilities)
+    |> public_message(capabilities, messages)
     |> Map.update!("content", &snapshot_value/1)
   end
 

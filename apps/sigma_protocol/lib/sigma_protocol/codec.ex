@@ -123,6 +123,27 @@ defmodule Sigma.Protocol.Codec do
   defp validate_payload(_payload), do: {:error, :invalid_payload}
 
   defp validate_command_payload(type, payload)
+       when type in ~w(memory.status memory.read memory.mode.set memory.reset) do
+    fields = ~w(requiredCapabilities repoPath sessionsDir)
+
+    {fields, valid?} =
+      case type do
+        "memory.mode.set" ->
+          {fields ++ ["mode"], payload["mode"] in ~w(inherit read_only disabled)}
+
+        "memory.reset" ->
+          {fields ++ ["confirm"], payload["confirm"] == true}
+
+        _ ->
+          {fields, true}
+      end
+
+    if valid? and Enum.all?(Map.keys(payload), &(&1 in fields)),
+      do: :ok,
+      else: {:error, :invalid_memory_command}
+  end
+
+  defp validate_command_payload(type, payload)
        when type in ~w(plugins.requests plugins.install),
        do: Sigma.Protocol.PluginInstallations.validate_request(type, payload)
 

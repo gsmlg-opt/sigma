@@ -70,7 +70,8 @@ defmodule Sigma.Protocol.CodecTest do
              "async_interactions.uploads.v1",
              "provider_hosted.v1",
              "provider_hosted.pages.v1",
-             "plugins.install.v1"
+             "plugins.install.v1",
+             "memory.v1"
            ]
   end
 
