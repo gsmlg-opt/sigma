@@ -32,6 +32,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
     HookDelivery,
     LifetimeEvidence,
     LifetimeRecovery,
+    MemoryCapture,
     NativeTools,
     PlanProjection,
     PluginResources,
@@ -44,7 +45,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   alias Sigma.Coding.{Dispatcher, Tool}
   alias Sigma.Session.{Log, Writer}
 
-  @config_keys ~w(model provider provider_options system_prompt shared_memory_instructions session_context context_limit cwd tools mcp_servers mcp_clients mcp_client_source hook_specs dispatcher_opts policy task_supervisor mcp_hook_executor native_tools native_memory_root native_archive native_plugins configured_plugin_activation)a
+  @config_keys ~w(model provider provider_options system_prompt shared_memory_instructions memory_settings memory_summary memory_transcript_path session_context context_limit cwd tools mcp_servers mcp_clients mcp_client_source hook_specs dispatcher_opts policy task_supervisor mcp_hook_executor native_tools native_memory_root native_archive native_plugins configured_plugin_activation)a
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -98,6 +99,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
          mcp_client_source: Map.get(config, :mcp_client_source),
          mcp_server_ids: config |> Map.get(:mcp_clients, %{}) |> Map.keys(),
          identity: identity,
+         memory_parent_id: Keyword.get(opts, :memory_parent_id),
          incident_context: Keyword.get(opts, :incident_context),
          transcript_path: path,
          backplane_store_path: sidecar_path,
@@ -126,6 +128,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
          current_request_id: nil,
          finished_requests: MapSet.new(),
          start_hook_pending: true,
+         memory_prompt: nil,
          hook_context: nil,
          hook_async_contexts: Hooks.async_contexts(),
          hook_async_runtime: hook_async_runtime,
@@ -308,11 +311,8 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   def handle_call({:reject_preparation, _key}, _from, state), do: {:reply, stale(), state}
 
   def handle_call({action, _key, _argument}, _from, %{retiring: true} = state)
-      when action in [:hook_prompt, :hook_dispatching, :tool_context],
+      when action in [:hook_prompt, :hook_dispatching, :tool_context, :start_hook],
       do: {:reply, retiring_error(), state}
-
-  def handle_call({:start_hook, _key}, _from, %{retiring: true} = state),
-    do: {:reply, retiring_error(), state}
 
   def handle_call({:context_remaining, key}, _from, %{key: key} = state) do
     remaining =
@@ -499,6 +499,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
 
   def handle_call({:compaction_event, key, event}, _from, %{key: key} = state) do
     state = if state.persistence_error, do: state, else: append(state, event)
+    unless state.persistence_error, do: MemoryCapture.compaction(state, event)
     result = if state.persistence_error, do: {:error, state.persistence_error}, else: :ok
     {:reply, result, state}
   end
@@ -510,8 +511,14 @@ defmodule Sigma.Agent.Backplane.ChildIO do
 
   def handle_call({:compaction_active, _}, _from, state), do: {:reply, false, state}
 
-  def handle_call({:start_hook, key}, _from, %{key: key} = state) do
+  def handle_call({:start_hook, key, prompt}, _from, %{key: key} = state) do
+    # A prompt is checkpointed before the next is admitted. Only its original
+    # text belongs in capture, even if hooks enrich the Writer message.
+    state = %{state | memory_prompt: prompt}
+
     if state.start_hook_pending do
+      MemoryCapture.subagent(state, "subagent-start")
+
       outcome =
         Hooks.dispatch(
           :subagent_start,
@@ -525,7 +532,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
     end
   end
 
-  def handle_call({:start_hook, _key}, _from, state), do: {:reply, stale(), state}
+  def handle_call({:start_hook, _key, _prompt}, _from, state), do: {:reply, stale(), state}
 
   def handle_call({:hook_context, key}, _from, %{key: key} = state),
     do: {:reply, state.hook_context, state}
@@ -748,6 +755,8 @@ defmodule Sigma.Agent.Backplane.ChildIO do
            {:ok, %{status: :confirmed}} <- persisted_hooks,
            :ok <- retirement_call(fn -> Store.confirm_provider_shutdown(state.store) end),
            :ok <- retirement_call(fn -> reconcile_native_lifetime(state) end) do
+        MemoryCapture.finish(state, "normal")
+
         {:ok,
          %{status: :confirmed, capture: if(state.host_retirement, do: :durable, else: :disabled)}}
       else
@@ -871,7 +880,8 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       stop_hook_active: :atomics.new(1, signed: false),
       native_tool_names: state.native_names,
       permission_options: fn -> GenServer.call(io, {:permission_options, key}, :infinity) end,
-      start_hook: fn -> GenServer.call(io, {:start_hook, key}, :infinity) end,
+      start_hook: fn id, text -> GenServer.call(io, {:start_hook, key, {id, text}}, :infinity) end,
+      notify_stop: fn -> send(io, {:child_io, key, :subagent_stop}) end,
       canonical_hook_prompt: fn message ->
         GenServer.call(io, {:hook_prompt, key, message}, :infinity)
       end,
@@ -934,7 +944,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       registry: catalog.registry,
       tools: catalog.tools,
       authority: catalog.authority,
-      messages: CanonicalHistory.runtime_messages(state.messages),
+      messages: child_seed(state),
       work: :infinity,
       provider_output_limit: :infinity,
       run_timeout: :infinity,
@@ -950,6 +960,37 @@ defmodule Sigma.Agent.Backplane.ChildIO do
         do: Keyword.put(options, :session_binding, state.native_context.session_binding),
         else: options
     end)
+  end
+
+  # Managed children must be exportable by MultiAgent. Seed new runs with
+  # public message maps, keeping the journal IDs of historical tool results.
+  # The actual Writer entries and settled runs remain unchanged.
+  defp child_seed(state) do
+    messages = CanonicalHistory.runtime_messages(state.messages)
+
+    if state.lifetime_recovery do
+      Enum.map(messages, fn
+        %Message{role: :tool_result} = message ->
+          message
+          |> Map.from_struct()
+          |> Map.merge(%{
+            role: :tool,
+            name: message.tool_name,
+            result: %{
+              content: message.content,
+              is_error: message.is_error == true
+            }
+          })
+
+        %Message{} = message ->
+          Map.from_struct(message)
+
+        message ->
+          message
+      end)
+    else
+      messages
+    end
   end
 
   defp child_native_names(%{config: %{native_tools: true}} = state, grants, tools) do
@@ -979,7 +1020,9 @@ defmodule Sigma.Agent.Backplane.ChildIO do
        NativeTools.environment_names() ++
        plugins ++
        discovery ++
-       resources ++ NativeTools.skill_names() ++ NativeTools.memory_names() ++ archive)
+       resources ++
+       NativeTools.skill_names() ++
+       Sigma.Agent.Memory.native_names(config[:memory_settings]) ++ archive)
     |> Enum.reject(
       &(&1 in ~w(request_user_input request_user_input_async send_message_to_user_async new_context))
     )
@@ -1262,6 +1305,8 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       session_context: Map.get(state.config, :session_context) || SessionContext.new(),
       system_prompt: Map.get(state.config, :system_prompt),
       shared_memory_instructions: state.config[:shared_memory_instructions],
+      memory_summary: state.config[:memory_summary],
+      memory_settings: state.config[:memory_settings],
       tools: tools,
       cwd: state.config.cwd,
       model: state.config.model,
@@ -1524,6 +1569,11 @@ defmodule Sigma.Agent.Backplane.ChildIO do
     state
   end
 
+  defp provider_event(:subagent_stop, %{retiring: false, persistence_error: nil} = state) do
+    MemoryCapture.subagent(state, "subagent-stop")
+    state
+  end
+
   defp provider_event(_event, state), do: state
 
   defp finish_request(state, request) do
@@ -1563,6 +1613,13 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       else
         case apply(Writer, :append, [state.writer, {:message_end, message}]) do
           {:ok, _entry_id} ->
+            # Forked ancestry can be copied to a fresh writer. Only newly admitted
+            # messages belong to this child lifetime.
+            state =
+              if state.start_hook_pending or Map.has_key?(previous, message.id),
+                do: state,
+                else: capture_message(state, message)
+
             Incidents.record_tool(state.incident_context, public_run_id(state.identity), message)
             {:cont, {:ok, %{state | persisted: MapSet.put(state.persisted, message.id)}}}
 
@@ -1577,6 +1634,18 @@ defmodule Sigma.Agent.Backplane.ChildIO do
       {error, state} -> {error, state}
     end
   end
+
+  defp capture_message(%{memory_prompt: {id, text}} = state, %{role: :user, id: id} = message) do
+    MemoryCapture.message(state, %{message | content: text}, public_run_id(state.identity))
+    %{state | memory_prompt: nil}
+  end
+
+  defp capture_message(state, %{role: :tool_result} = message) do
+    MemoryCapture.message(state, message, public_run_id(state.identity))
+    state
+  end
+
+  defp capture_message(state, _message), do: state
 
   defp persist_provider_failure(%{persistence_error: error} = state, _snapshot)
        when not is_nil(error),
@@ -1658,6 +1727,10 @@ defmodule Sigma.Agent.Backplane.ChildIO do
   defp project_plan(_state, message, _raw), do: message
 
   defp canonical_message(%Message{} = message, _index), do: message
+
+  defp canonical_message(%{role: :tool, id: id, tool_name: name, content: _} = message, _index)
+       when is_binary(id) and is_binary(name),
+       do: Message.tool_result(id, message)
 
   defp canonical_message(%{role: :tool} = message, index) do
     [normalized] = Provider.normalize_messages([message])
@@ -1858,6 +1931,7 @@ defmodule Sigma.Agent.Backplane.ChildIO do
     %{
       state
       | hook_delivery_task: nil,
+        memory_prompt: nil,
         hook_delivery_timer: nil,
         hook_delivery_pending: %{},
         hook_delivery_admissions: %{},

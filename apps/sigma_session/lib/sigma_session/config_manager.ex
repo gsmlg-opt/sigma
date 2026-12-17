@@ -444,25 +444,52 @@ defmodule Sigma.Session.ConfigManager do
   defp normalize_theme(_theme), do: "default"
 
   @doc "The optional Backplane Host Agent connection, independent of LLM providers."
-  def backplane_memory do
-    case load_json(@settings_file, %{}) do
-      %{"backplaneMemory" => %{} = config} ->
-        case memory_url(Map.get(config, "baseUrl", @default_memory_url)) do
-          {:ok, url} -> %{enabled: config["enabled"] == true, base_url: url}
-          :error -> %{enabled: false, base_url: @default_memory_url}
-        end
+  def backplane_memory, do: Map.take(memory_settings(), [:enabled, :base_url])
 
-      _ ->
-        %{enabled: false, base_url: @default_memory_url}
-    end
+  @doc "Local recall stays available by default. Sharing conversation events requires opt-in."
+  def memory_settings do
+    config = memory_config(load_json(@settings_file, %{}))
+
+    {enabled, url} =
+      case memory_url(Map.get(config, "baseUrl", @default_memory_url)) do
+        {:ok, url} -> {config["enabled"] == true, url}
+        :error -> {false, @default_memory_url}
+      end
+
+    %{
+      enabled: enabled,
+      base_url: url,
+      use_memories: Map.get(config, "useMemories", true) == true,
+      generate_memories: config["generateMemories"] == true
+    }
   end
 
-  def configure_backplane_memory(enabled, base_url) when is_boolean(enabled) do
+  defp memory_config(%{"backplaneMemory" => %{} = config}), do: config
+  defp memory_config(_), do: %{}
+
+  def configure_backplane_memory(enabled, base_url) when is_boolean(enabled),
+    do: save_memory_settings(enabled, base_url, %{})
+
+  def configure_backplane_memory(enabled, base_url, use_memories, generate_memories)
+      when is_boolean(enabled) and is_boolean(use_memories) and is_boolean(generate_memories) do
+    save_memory_settings(enabled, base_url, %{
+      "useMemories" => use_memories,
+      "generateMemories" => generate_memories
+    })
+  end
+
+  defp save_memory_settings(enabled, base_url, updates) do
     case memory_url(base_url) do
       {:ok, url} ->
         transaction(fn ->
           settings = load_json(@settings_file, %{})
-          config = %{"enabled" => enabled, "baseUrl" => url}
+
+          config =
+            settings
+            |> memory_config()
+            |> Map.merge(updates)
+            |> Map.merge(%{"enabled" => enabled, "baseUrl" => url})
+
           :ok = save_json(@settings_file, Map.put(settings, "backplaneMemory", config))
           Sigma.Session.ConfigEvents.broadcast()
         end)

@@ -21,7 +21,7 @@ defmodule Sigma.Agent.Subagents do
   alias Sigma.Agent.Incidents
 
   @collaboration ~w(spawn_agent send_message followup_task interrupt_agent list_agents wait_agent)
-  @configuration ~w(model provider provider_options system_prompt shared_memory_instructions session_context context_limit cwd tools mcp_servers hook_specs dispatcher_opts policy task_supervisor native_tools native_memory_root native_plugins configured_plugin_activation)a
+  @configuration ~w(model provider provider_options system_prompt shared_memory_instructions memory_settings memory_summary session_context context_limit cwd tools mcp_servers hook_specs dispatcher_opts policy task_supervisor native_tools native_memory_root native_plugins configured_plugin_activation)a
   @terminal [:completed, :errored, :interrupted, :shutdown]
 
   def child_spec(opts) do
@@ -1619,9 +1619,10 @@ defmodule Sigma.Agent.Subagents do
              {:ok, messages} <- fork_messages(state, request, parent, existing),
              {:ok, io, prepared} <-
                prepare_child_io(state, identity, existing, messages, parent.authority) do
-          item = %{identity: identity, io: io}
-          state = %{state | children: Map.put(state.children, agent_id, item)}
           {:ok, metadata} = ChildIO.metadata(io)
+          journal_id = get_in(metadata, [:host_retirement, :transcript_header_id])
+          item = %{identity: identity, io: io, journal_id: journal_id}
+          state = %{state | children: Map.put(state.children, agent_id, item)}
 
           options =
             Keyword.put(prepared.options, :host_metadata, %{
@@ -1766,11 +1767,17 @@ defmodule Sigma.Agent.Subagents do
 
     with :ok <- File.mkdir_p(directory),
          {:ok, root_header_id} <- root_header_id(state.writer, root_config.cwd) do
+      parent_header_id =
+        if identity.parent_agent_id == state.root_session_id,
+          do: root_header_id,
+          else: get_in(state.children, [identity.parent_agent_id, :journal_id])
+
       ChildIO.start_link(
         [
           config: root_config,
           identity: identity,
           root_header_id: root_header_id,
+          memory_parent_id: parent_header_id,
           incident_context:
             Incidents.context(state.transcript_path, root_header_id, %{
               kind: :child,
@@ -2373,6 +2380,7 @@ defmodule Sigma.Agent.Subagents do
   def configuration(state) do
     state
     |> Map.take(@configuration)
+    |> Map.put(:memory_transcript_path, Map.get(state, :transcript_path))
     |> Map.update(:provider_options, [], &Keyword.delete(&1, :hosted_web_search))
     |> Map.put(:mcp_clients, Map.get(Map.get(state, :mcp_session, %{}), :clients, %{}))
     |> Map.put(:mcp_client_source, Map.get(state, :control_pid))

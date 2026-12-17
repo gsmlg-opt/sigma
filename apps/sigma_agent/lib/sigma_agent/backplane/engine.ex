@@ -13,6 +13,7 @@ defmodule Sigma.Agent.Backplane.Engine do
     HostedTools,
     InteractionResponder,
     LifetimeRecovery,
+    MemoryCapture,
     NativeTools,
     PlanProjection,
     PluginResources,
@@ -588,7 +589,7 @@ defmodule Sigma.Agent.Backplane.Engine do
         async ++
         plugins ++
         NativeTools.skill_names() ++
-        NativeTools.memory_names() ++
+        Sigma.Agent.Memory.native_names(state.memory_settings) ++
         archive ++ goals ++ board
 
     case Map.get(state, :allowed_native_tools) do
@@ -1149,6 +1150,7 @@ defmodule Sigma.Agent.Backplane.Engine do
 
     Sigma.Agent.__backplane_emit__(state, {:message_start, tool})
     Sigma.Agent.__backplane_emit__(state, {:message_end, tool})
+    MemoryCapture.message(state, tool, state.turn_state.turn_id)
     Incidents.record_tool(Map.get(state, :incident_context), state.turn_state.turn_id, tool)
     results = state.backplane_tool_results ++ [tool]
 
@@ -1258,6 +1260,8 @@ defmodule Sigma.Agent.Backplane.Engine do
     if HookDelivery.message?(canonical) do
       require_hook_feedback(HookDelivery.reconcile(state.writer, state.backplane_store))
     else
+      MemoryCapture.message(state, canonical, state.turn_state.turn_id)
+
       :ok =
         GenServer.call(
           state.control_pid,

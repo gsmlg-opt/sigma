@@ -26,12 +26,11 @@ defmodule Sigma.Agent.Backplane.ChildHooks do
   defp user_prompt(message, host) do
     # MultiAgent only admits this prompt after the host acknowledges its durable
     # created receipt. Preparing ChildIO itself must never fire a start hook.
-    :ok = host.start_hook.()
+    prompt = Hooks.message_text(message) || ""
+    :ok = host.start_hook.(message.id, prompt)
 
     outcome =
-      Hooks.dispatch(:user_prompt_submit, host.hook_specs, host.hook_context, %{
-        prompt: Hooks.message_text(message) || ""
-      })
+      Hooks.dispatch(:user_prompt_submit, host.hook_specs, host.hook_context, %{prompt: prompt})
 
     case Outcome.control(outcome) do
       {control, reason} when control in [:block, :halt] ->
@@ -73,6 +72,7 @@ defmodule Sigma.Agent.Backplane.ChildHooks do
 
   def stop(messages, %{host: host}) do
     active? = :atomics.get(host.stop_hook_active, 1) == 1
+    host.notify_stop.()
 
     result =
       Hooks.stop(
@@ -84,8 +84,17 @@ defmodule Sigma.Agent.Backplane.ChildHooks do
         host.stop_hook_data
       )
 
-    if match?({:continue, _}, result), do: :atomics.put(host.stop_hook_active, 1, 1)
-    result
+    case result do
+      {:continue, message} ->
+        :atomics.put(host.stop_hook_active, 1, 1)
+        # MultiAgent checkpoints this prompt directly. Keep it exportable and
+        # distinguish hook feedback from a newly submitted child task.
+        prompt = Map.take(message, [:id, :role, :content, :timestamp, :metadata])
+        {:continue, put_in(prompt, [:metadata, :internal], true)}
+
+      other ->
+        other
+    end
   end
 
   defp add_context(message, nil), do: message

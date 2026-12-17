@@ -9,6 +9,8 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
   """
 
   alias Backplane.AgentRuntime.InputSchema
+  alias Sigma.Agent.Backplane.{LocalMemory, MemoryCapture}
+  alias Sigma.Agent.Memory
   alias Sigma.Ai.HTTP
   alias Sigma.Coding.{MCP.Tool, ToolError}
 
@@ -17,21 +19,45 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
   @discovery_timeout 2_000
   # Allow the Host Agent's 30s gateway request to fall back to local storage.
   @call_timeout 35_000
+  @recall_tokens 2_000
   @protocol_version "2025-11-25"
 
-  # TODO(upstream): gsmlg-opt/backplane#214 — lifecycle capture requires a
-  # released Sigma hook adapter. Tool discovery and use are independent of it.
-  def prepare(%{native_tools: true, allowed_native_tools: nil} = state) do
-    with %{enabled: true, base_url: url} <- configuration(),
-         {:ok, memory} <- discover(url) do
-      %{
-        state
-        | tools: state.tools ++ memory.tools,
-          shared_memory_instructions: memory.instructions
-      }
+  def prepare(%{native_tools: true} = state) do
+    settings = Memory.settings(state.transcript_path)
+    state = %{state | memory_settings: settings}
+
+    if settings.use_memories and is_nil(state.allowed_native_tools) do
+      local =
+        case LocalMemory.prompt_summary(state.native_memory_root) do
+          {:ok, text} -> text
+          {:error, _} -> nil
+        end
+
+      prepare_shared(%{state | memory_summary: local}, settings)
     else
-      %{enabled: false} ->
-        state
+      state
+    end
+  end
+
+  def prepare(state), do: state
+
+  defp prepare_shared(state, %{enabled: false}), do: state
+
+  defp prepare_shared(state, %{base_url: url} = settings) do
+    context = %{path: state.transcript_path, cache: state.tool_state}
+
+    case discover(url, context) do
+      {:ok, memory} ->
+        tools = Enum.filter(memory.tools, &Memory.shared_tool?(settings, &1.name))
+        summary = project_summary(state, url)
+
+        %{
+          state
+          | tools: state.tools ++ tools,
+            memory_summary:
+              Enum.join(Enum.reject([state.memory_summary, summary], &is_nil/1), "\n\n"),
+            shared_memory_instructions: memory.instructions
+        }
 
       {:error, reason} ->
         :telemetry.execute([:sigma, :memory, :discovery, :error], %{count: 1}, %{reason: reason})
@@ -39,14 +65,85 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
     end
   end
 
-  def prepare(state), do: state
+  # Children borrow the root snapshot. An acknowledged change from either
+  # invalidates it for the next turn. Never send prompt text for recall.
+  defp project_summary(%{cwd: cwd, tool_state: table}, url) when is_binary(cwd) do
+    key = {__MODULE__, :project_summary, url, cwd}
+
+    case :ets.lookup(table, key) do
+      [{^key, summary}] ->
+        summary
+
+      [] ->
+        project = cwd |> Path.basename() |> String.downcase()
+
+        case fetch_summary(url, project) do
+          {:ok, summary} ->
+            :ets.insert(table, {key, summary})
+            summary
+
+          {:error, _} ->
+            nil
+        end
+    end
+  end
+
+  defp project_summary(_, _), do: nil
+
+  defp invalidate_summary(nil, _url), do: :ok
+
+  defp invalidate_summary(table, url) do
+    :ets.match_delete(table, {{__MODULE__, :project_summary, url, :_}, :_})
+  rescue
+    # Retirement can remove the root table while an in-flight call completes.
+    # The host's acknowledgement remains authoritative in that case.
+    ArgumentError -> :ok
+  end
+
+  defp fetch_summary(url, project) do
+    args = %{
+      "query" => project,
+      "subject" => "repo:" <> project,
+      "limit" => 5,
+      "token_budget" => @recall_tokens
+    }
+
+    with {:ok, %{"structuredContent" => %{"results" => rows} = result}} <-
+           call(url, "search", args, 1_000) do
+      records =
+        for %{"id" => id, "content" => content, "subjects" => subjects, "provenance" => source} =
+              row <- Enum.take(rows, 5),
+            is_binary(id) and is_binary(content) and is_map(source) and is_list(subjects),
+            row["status"] in [nil, "active"],
+            %{"type" => "repo", "key" => project} in subjects,
+            record =
+              Map.take(row, ~w(id kind title content observed_at sync))
+              |> Map.put("provenance", Map.take(source, ~w(host agent session))),
+            byte_size(Formata.JSON.encode!(record)) <= 4_000,
+            do: record
+
+      {:ok, format_summary(records, result["offline"] == true)}
+    end
+  end
+
+  defp format_summary([], _offline), do: nil
+
+  defp format_summary(records, offline) do
+    # Offline stores may not enforce token_budget. Keep complete records so
+    # a truncated object never loses its provenance or changes its meaning.
+    json = Formata.JSON.encode!(%{"offline" => offline, "records" => records})
+
+    if byte_size(json) <= @recall_tokens * 4,
+      do: "Backplane repository memory (verify with memory::get before citing):\n" <> json,
+      else: format_summary(Enum.drop(records, -1), offline)
+  end
 
   def catalog_complete?(names), do: Enum.all?(@names, &(&1 in names))
 
-  defp configuration, do: apply(Sigma.Session.ConfigManager, :backplane_memory, [])
-
   @doc "Check the Host Agent catalog without reading or writing any records."
-  def discover(url) do
+  def discover(url), do: discover(url, %{path: nil, cache: nil})
+
+  defp discover(url, context) do
     endpoint = url <> "/memory/sigma/mcp"
     deadline = System.monotonic_time(:millisecond) + @discovery_timeout
 
@@ -71,7 +168,7 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
            ),
          {:ok, %{"tools" => tools}} when is_list(tools) <-
            rpc(endpoint, 2, "tools/list", %{}, deadline),
-         {:ok, tools} <- memory_tools(tools, url) do
+         {:ok, tools} <- memory_tools(tools, url, context) do
       {:ok, %{tools: tools, instructions: canonical_names(instructions)}}
     else
       {:error, _} = error -> error
@@ -103,7 +200,7 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
     end)
   end
 
-  defp memory_tools(tools, url) do
+  defp memory_tools(tools, url, context) do
     selected =
       for %{"name" => name} = tool <- tools,
           is_binary(name),
@@ -113,7 +210,7 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
 
     if length(selected) == length(@names) and catalog_complete?(Enum.map(selected, &elem(&1, 0))) and
          Enum.all?(selected, &valid_tool?/1) do
-      {:ok, Enum.map(selected, &tool(&1, url))}
+      {:ok, Enum.map(selected, &tool(&1, url, context))}
     else
       {:error, :invalid_catalog}
     end
@@ -128,7 +225,7 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
 
   defp valid_tool?(_), do: false
 
-  defp tool({"memory::" <> method = name, descriptor}, url) do
+  defp tool({"memory::" <> method = name, descriptor}, url, context) do
     %Tool{
       name: name,
       server_id: "backplane-memory",
@@ -136,13 +233,18 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
       description: canonical_names(descriptor["description"]),
       schema: descriptor["inputSchema"],
       call_tool: fn _id, args, opts ->
-        case configuration() do
-          %{enabled: true, base_url: ^url} ->
-            call(url, method, arguments(method, args, opts))
+        settings = Memory.settings(context.path)
 
-          _ ->
-            {:error,
-             ToolError.new(:unavailable, "Backplane Memory settings changed. Start a new turn.")}
+        if settings.base_url == url and Memory.shared_tool?(settings, name) do
+          result = call(url, method, arguments(method, args, opts))
+
+          if method in ~w(remember forget) and match?({:ok, _}, result),
+            do: invalidate_summary(context.cache, url)
+
+          result
+        else
+          {:error,
+           ToolError.new(:unavailable, "Backplane Memory settings changed. Start a new turn.")}
         end
       end
     }
@@ -158,8 +260,33 @@ defmodule Sigma.Agent.Backplane.SharedMemory do
 
   defp arguments(_method, args, _opts), do: args
 
-  defp call(url, method, args) do
-    case post(url <> "/memory/sigma/call/" <> method, args, @call_timeout) do
+  defp call(url, method, args, timeout \\ @call_timeout) do
+    reply = post(url <> "/memory/sigma/call/" <> method, args, timeout)
+    outcome = tool_result(method, reply)
+
+    if method in ~w(remember forget) do
+      MemoryCapture.observe(url, "lastWrite", write_status(outcome))
+    else
+      MemoryCapture.observe(url, "lastRead", read_status(outcome))
+    end
+
+    outcome
+  end
+
+  defp read_status({:ok, %{"structuredContent" => %{"offline" => true}}}), do: "offline"
+  defp read_status({:ok, _}), do: "gateway"
+  defp read_status({:error, _}), do: "failed"
+
+  defp write_status({:ok, %{"structuredContent" => %{"sync" => sync}}})
+       when sync in ~w(pending failed synced),
+       do: sync
+
+  defp write_status({:ok, _}), do: "acknowledged"
+  defp write_status({:error, %{kind: :unknown_outcome}}), do: "unconfirmed"
+  defp write_status({:error, _}), do: "failed"
+
+  defp tool_result(method, reply) do
+    case reply do
       {:ok, %{status: 200, body: %{"ok" => true, "result" => result}}} ->
         if valid_result?(method, result),
           do: {:ok, %{"structuredContent" => result, "isError" => false}},

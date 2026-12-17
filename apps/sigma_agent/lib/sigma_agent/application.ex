@@ -14,6 +14,8 @@ defmodule Sigma.Agent.Application do
       {DynamicSupervisor,
        name: Sigma.Agent.ProtocolSubscriptionSupervisor, strategy: :one_for_one},
       {Task.Supervisor, name: Sigma.Agent.CodeReview.Supervisor},
+      {Task.Supervisor, name: Sigma.Agent.Backplane.MemoryCapture.Supervisor},
+      Sigma.Agent.Backplane.MemoryCapture,
       Sigma.Agent.Terminals.ResourceLedger,
       {DynamicSupervisor, name: Sigma.Agent.DynamicSupervisor, strategy: :one_for_one}
     ]

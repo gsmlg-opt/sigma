@@ -261,6 +261,10 @@ defmodule Sigma.Agent.Backplane.RootRetirement do
       with {:ok, %{status: :confirmed}} <- native,
            {:ok, %{status: :confirmed}} <- saved_hooks,
            {:ok, %{status: :confirmed}} <- saved_end do
+        # The SessionEnd hook also runs during an active shutdown. Only
+        # confirmed retirement can close a captured session as normal.
+        Sigma.Agent.Backplane.MemoryCapture.finish(state, "normal")
+
         {:ok,
          %{status: :confirmed, capture: if(state.host_retirement, do: :durable, else: :disabled)}}
       else

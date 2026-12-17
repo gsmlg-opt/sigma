@@ -24,6 +24,7 @@ defmodule Sigma.Agent do
     AsyncInbox,
     GoalIntegration,
     HookDelivery,
+    MemoryCapture,
     RootRetirement,
     RootContinuation
   }
@@ -37,6 +38,8 @@ defmodule Sigma.Agent do
     :model,
     :system_prompt,
     :shared_memory_instructions,
+    :memory_settings,
+    :memory_summary,
     :session_context,
     :tools,
     :provider,
@@ -3746,6 +3749,13 @@ defmodule Sigma.Agent do
         state = %{state | messages: state.messages ++ [user_msg]}
         emit(state, {:message_start, user_msg})
         emit(state, {:message_end, user_msg})
+
+        MemoryCapture.message(
+          state,
+          %{user_msg | content: item.content},
+          item.turn_id
+        )
+
         acknowledge_canonical(state)
 
         if item.retry_of_turn_id do
@@ -4829,6 +4839,7 @@ defmodule Sigma.Agent do
   defp emit(state, event) do
     case persist_event(state.on_event, event) do
       :ok ->
+        MemoryCapture.compaction(state, event)
         Sigma.Agent.Backplane.Diagnostics.observe(event)
         notify_subscribers(state, event)
         :ok
@@ -4869,6 +4880,8 @@ defmodule Sigma.Agent do
       session_context: state.session_context,
       system_prompt: state.system_prompt,
       shared_memory_instructions: state.shared_memory_instructions,
+      memory_summary: state.memory_summary,
+      memory_settings: state.memory_settings,
       tools: tools || Enum.map(state.tools, &Sigma.Coding.Tool.ai_definition/1),
       cwd: state.cwd,
       model: state.model,
@@ -4991,6 +5004,7 @@ defmodule Sigma.Agent do
 
   @doc false
   def __backplane_stop_hook__(state, turn_id, messages, stop_hook_active) do
+    MemoryCapture.stop(state, turn_id)
     Hooks.stop(:stop, state.hook_specs, hook_ctx(state, turn_id), messages, stop_hook_active)
   end
 
