@@ -30,6 +30,7 @@ defmodule Sigma.Agent.Backplane.MemoryResources do
 
   @list_limit 2_000
   @read_bytes 80_000
+  @summary_bytes 32_000
   @max_cursors 256
   @cursor_ttl_ms 300_000
   @note_filename ~r/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[a-z0-9][a-z0-9-]{0,79}\.md$/
@@ -91,6 +92,26 @@ defmodule Sigma.Agent.Backplane.MemoryResources do
     end
   end
 
+  @doc false
+  def summary(root), do: local_memory_call(root, :summary)
+
+  @doc false
+  def prompt_summary(root), do: local_memory_call(root, :prompt_summary)
+
+  @doc false
+  def reset(root), do: local_memory_call(root, :reset)
+
+  # A bounded line page and a middle-truncated read both report truncated.
+  # Only the former still has a contiguous, known range of line numbers.
+  @doc false
+  def complete_line_page?(content, max_lines)
+      when is_binary(content) and byte_size(content) <= @read_bytes and
+             is_integer(max_lines) and max_lines > 0 do
+    String.ends_with?(content, "\n") and length(:binary.matches(content, "\n")) == max_lines
+  end
+
+  def complete_line_page?(_, _), do: false
+
   def execute(operation, _scope, %{resources: resources, binding: binding})
       when is_map(operation) and is_pid(resources) and is_map(binding) do
     with :ok <- operation_identity(operation),
@@ -104,6 +125,32 @@ defmodule Sigma.Agent.Backplane.MemoryResources do
 
   @impl true
   def init({root, filesystem}), do: {:ok, %{root: root, filesystem: filesystem, cursors: %{}}}
+
+  @impl true
+  def handle_call({:local_memory, action}, _from, state)
+      when action in [:summary, :prompt_summary] do
+    result =
+      with :ok <- reject_symlinks(state.root),
+           {:ok, text} when is_binary(text) <-
+             read_summary(Path.join(state.root, "memory_summary.md")) do
+        # Codex 0.177.4 budgets 2,500 tokens here. Use ContextPolicy's four
+        # bytes per token and leave the larger settings preview untouched.
+        limit = if action == :prompt_summary, do: 2_500 * 4, else: @summary_bytes
+        {:ok, utf8_prefix(text, min(byte_size(text), limit))}
+      end
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:local_memory, :reset}, _from, state) do
+    result =
+      with :ok <- reject_symlinks(state.root),
+           do: reset_contents(state.root)
+
+    # A partial removal also changes traversal contents. Keep the writer alive
+    # and discard every cursor before accepting subsequent work.
+    {:reply, result, %{state | cursors: %{}}}
+  end
 
   @impl true
   def handle_call({:execute, binding, operation}, _from, state) do
@@ -246,6 +293,79 @@ defmodule Sigma.Agent.Backplane.MemoryResources do
       if operation.tool_name == "memories::add_ad_hoc_note",
         do: error(:unknown_outcome, "memory note dispatch exited before acknowledgement"),
         else: error(:cancelled, "memory resource host is unavailable")
+  end
+
+  defp local_memory_call(root, action) do
+    with {:ok, resources} <- open(root: root) do
+      GenServer.call(resources, {:local_memory, action}, :infinity)
+    end
+  catch
+    :exit, reason ->
+      class = if action == :reset, do: :unknown_outcome, else: :execution_failure
+
+      {:error, Error.new(class, "local memory #{action} was not acknowledged", cause: reason)}
+  end
+
+  defp read_summary(path) do
+    with :ok <- reject_symlinks(path) do
+      case :file.open(String.to_charlist(path), [:read, :binary, :raw]) do
+        {:ok, file} ->
+          result = :file.read(file, @summary_bytes + 4)
+          closed = :file.close(file)
+          summary_contents(result, closed)
+
+        {:error, :enoent} ->
+          {:ok, nil}
+
+        {:error, reason} ->
+          io_error("memory summary read failed", reason)
+      end
+    end
+  end
+
+  defp summary_contents(_result, {:error, reason}),
+    do: io_error("memory summary close failed", reason)
+
+  defp summary_contents(:eof, :ok), do: {:ok, nil}
+
+  defp summary_contents({:error, reason}, :ok),
+    do: io_error("memory summary read failed", reason)
+
+  defp summary_contents({:ok, contents}, :ok) do
+    valid =
+      case :unicode.characters_to_binary(contents) do
+        text when is_binary(text) -> text
+        {:incomplete, text, _tail} when byte_size(contents) == @summary_bytes + 4 -> text
+        _ -> nil
+      end
+
+    if is_binary(valid) do
+      text = valid |> utf8_prefix(min(byte_size(valid), @summary_bytes)) |> String.trim()
+      {:ok, if(text == "", do: nil, else: text)}
+    else
+      io_error("memory summary is not valid UTF-8", :invalid_data)
+    end
+  end
+
+  defp reset_contents(root) do
+    case File.ls(root) do
+      {:ok, names} ->
+        Enum.reduce_while(names, :ok, fn name, :ok ->
+          case File.rm_rf(Path.join(root, name)) do
+            {:ok, _removed} ->
+              {:cont, :ok}
+
+            {:error, reason, path} ->
+              {:halt, io_error("local memory reset is incomplete", {reason, path})}
+          end
+        end)
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, reason} ->
+        io_error("local memory reset failed", reason)
+    end
   end
 
   defp fields(args, allowed) when is_map(args) do
