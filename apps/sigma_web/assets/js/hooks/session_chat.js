@@ -5,6 +5,7 @@ import { Markdown } from "@duskmoon-dev/components/markdown"
 import { Button } from "@duskmoon-dev/components/button"
 import { Typography } from "@duskmoon-dev/components/typography"
 import { createDuskmoonReactChat, useChatSubmission } from "duskmoon_phoenix/react-chat"
+import { originalIconUse } from "./original_icon_use.mjs"
 import { encodeImageFiles, validateImageFiles } from "../chat_attachments.js"
 import { extractFileQuery, formatFileCompletionItems, insertFileCandidate } from "../file_completion.js"
 import { filterSkillCandidates, insertSkillCandidate, searchableRemoteSources, skillCandidateId } from "../skill_completion.js"
@@ -403,8 +404,7 @@ function ActionButton({ action, label, title = label, ...props }) {
   return h(Button, {
     ...props, type: "button", appearance: "ghost", shape: "square", size: "sm",
     title, "aria-label": label
-  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: `#message-icon-${actionIcons[action]}` })))
+  }, originalIconUse(`message-icon-${actionIcons[action]}`, 20))
 }
 
 function Actions({ message, bridge, active, connected, synchronizing, admission, setNotice }) {

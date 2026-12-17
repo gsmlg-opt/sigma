@@ -680,7 +680,13 @@ defmodule Sigma.Web.SettingsLive do
     ~H"""
     <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
       <defs>
-        <.dm_mdi :for={icon <- ~w(plus pencil-outline delete-outline)} id={"settings-grid-icon-#{icon}"} name={icon} width="24" height="24" />
+        <.dm_icon
+          :for={{id, name} <- [{"plus", "action.add"}, {"pencil-outline", "action.edit"}, {"delete-outline", "action.delete"}]}
+          id={"settings-grid-icon-#{id}"}
+          name={name}
+          width="24"
+          height="24"
+        />
       </defs>
     </svg>
     """
