@@ -5495,6 +5495,7 @@ defmodule Sigma.Web.SessionLiveTest do
         log_filter: nil,
         log_search: "",
         mcp_server_ids: [],
+        memory_mode: "inherit",
         model_options: [],
         model_unavailable: false,
         native_plan: nil,
