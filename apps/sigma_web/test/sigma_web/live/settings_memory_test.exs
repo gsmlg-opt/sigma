@@ -164,6 +164,7 @@ defmodule Sigma.Web.SettingsMemoryTest do
     File.write!(Path.join(ctx.agent_dir, "notes.json"), "session notes")
     {:ok, view, _} = live(ctx.conn, "/settings/memory")
     render_async(view)
+    assert has_element?(view, "#memory-summary", "Local preference")
 
     render_hook(view, "reset_local_memory", %{})
     assert File.exists?(Path.join(ctx.memory_root, "memory_summary.md"))
@@ -175,9 +176,12 @@ defmodule Sigma.Web.SettingsMemoryTest do
 
     view |> element("#reset-local-memory") |> render_click()
     view |> element("#confirm-reset-local-memory") |> render_click()
-    render_async(view)
-    assert has_element?(view, "#memory-summary-empty")
+    assert render_async(view, 3_000) =~ "Local memory reset."
     assert File.ls!(ctx.memory_root) == []
+
+    # The reset callback starts a separate async refresh of the summary.
+    render_async(view, 3_000)
+    assert has_element?(view, "#memory-summary-empty")
     assert File.read!(Path.join(ctx.agent_dir, "sessions/session.jsonl")) == "journal"
     assert File.read!(Path.join(ctx.agent_dir, "notes.json")) == "session notes"
   end
