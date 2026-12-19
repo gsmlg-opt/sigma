@@ -1,11 +1,14 @@
 defmodule Sigma.Web.ProjectSkillsLive do
   use Sigma.Web, :live_view
 
+  alias Phoenix.LiveView.AsyncResult
   alias Sigma.Agent.PluginInventory
   alias Sigma.Session.{RepoManager, Skills}
   alias Sigma.Session.Skills.Facade
   alias Sigma.Web.{SettingsDataGrid, SkillDiagnosticRows, SkillSelection}
   import Sigma.Web.ProjectSidebar
+
+  @empty_skills %{skills: [], diagnostics: []}
 
   @impl true
   def mount(%{"repository" => encoded_repository}, _session, socket) do
@@ -18,7 +21,15 @@ defmodule Sigma.Web.ProjectSkillsLive do
          |> assign(:encoded_repository, encoded_repository)
          |> assign(:tab, :project)
          |> assign(:skills_query, %{})
-         |> assign(:selected_skill_ids, MapSet.new())}
+         |> assign(:selected_skill_ids, MapSet.new())
+         |> assign(:project_skills, @empty_skills)
+         |> assign(:skills_result, @empty_skills)
+         |> assign(:project_skill_count, 0)
+         |> assign(:project_skill_total, 0)
+         |> assign(:global_skill_count, 0)
+         |> assign(:global_skill_total, 0)
+         |> assign(:remote_skill_sources, [])
+         |> assign(:skill_inventory, AsyncResult.loading())}
 
       {:error, :unknown_repository} ->
         {:ok, redirect_unknown_repository(socket)}
@@ -28,23 +39,25 @@ defmodule Sigma.Web.ProjectSkillsLive do
   @impl true
   def handle_params(params, _url, socket) do
     tab = normalize_tab(params["tab"])
-    results = load_skill_results(socket.assigns.workdir)
+    workdir = socket.assigns.workdir
+    project = Skills.list_repository(workdir)
 
     {:noreply,
      socket
      |> assign(:tab, tab)
      |> assign(:skills_query, %{})
      |> assign(:selected_skill_ids, MapSet.new())
-     |> assign(:project_skill_count, results |> Map.get(:project) |> count_enabled_skills())
-     |> assign(:project_skill_total, results |> Map.get(:project) |> count_skills())
-     |> assign(:global_skill_count, results |> Map.get(:global) |> count_enabled_skills())
-     |> assign(:global_skill_total, results |> Map.get(:global) |> count_skills())
+     |> assign(:project_skills, project)
+     |> assign(:project_skill_count, count_enabled_skills(project))
+     |> assign(:project_skill_total, count_skills(project))
      |> assign(:remote_skill_sources, Facade.remote_sources())
-     |> assign(:skills_result, Map.fetch!(results, tab))}
+     |> maybe_assign_skill_inventory(workdir)}
   end
 
   @impl true
   def render(assigns) do
+    assigns = skill_view_assigns(assigns)
+
     ~H"""
     <div class="flex min-h-[calc(100dvh-4rem)] flex-col md:flex-row">
       <.project_sidebar
@@ -83,7 +96,9 @@ defmodule Sigma.Web.ProjectSkillsLive do
                 <.dm_mdi name="earth" class="w-4 h-4" />
                 <span>Global Skills</span>
                 <span class="badge badge-sm badge-ghost">
-                  {@global_skill_count} / {@global_skill_total}
+                  {if @skill_inventory.ok?,
+                    do: "#{@global_skill_count} / #{@global_skill_total}",
+                    else: "…"}
                 </span>
               </div>
             </.dm_link>
@@ -126,8 +141,23 @@ defmodule Sigma.Web.ProjectSkillsLive do
         </.dm_link>
         to enable or disable skills globally.
       </p>
-      <.skills_toolbar {assigns} />
-      <.skills_table {assigns} />
+      <div
+        :if={!@skill_inventory.ok? and is_nil(@skill_inventory.failed)}
+        class="flex items-center gap-3 rounded-xl border border-outline-variant bg-surface-container-low p-4 text-sm text-on-surface-variant"
+      >
+        <.dm_loading_spinner size="sm" />
+        <span>Loading global skills...</span>
+      </div>
+      <div
+        :if={@skill_inventory.failed}
+        class="rounded-xl border border-error/30 bg-error/10 p-4 text-sm text-error"
+      >
+        Could not load global skills.
+      </div>
+      <div :if={@skill_inventory.ok?}>
+        <.skills_toolbar {assigns} />
+        <.skills_table {assigns} />
+      </div>
     </div>
     """
   end
@@ -272,7 +302,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
   @impl true
   def handle_event("toggle_visible_skill_selection", %{"selected" => selected}, socket) do
     visible =
-      socket.assigns.skills_result.skills
+      current_skills_result(socket).skills
       |> selectable_matches(socket.assigns.skills_query)
 
     selection = SkillSelection.set(socket.assigns.selected_skill_ids, visible, selected == "true")
@@ -301,7 +331,10 @@ defmodule Sigma.Web.ProjectSkillsLive do
     workdir = socket.assigns.workdir
 
     names =
-      SkillSelection.names(socket.assigns.selected_skill_ids, socket.assigns.skills_result.skills)
+      SkillSelection.names(
+        socket.assigns.selected_skill_ids,
+        current_skills_result(socket).skills
+      )
 
     Enum.each(names, &set_project_skill_enabled(workdir, &1, enabled?))
 
@@ -326,29 +359,68 @@ defmodule Sigma.Web.ProjectSkillsLive do
     RepoManager.set_disabled_skills(workdir, disabled)
   end
 
-  defp reload_skills(%{assigns: %{workdir: workdir, tab: tab}} = socket) do
-    assign(socket, :skills_result, load_skills(workdir, tab))
+  defp reload_skills(%{assigns: %{workdir: workdir}} = socket) do
+    project = Skills.list_repository(workdir)
+
+    socket
+    |> assign(:project_skills, project)
+    |> assign(:project_skill_count, count_enabled_skills(project))
+    |> assign(:project_skill_total, count_skills(project))
+    |> assign_skill_inventory(workdir, reset: true)
+  end
+
+  defp maybe_assign_skill_inventory(socket, workdir) do
+    case socket.assigns.skill_inventory do
+      %AsyncResult{ok?: true} -> socket
+      _ -> assign_skill_inventory(socket, workdir)
+    end
+  end
+
+  defp assign_skill_inventory(socket, workdir, opts \\ []) do
+    assign_async(
+      socket,
+      :skill_inventory,
+      fn -> {:ok, %{skill_inventory: load_skill_results(workdir)}} end,
+      opts
+    )
+  end
+
+  defp skill_view_assigns(assigns) do
+    inventory = assigns.skill_inventory
+    project = assigns.project_skills || @empty_skills
+    tab = assigns.tab
+
+    {global, global_ready?} =
+      case inventory do
+        %AsyncResult{ok?: true, result: %{global: global}} -> {global, true}
+        _ -> {@empty_skills, false}
+      end
+
+    skills_result = if tab == :global, do: global, else: project
+
+    assigns
+    |> assign(:skills_result, skills_result)
+    |> assign(:global_skill_count, if(global_ready?, do: count_enabled_skills(global), else: 0))
+    |> assign(:global_skill_total, if(global_ready?, do: count_skills(global), else: 0))
+  end
+
+  defp current_skills_result(socket) do
+    skill_view_assigns(socket.assigns).skills_result
   end
 
   defp load_skill_results(workdir) do
-    %{
-      project: Skills.list_repository(workdir),
-      global: load_skills(workdir, :global)
-    }
-  end
-
-  defp load_skills(workdir, :global) do
     global = Skills.list_global_for_repository(workdir)
     plugin_inventory = PluginInventory.skills()
 
     %{
-      global
-      | skills: global.skills ++ plugin_inventory.skills,
-        diagnostics: global.diagnostics ++ plugin_inventory.diagnostics
+      project: Skills.list_repository(workdir),
+      global: %{
+        global
+        | skills: global.skills ++ plugin_inventory.skills,
+          diagnostics: global.diagnostics ++ plugin_inventory.diagnostics
+      }
     }
   end
-
-  defp load_skills(workdir, _tab), do: Skills.list_repository(workdir)
 
   defp count_skills(%{skills: skills}), do: length(skills)
 

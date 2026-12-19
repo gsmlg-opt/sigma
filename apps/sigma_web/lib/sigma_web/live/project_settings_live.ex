@@ -1,6 +1,7 @@
 defmodule Sigma.Web.ProjectSettingsLive do
   use Sigma.Web, :live_view
 
+  alias Phoenix.LiveView.AsyncResult
   alias Sigma.Agent.PluginInventory
   alias Sigma.Session.{ConfigManager, RepoManager}
   import Sigma.Web.ProjectSidebar
@@ -10,7 +11,6 @@ defmodule Sigma.Web.ProjectSettingsLive do
     case fetch_registered_repo(encoded_repository) do
       {:ok, workdir, repo} ->
         mcp_servers = ConfigManager.list_mcp_servers()
-        plugin_mcp_servers = PluginInventory.mcp_servers()
 
         socket =
           socket
@@ -21,9 +21,11 @@ defmodule Sigma.Web.ProjectSettingsLive do
           |> assign(:name_input, repo["name"] || Path.basename(workdir))
           |> assign(:path_input, workdir)
           |> assign(:mcp_servers, mcp_servers)
-          |> assign(:plugin_mcp_servers, plugin_mcp_servers)
           |> assign(:selected_mcp_server_ids, repo_mcp_server_ids(repo, mcp_servers))
           |> assign(:error, nil)
+          |> assign_async(:plugin_mcp_servers, fn ->
+            {:ok, %{plugin_mcp_servers: PluginInventory.mcp_servers()}}
+          end)
 
         {:ok, socket}
 
@@ -92,7 +94,9 @@ defmodule Sigma.Web.ProjectSettingsLive do
                 </div>
 
                 <div
-                  :if={map_size(@mcp_servers) == 0 and @plugin_mcp_servers == []}
+                  :if={
+                    map_size(@mcp_servers) == 0 and plugin_mcp_servers_empty?(@plugin_mcp_servers)
+                  }
                   class="rounded-xl border border-dashed border-outline-variant p-4 text-sm text-on-surface-variant"
                 >
                   No global MCP servers configured.
@@ -117,21 +121,34 @@ defmodule Sigma.Web.ProjectSettingsLive do
                   </div>
                 </label>
 
-                <div
-                  :for={plugin_server <- @plugin_mcp_servers}
-                  class="flex items-start justify-between gap-3 p-3 rounded-xl border border-secondary/30 bg-surface-container"
-                >
-                  <div class="min-w-0">
-                    <div class="flex flex-wrap items-center gap-2">
-                      <p class="font-semibold text-sm text-on-surface">{plugin_server.server_name}</p>
-                      <.dm_badge variant="secondary" size="sm">Plugin: {plugin_server.plugin_name}</.dm_badge>
+                <.async_result :let={plugin_mcp_servers} assign={@plugin_mcp_servers}>
+                  <:loading>
+                    <div class="flex items-center gap-3 rounded-xl border border-outline-variant p-3 text-sm text-on-surface-variant">
+                      <.dm_loading_spinner size="sm" />
+                      <span>Loading plugin MCP servers...</span>
                     </div>
-                    <p class="text-xs text-on-surface-variant font-mono break-all mt-1">
-                      {mcp_server_summary(plugin_server.server)}
-                    </p>
+                  </:loading>
+                  <:failed>
+                    <div class="rounded-xl border border-error/30 bg-error/10 p-3 text-sm text-error">
+                      Could not load plugin MCP servers.
+                    </div>
+                  </:failed>
+                  <div
+                    :for={plugin_server <- plugin_mcp_servers}
+                    class="flex items-start justify-between gap-3 p-3 rounded-xl border border-secondary/30 bg-surface-container"
+                  >
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <p class="font-semibold text-sm text-on-surface">{plugin_server.server_name}</p>
+                        <.dm_badge variant="secondary" size="sm">Plugin: {plugin_server.plugin_name}</.dm_badge>
+                      </div>
+                      <p class="text-xs text-on-surface-variant font-mono break-all mt-1">
+                        {mcp_server_summary(plugin_server.server)}
+                      </p>
+                    </div>
+                    <span class="shrink-0 text-xs text-on-surface-variant">Active from plugin</span>
                   </div>
-                  <span class="shrink-0 text-xs text-on-surface-variant">Active from plugin</span>
-                </div>
+                </.async_result>
               </div>
 
               <div :if={@error} class="bg-error/10 border border-error rounded-lg p-3 text-error text-sm flex items-center gap-2">
@@ -338,6 +355,9 @@ defmodule Sigma.Web.ProjectSettingsLive do
         {:ok, nil}
     end
   end
+
+  defp plugin_mcp_servers_empty?(%AsyncResult{ok?: true, result: []}), do: true
+  defp plugin_mcp_servers_empty?(_), do: false
 
   defp repo_mcp_server_ids(%{"mcp_server_ids" => ids}, servers) when is_list(ids) do
     Enum.filter(ids, &Map.has_key?(servers, &1))

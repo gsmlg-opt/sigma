@@ -215,7 +215,7 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
         encoded_repository = Base.url_encode64(workdir, padding: false)
         {:ok, view, _html} = live(conn, "/repository/#{encoded_repository}/skills?tab=global")
 
-        html = render(view)
+        html = render_async(view, 5_000)
         assert html =~ "Global Skills"
         assert html =~ "global-only"
         assert html =~ "Global scoped skill"
@@ -226,11 +226,12 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
 
         assert RepoManager.disabled_skills(workdir) == ["global-only"]
 
-        html = render(view)
+        html = render_async(view, 5_000)
         assert html =~ "global-only disabled for this project"
         assert [%{"enabled" => "Disabled"}] = grid_rows(html, "project-skills-table")
 
         render_click(view, "toggle_skill", %{"name" => "global-only", "enabled" => "true"})
+        render_async(view, 5_000)
 
         assert RepoManager.disabled_skills(workdir) == []
       after

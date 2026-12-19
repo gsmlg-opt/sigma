@@ -36,7 +36,7 @@ defmodule Sigma.Web.SettingsLive do
      |> assign(:skills_inventory, AsyncResult.loading())
      |> assign(:disabled_local_skills, MapSet.new())
      |> assign(:hooks_file, "")
-     |> assign(:plugin_hooks, [])
+     |> assign(:plugin_hooks, AsyncResult.loading())
      |> assign(:confirming_memory_reset, false)
      |> assign(:resetting_memory, false)
      |> assign(:selected_id, nil)}
@@ -282,7 +282,8 @@ defmodule Sigma.Web.SettingsLive do
               <% :hooks -> %>
                 <.render_hooks
                   hooks_file={@hooks_file}
-                  plugin_hooks={@plugin_hooks}
+                  plugin_hooks={plugin_hook_entries(@plugin_hooks)}
+                  plugin_hooks_loading?={plugin_hooks_loading?(@plugin_hooks)}
                 />
               <% _ -> %>
                 <.settings_loading_state />
@@ -1524,6 +1525,13 @@ defmodule Sigma.Web.SettingsLive do
           User-level lifecycle hooks run for every session.
         </p>
       </div>
+      <div
+        :if={@plugin_hooks_loading?}
+        class="flex items-center gap-3 rounded-xl border border-outline-variant p-3 text-sm text-on-surface-variant"
+      >
+        <.dm_loading_spinner size="sm" />
+        <span>Loading plugin hooks...</span>
+      </div>
       <.live_component
         module={Sigma.Web.HooksSettingsComponent}
         id="settings-hooks"
@@ -2378,8 +2386,17 @@ defmodule Sigma.Web.SettingsLive do
 
     socket
     |> assign(:hooks_file, path)
-    |> assign(:plugin_hooks, PluginInventory.hooks())
+    |> assign_async(:plugin_hooks, fn ->
+      {:ok, %{plugin_hooks: PluginInventory.hooks()}}
+    end)
   end
+
+  defp plugin_hook_entries(%AsyncResult{ok?: true, result: hooks}) when is_list(hooks), do: hooks
+  defp plugin_hook_entries(_), do: []
+
+  defp plugin_hooks_loading?(%AsyncResult{ok?: true}), do: false
+  defp plugin_hooks_loading?(%AsyncResult{failed: failed}) when not is_nil(failed), do: false
+  defp plugin_hooks_loading?(_), do: true
 
   defp provider_rows(providers) when is_map(providers) do
     providers

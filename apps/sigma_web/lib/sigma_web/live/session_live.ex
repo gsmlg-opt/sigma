@@ -110,6 +110,7 @@ defmodule Sigma.Web.SessionLive do
           log_session_id
         )
       end)
+      |> start_async(:plugin_slash_skills, fn -> PluginInventory.skills().skills end)
 
     {:ok, socket}
   end
@@ -424,6 +425,15 @@ defmodule Sigma.Web.SessionLive do
   def handle_async(:session_load, {:exit, reason}, socket) do
     {:noreply, load_failed_session(socket, {:exit, reason})}
   end
+
+  def handle_async(:plugin_slash_skills, {:ok, skills}, socket) when is_list(skills) do
+    {:noreply,
+     socket
+     |> assign(:plugin_slash_skills, skills)
+     |> refresh_chat_commands()}
+  end
+
+  def handle_async(:plugin_slash_skills, _other, socket), do: {:noreply, socket}
 
   def handle_async(:manual_compaction, {:ok, {:ok, _result}}, socket) do
     {:noreply,
@@ -1705,7 +1715,7 @@ defmodule Sigma.Web.SessionLive do
         ),
       settings: composer_settings(socket.assigns),
       settings_revision: 0,
-      commands: slash_commands(socket.assigns.effective_cwd),
+      commands: slash_commands(socket),
       remoteSources: Facade.remote_sources(),
       remoteSkillsUrl:
         "/api/v1/skills?repositoryId=#{socket.assigns.encoded_repository}&view=remote",
@@ -1714,6 +1724,16 @@ defmodule Sigma.Web.SessionLive do
       draftKey:
         "sigma:composer-draft:/repository/#{socket.assigns.encoded_repository}/sessions/#{socket.assigns.session_id}"
     }
+  end
+
+  defp refresh_chat_commands(socket) do
+    metadata = socket.assigns.chat_initial.metadata
+
+    if Map.has_key?(metadata, :commands) do
+      replace_chat_snapshot(socket, %{metadata | commands: slash_commands(socket)})
+    else
+      socket
+    end
   end
 
   defp composer_settings(assigns) do
@@ -6739,6 +6759,7 @@ defmodule Sigma.Web.SessionLive do
     |> assign(:pending_mcp_elicitations, [])
     |> assign(:logs_available, true)
     |> assign(:mcp_server_ids, [])
+    |> assign(:plugin_slash_skills, [])
     |> assign(:show_logs, false)
     |> assign(:show_observability, false)
     |> assign(:log_entries, [])
@@ -7180,7 +7201,9 @@ defmodule Sigma.Web.SessionLive do
       Skills.RemoteAdapter.automatic()
   end
 
-  defp slash_commands(cwd) do
+  defp slash_commands(socket) do
+    cwd = socket.assigns.effective_cwd
+
     builtins = [
       %{value: "/diff", label: "/diff", description: "Inspect workspace Git changes"},
       %{
@@ -7248,7 +7271,7 @@ defmodule Sigma.Web.SessionLive do
       end)
 
     plugin_skills =
-      PluginInventory.skills().skills
+      socket.assigns.plugin_slash_skills
       |> Enum.map(fn skill ->
         ref = PluginSkills.reference(skill)
 

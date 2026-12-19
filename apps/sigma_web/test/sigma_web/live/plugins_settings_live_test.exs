@@ -345,7 +345,9 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
     # Changing the filter clears previous selection, resets pageIndex to 0, and updates rowCount.
     grid_query(view, "marketplace-plugins", %{
-      "filters" => [%{"columnId" => "marketplace", "operator" => "contains", "value" => "team-two"}],
+      "filters" => [
+        %{"columnId" => "marketplace", "operator" => "contains", "value" => "team-two"}
+      ],
       "pageIndex" => 1
     })
 
@@ -598,7 +600,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert {:error, :invalid_credential} =
              ConfigManager.set_plugin_marketplace_credential(expected_url, "missing-cred")
 
-    assert :ok = ConfigManager.set_plugin_marketplace_credential(expected_url <> ".git", bp_key_id)
+    assert :ok =
+             ConfigManager.set_plugin_marketplace_credential(expected_url <> ".git", bp_key_id)
 
     assert [%{"registryUrl" => ^expected_url, "credentialId" => ^bp_key_id, "enabled" => true}] =
              ConfigManager.list_plugin_marketplaces()
@@ -649,7 +652,11 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
     # Without credential, the built-in marketplace fails with HTTP 401
     assert html =~ "HTTP 401"
-    assert [%{"url" => ^builtin_url, "origin" => "Built-in", "credential" => "None"} = builtin_row] =
+
+    assert [
+             %{"url" => ^builtin_url, "origin" => "Built-in", "credential" => "None"} =
+               builtin_row
+           ] =
              grid_rows(view, "plugin-marketplaces-grid")
 
     # Open credential modal on built-in marketplace
@@ -899,7 +906,12 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     configure!(c)
 
     assert {:ok, _} =
-             PluginInstallations.set_enabled(c.base_url, "plugin-example", "release-example", true)
+             PluginInstallations.set_enabled(
+               c.base_url,
+               "plugin-example",
+               "release-example",
+               true
+             )
 
     {:ok, skills, _} = live(c.conn, "/settings/skills")
     render_async(skills, 5_000)
@@ -1069,6 +1081,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     encoded_repo = Base.url_encode64(workdir, padding: false)
 
     {:ok, project_skills_view, _} = live(c.conn, "/repository/#{encoded_repo}/skills?tab=global")
+    render_async(project_skills_view, 5_000)
 
     assert [
              %{
@@ -1104,7 +1117,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
            )
 
     # 4. Settings -> Hooks
-    {:ok, hooks_view, hooks_html} = live(c.conn, "/settings/hooks")
+    {:ok, hooks_view, _hooks_html} = live(c.conn, "/settings/hooks")
+    hooks_html = render_async(hooks_view, 5_000)
     assert hooks_html =~ "1 from plugin"
     assert has_element?(hooks_view, ~s([data-hook-plugin="atlas-tools"]))
     assert has_element?(hooks_view, ~s([data-hook-command="${PLUGIN_ROOT}/bin/check.sh"]))
@@ -1121,7 +1135,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     render_async(mcp_after, 5_000)
     assert [%{"name" => "user_local"}] = grid_rows(mcp_after, "mcp-servers-table")
 
-    {:ok, hooks_after, hooks_after_html} = live(c.conn, "/settings/hooks")
+    {:ok, hooks_after, _hooks_after_html} = live(c.conn, "/settings/hooks")
+    hooks_after_html = render_async(hooks_after, 5_000)
     refute hooks_after_html =~ "1 from plugin"
     refute has_element?(hooks_after, ~s([data-hook-plugin="atlas-tools"]))
   end
@@ -1156,7 +1171,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
         "arguments" => %{
           "tool_type" => "plugin",
           "action_type" => "install",
-          "tool_id" => PluginResources.encode_tool_id(secondary, "plugin-example", "release-example"),
+          "tool_id" =>
+            PluginResources.encode_tool_id(secondary, "plugin-example", "release-example"),
           "suggest_reason" => "Secondary pinned request"
         },
         "invocation" => %{"invocation_id" => "sec-1"},
@@ -1171,7 +1187,8 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
         "arguments" => %{
           "tool_type" => "plugin",
           "action_type" => "install",
-          "tool_id" => PluginResources.encode_tool_id(removed, "plugin-example", "release-example"),
+          "tool_id" =>
+            PluginResources.encode_tool_id(removed, "plugin-example", "release-example"),
           "suggest_reason" => "Removed marketplace request"
         },
         "invocation" => %{"invocation_id" => "rem-1"},
@@ -1206,7 +1223,14 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     view |> element(sec_btn) |> render_click()
     settle_async(view)
     assert has_element?(view, "#plugin-installation-result", secondary)
-    assert [%{"registry_url" => ^secondary, "release_id" => "release-example", "status" => "installed"}] =
+
+    assert [
+             %{
+               "registry_url" => ^secondary,
+               "release_id" => "release-example",
+               "status" => "installed"
+             }
+           ] =
              installations(c)
   end
 

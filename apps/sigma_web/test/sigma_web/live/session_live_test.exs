@@ -281,6 +281,10 @@ defmodule Sigma.Web.SessionLiveTest do
     agent_dir =
       Path.join(System.tmp_dir!(), "sigma-session-live-#{System.unique_integer([:positive])}")
 
+    File.mkdir_p!(agent_dir)
+    {agent_dir, 0} = System.cmd("/bin/pwd", ["-P"], cd: agent_dir)
+    agent_dir = String.trim(agent_dir)
+
     Application.put_env(:sigma_session, :agent_dir, agent_dir)
 
     on_exit(fn ->
@@ -5498,6 +5502,7 @@ defmodule Sigma.Web.SessionLiveTest do
         memory_mode: "inherit",
         model_options: [],
         model_unavailable: false,
+        plugin_slash_skills: [],
         native_plan: nil,
         branch_summaries: [],
         pending_mcp_elicitations: [],
