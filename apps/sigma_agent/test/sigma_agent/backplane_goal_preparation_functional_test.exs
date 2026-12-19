@@ -43,6 +43,7 @@ defmodule Sigma.Agent.BackplaneGoalPreparationFunctionalTest do
                cwd: dir,
                transcript_path: path,
                native_tools: true,
+               native_plugins: nil,
                native_memory_root: Path.join(dir, "memories"),
                provider: Provider,
                model: %{

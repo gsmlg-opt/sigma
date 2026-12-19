@@ -246,6 +246,35 @@ defmodule Sigma.Agent.BackplaneDeferredDiscoveryTest do
     finish!(provider)
   end
 
+  # PCRE2 cannot compile JSON Schema `\u` escapes such as `[^\\s\\u0085]`.
+  # That MCP tool must be quarantined, not fail the whole turn.
+  test "an invalid schema regex quarantines only that MCP tool", c do
+    invalid =
+      put_in(
+        definition("save_file_version"),
+        ["inputSchema", "properties", "key", "pattern"],
+        "[^\\s\\u0085]"
+      )
+
+    File.write!(c.inventory, Formata.JSON.encode!([definition("fetch_item"), invalid]))
+    agent = session!(c, native_plugins: nil)
+    prompt!(agent)
+    {provider, initial} = provider!()
+    assert "tool_search" in names(initial)
+
+    {provider, found} =
+      call!(agent, provider, "tool_search", %{"query" => "encrypted credential"})
+
+    matches = Enum.map(result(agent)["tools"], & &1["name"])
+    assert @tool in matches
+    refute "mcp__vault__save_file_version" in matches
+    refute "mcp__vault__save_file_version" in names(found)
+
+    {provider, _} = call!(agent, provider, @tool, %{"key" => "still-works"})
+    assert inspect(last_result(agent).content) =~ "vault:still-works"
+    finish!(provider)
+  end
+
   test "inventories larger than fifty remain searchable without exposing the full catalog", c do
     definitions = [
       definition("fetch_item")

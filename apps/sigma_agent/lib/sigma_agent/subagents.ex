@@ -31,12 +31,14 @@ defmodule Sigma.Agent.Subagents do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
   def prepare_root(host, context), do: GenServer.call(host, {:prepare_root, context}, :infinity)
   def snapshot(host), do: GenServer.call(host, :snapshot, :infinity)
+
   def bound_plugin_count(host) do
     case GenServer.call(host, :plugin_binding) do
       {resources, binding} -> CodexResources.bound_plugin_count(resources, binding)
       nil -> nil
     end
   end
+
   def archive_sources(host), do: GenServer.call(host, :archive_sources, :infinity)
 
   def message_board_context(host, agent_name, operation),
@@ -206,7 +208,7 @@ defmodule Sigma.Agent.Subagents do
     binding =
       if is_map(state.root_binding) and is_pid(state.codex_resources) and
            not state.execution_closed,
-        do: {state.codex_resources, state.root_binding}
+         do: {state.codex_resources, state.root_binding}
 
     {:reply, binding, state}
   end
@@ -728,7 +730,11 @@ defmodule Sigma.Agent.Subagents do
                   generation_closed:
                     state.generation_closed or
                       (kind == :close and match?({:ok, %{status: :confirmed}}, result)),
-                  error: if(state.error == :cleanup_unconfirmed, do: nil, else: state.error)
+                  error:
+                    if(state.error in [:cleanup_unconfirmed, :control_failed],
+                      do: nil,
+                      else: state.error
+                    )
               },
               else: mark_unknown(%{state | error: :cleanup_unconfirmed}, "cleanup_unconfirmed")
 

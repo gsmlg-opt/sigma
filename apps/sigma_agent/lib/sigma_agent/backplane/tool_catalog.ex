@@ -37,8 +37,9 @@ defmodule Sigma.Agent.Backplane.ToolCatalog do
   end
 
   # Deferred candidates follow the eager catalog's `:quarantine` admission: a tool
-  # whose schema Runtime cannot validate (e.g. a draft-07 `$schema`) is left out
-  # of discovery instead of failing the turn. Every other contract error is fatal.
+  # whose schema Runtime cannot validate (unsupported dialect, invalid regex, or
+  # any other schema compile failure) is left out of discovery instead of failing
+  # the turn. Every other contract error is fatal.
   def deferred_candidates(tools, execute) do
     Enum.reduce_while(tools, {:ok, []}, fn tool, {:ok, acc} ->
       attrs =
@@ -59,15 +60,15 @@ defmodule Sigma.Agent.Backplane.ToolCatalog do
 
   defp quarantine_schema(%{name: name, schema: schema}) do
     case InputSchema.validate_schema(schema) do
-      {:error, %Error{class: :unsupported_capability} = error} ->
+      :ok ->
+        :ok
+
+      {:error, %Error{} = error} ->
         Logger.warning(
           "MCP tool #{name} is unavailable: #{error.message} #{inspect(error.details)}"
         )
 
         :quarantined
-
-      _ ->
-        :ok
     end
   end
 

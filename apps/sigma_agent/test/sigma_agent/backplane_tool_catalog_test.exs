@@ -258,4 +258,37 @@ defmodule Sigma.Agent.BackplaneToolCatalogTest do
     assert {:error, %{class: :forbidden}} =
              ToolCatalog.admit([ReadTool], %{authority | grants: []}, fn _ -> :unused end)
   end
+
+  # Formata/PCRE2 rejects JSON Schema `\u` escapes. One such MCP tool must not
+  # fail deferred discovery for the rest of the catalog.
+  test "deferred candidates quarantine MCP tools whose schemas Runtime cannot compile" do
+    valid = %Sigma.Coding.MCP.Tool{
+      name: "mcp__vault__fetch_item",
+      description: "Read an encrypted credential",
+      schema: %{"type" => "object", "properties" => %{"key" => %{"type" => "string"}}},
+      server_id: "vault",
+      server_tool_name: "fetch_item"
+    }
+
+    invalid = %{
+      valid
+      | name: "mcp__figma__save_file_version",
+        description: "Save a Figma file version",
+        server_id: "figma",
+        server_tool_name: "save_file_version",
+        schema: %{
+          "type" => "object",
+          "properties" => %{
+            "title" => %{"type" => "string", "pattern" => "[^\\s\\u0085]"}
+          }
+        }
+    }
+
+    assert {:ok, candidates} =
+             ToolCatalog.deferred_candidates([valid, invalid], fn _ ->
+               flunk("preparation cannot dispatch")
+             end)
+
+    assert Enum.map(candidates, & &1.tool_name) == ["mcp__vault__fetch_item"]
+  end
 end

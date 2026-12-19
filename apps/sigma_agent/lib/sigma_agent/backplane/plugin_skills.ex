@@ -12,20 +12,23 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
   def load(installations) when is_list(installations) do
     Enum.reduce_while(installations, {:ok, %{entries: %{}, diagnostics: []}}, fn record,
                                                                                  {:ok, acc} ->
-      with :ok <- verify(record),
-           {:ok, package} <- PluginProtocol.load_directory(record["root"]) do
-        plugin_name = package.manifest["name"] || record["plugin_id"]
-        {entries, diagnostics} = entries(record, package.skills, plugin_name)
+      case load_verified(record) do
+        {:ok, package} ->
+          plugin_name = package.manifest["name"] || record["plugin_id"]
+          {entries, diagnostics} = entries(record, package.skills, plugin_name)
 
-        {:cont,
-         {:ok,
-          %{
-            entries: Map.merge(acc.entries, entries),
-            diagnostics: acc.diagnostics ++ package.diagnostics ++ diagnostics
-          }}}
-      else
-        {:error, %Error{}} = error -> {:halt, error}
-        {:error, cause} -> {:halt, failure("installed plugin skills could not be loaded", cause)}
+          {:cont,
+           {:ok,
+            %{
+              entries: Map.merge(acc.entries, entries),
+              diagnostics: acc.diagnostics ++ package.diagnostics ++ diagnostics
+            }}}
+
+        {:error, %Error{}} = error ->
+          {:halt, error}
+
+        {:error, cause} ->
+          {:halt, failure("installed plugin skills could not be loaded", cause)}
       end
     end)
   end
@@ -45,6 +48,24 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
   end
 
   def verify(_), do: failure("installed plugin skill receipt is invalid", nil)
+
+  # Bind has a 5s caller timeout. Verify and skill discovery share one Archive
+  # snapshot so a large installed tree is not walked twice on every binding.
+  defp load_verified(%{"status" => "installed", "root" => root, "content_digest" => digest})
+       when is_binary(root) and is_binary(digest) do
+    with {:ok, snapshot} <- Archive.read_directory_with_metadata(root),
+         {:ok, bytes} <- Archive.pack(snapshot.files, modes: snapshot.modes) do
+      if Archive.digest(bytes) == digest do
+        PluginProtocol.load(snapshot.files)
+      else
+        failure("installed plugin content changed", :installed_content_changed)
+      end
+    else
+      {:error, cause} -> failure("installed plugin content could not be read", cause)
+    end
+  end
+
+  defp load_verified(_), do: failure("installed plugin skill receipt is invalid", nil)
 
   def reference(%{source: :plugin, source_id: source_id, source_key: source_key}),
     do: "plugin:" <> source_id <> "/" <> source_key

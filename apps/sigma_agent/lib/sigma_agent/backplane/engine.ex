@@ -638,11 +638,27 @@ defmodule Sigma.Agent.Backplane.Engine do
     do: {:ok, %{contracts: [], binding: nil, native_context: nil}}
 
   defp prepare_collaboration(state, authority) do
-    Sigma.Agent.Subagents.prepare_root(state.subagents, %{
-      authority: authority,
-      config: Sigma.Agent.Subagents.configuration(state),
-      store: state.backplane_store
-    })
+    case Sigma.Agent.Subagents.prepare_root(state.subagents, %{
+           authority: authority,
+           config: Sigma.Agent.Subagents.configuration(state),
+           store: state.backplane_store
+         }) do
+      {:ok, collaboration} ->
+        {:ok, collaboration}
+
+      {:error, error} ->
+        # Bind can reserve a real Session and register a host binding before
+        # the caller times out. Close through the owning host so a later
+        # prompt is not rejected for a missing runtime record.
+        case Sigma.Agent.Subagents.close(state.subagents) do
+          {:ok, %{status: :confirmed}} ->
+            {:error, error}
+
+          {:error, cleanup_error} ->
+            Sigma.Agent.__backplane_emit__(state, {:turn_error, normalize_error(error)})
+            {:error, cleanup_error}
+        end
+    end
   end
 
   defp catalog(state, turn_id, tools, authority, contracts, profiles) do

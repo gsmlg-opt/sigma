@@ -70,16 +70,19 @@ defmodule Sigma.Agent.Backplane.RootRetirement do
           {:cont, {:ok, required? or not settled?(snapshot)}}
 
         {:error, %Error{class: :not_found}} = error ->
-          # Goal preparation can close its reserved native binding before the
-          # durable run index or Conversation exists. An indexed missing run
-          # remains an error; only the exact unstarted, closed binding may pass.
+          # Goal or collaboration preparation can reserve a native binding
+          # before the durable run index or Conversation exists. An indexed
+          # missing run remains an error. An unstarted closed binding may
+          # pass; an unstarted unconfirmed binding requires actual close.
           native = {binding.native_owner_id, binding.native_session_incarnation}
 
           with {:ok, indexed} <-
                  GoalRuns.list(state.goal_integration.root, state.goal_integration.thread_id),
-               false <- Enum.any?(indexed, &(&1.run_id == binding.run_id)),
-               %{status: :confirmed} <- host.native[native] do
-            {:cont, {:ok, required?}}
+               false <- Enum.any?(indexed, &(&1.run_id == binding.run_id)) do
+            case host.native[native] do
+              %{status: :confirmed} -> {:cont, {:ok, required?}}
+              _ -> {:cont, {:ok, true}}
+            end
           else
             {:error, _} = cause -> {:halt, cause}
             _ -> {:halt, error}
