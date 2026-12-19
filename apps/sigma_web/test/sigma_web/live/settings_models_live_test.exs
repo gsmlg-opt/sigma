@@ -80,7 +80,10 @@ defmodule Sigma.Web.SettingsModelsLiveTest do
         send(owner, :discovery_requested)
 
         {:ok,
-         %{status: 200, body: %{"data" => [%{"id" => "alpha"}, %{"id" => "beta"}, %{"id" => "gamma"}]}}}
+         %{
+           status: 200,
+           body: %{"data" => [%{"id" => "alpha"}, %{"id" => "beta"}, %{"id" => "gamma"}]}
+         }}
       end
     )
 
@@ -122,6 +125,118 @@ defmodule Sigma.Web.SettingsModelsLiveTest do
     assert html =~ "authentication"
     refute html =~ "secret-token"
     assert [%{model_id: "kept"}] = Models.list()
+  end
+
+  test "Backplane catalog offers one bulk import and retains existing configuration", %{
+    conn: conn,
+    provider_id: pid
+  } do
+    {:ok, _} = ConfigManager.update_provider(pid, %{"kind" => "backplane"})
+
+    {:ok, _} =
+      Models.add(pid, [
+        %{"id" => "known", "name" => "My name", "defaultContextLimit" => 6000}
+      ])
+
+    {:ok, _} = Models.set_default(pid, "known")
+    owner = self()
+
+    Application.put_env(:sigma_web, :model_discovery_options,
+      transport: fn request ->
+        send(owner, {:catalog_requested, request.url})
+
+        {:ok,
+         %{
+           status: 200,
+           body: %{
+             "models" => [
+               %{"slug" => "known", "display_name" => "Remote name", "context_window" => 100_000},
+               %{
+                 "slug" => "provider/alpha",
+                 "display_name" => "Alpha",
+                 "context_window" => 128_000,
+                 "max_output_tokens" => 8192,
+                 "input_modalities" => ["text", "image"],
+                 "supports_reasoning" => false,
+                 "base_instructions" => "Do not import this instruction"
+               },
+               %{"slug" => "provider/beta", "display_name" => "Beta"}
+             ]
+           }
+         }}
+      end
+    )
+
+    {:ok, view, _} = live(conn, "/settings/models")
+    view |> form("#models-provider-filter", %{"provider_id" => pid}) |> render_change()
+    refute_received {:catalog_requested, _}
+    view |> element("#models-discover") |> render_click()
+    render_async(view)
+    assert_received {:catalog_requested, "https://example.test/v1/model-catalog/sigma"}
+    assert has_element?(view, "#models-add-selected", "Add selected (2)")
+    assert has_element?(view, "#candidate-known[disabled]")
+    assert length(Models.list()) == 1
+
+    view |> element("#models-clear-selection") |> render_click()
+    assert has_element?(view, "#models-add-selected[disabled]", "Add selected (0)")
+    view |> form("#model-candidate-search", %{"query" => "Alpha"}) |> render_change()
+    view |> element("#models-select-all-new") |> render_click()
+    assert has_element?(view, "#models-add-selected", "Add selected (2)")
+    view |> element("#models-add-selected") |> render_click()
+
+    rows = Map.new(Models.list(), &{&1.model_id, &1})
+    assert Map.keys(rows) |> Enum.sort() == ["known", "provider/alpha", "provider/beta"]
+    assert rows["known"].name == "My name"
+    assert rows["known"].default_context_limit == 6000
+
+    assert rows["provider/alpha"].metadata == %{
+             "id" => "provider/alpha",
+             "name" => "Alpha",
+             "contextWindow" => 128_000,
+             "maxTokens" => 8192,
+             "input" => ["text", "image"],
+             "reasoning" => false,
+             "defaultContextLimit" => nil
+           }
+
+    assert {:ok, %{"model" => "provider/alpha"}} = Models.resolve(pid, "provider/alpha")
+
+    assert ConfigManager.get_config()["default_model_id"] == "known"
+    assert ConfigManager.get_config()["active_provider_id"] == pid
+    refute_received {:catalog_requested, _}
+
+    view |> element("#models-discover") |> render_click()
+    render_async(view)
+    assert has_element?(view, "#models-add-selected[disabled]", "Add selected (0)")
+  end
+
+  test "empty and malformed Backplane catalogs preserve configured models and default", %{
+    conn: conn,
+    provider_id: pid
+  } do
+    {:ok, _} = ConfigManager.update_provider(pid, %{"kind" => "backplane"})
+
+    {:ok, _} =
+      Models.add(pid, [%{"id" => "kept", "name" => "Local", "reasoningEfforts" => ["low"]}])
+
+    {:ok, _} = Models.set_default(pid, "kept")
+
+    for {body, message} <- [
+          {%{"models" => []}, "No models discovered"},
+          {%{"data" => []}, "Model discovery is unavailable"}
+        ] do
+      Application.put_env(:sigma_web, :model_discovery_options,
+        transport: fn _request -> {:ok, %{status: 200, body: body}} end
+      )
+
+      {:ok, view, _} = live(conn, "/settings/models")
+      view |> form("#models-provider-filter", %{"provider_id" => pid}) |> render_change()
+      view |> element("#models-discover") |> render_click()
+      assert render_async(view) =~ message
+      assert [%{model_id: "kept", name: "Local", metadata: metadata}] = Models.list()
+      assert metadata["reasoningEfforts"] == ["low"]
+      assert ConfigManager.get_config()["default_model_id"] == "kept"
+    end
   end
 
   test "connection changes discard an in-flight discovery result", %{conn: conn, provider_id: pid} do

@@ -93,6 +93,25 @@ Provider settings are managed in the UI under `/settings/providers` and are save
 - `hooks.json`
 - `AGENTS.md`
 
+To import Backplane's Sigma model selection, save a provider with connection kind
+**Backplane** and its LLM Base URL, then open `/settings/models`, select that
+provider and click **Discover candidates**. Sigma requests
+`<LLM Base URL>/model-catalog/sigma` when the base ends in `/v1`. Anthropic
+connections include `protocol=anthropic_messages`. This dedicated endpoint uses
+the Codex `ModelsResponse` format with a `models` array. Sigma uses each `slug`
+as the invocation ID and imports its display name, context window, input modalities
+and supported reasoning efforts. Explicit output limits and reasoning support
+are retained when present. New candidates are selected
+for a single **Add selected** action, with **Select all new** and **Clear selection**
+controls available. Imports preserve existing model settings and the global
+default. A model's context window and its default session context budget remain
+separate settings.
+
+Providers using a named Backplane endpoint such as `/endpoints/team/v1` discover
+its restricted `/models` list. Custom providers keep their own model discovery
+with the existing `data` response format.
+An empty or unavailable Sigma catalog leaves configured models intact.
+
 Sigma intentionally uses an allow-all permission policy by default. Missing or
 legacy settings resolve to:
 

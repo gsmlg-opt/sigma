@@ -80,6 +80,10 @@ defmodule Sigma.Web.ModelsSettingsComponent do
           </form>
           <p :if={@candidates == []}>No models discovered. You can add a model manually.</p>
           <p :if={@candidates != [] and @visible_candidates == []}>No candidates match your search.</p>
+          <div :if={@candidates != []} class="flex flex-wrap gap-2">
+            <.dm_btn id="models-select-all-new" type="button" phx-click="select_all_candidates" phx-target={@myself} variant="outline" size="sm">Select all new</.dm_btn>
+            <.dm_btn id="models-clear-selection" type="button" phx-click="clear_candidate_selection" phx-target={@myself} variant="ghost" size="sm" disabled={MapSet.size(@selected) == 0}>Clear selection</.dm_btn>
+          </div>
           <div :for={candidate <- @visible_candidates} class="flex items-center gap-3 rounded-lg border border-outline-variant p-3">
             <.dm_checkbox id={candidate_id(candidate["id"])} name="candidate" value={candidate["id"]} checked={MapSet.member?(@selected, candidate["id"])} disabled={configured?(@rows, @provider_id, candidate["id"])} phx-click="toggle_candidate" phx-value-id={candidate["id"]} phx-target={@myself} label={candidate["name"] || candidate["id"]} />
             <code class="text-xs break-all">{candidate["id"]}</code>
@@ -204,6 +208,14 @@ defmodule Sigma.Web.ModelsSettingsComponent do
   def handle_event("search_candidates", %{"query" => query}, socket),
     do: {:noreply, assign(socket, :query, query)}
 
+  def handle_event("select_all_candidates", _, socket),
+    do:
+      {:noreply,
+       assign(socket, :selected, new_candidate_ids(socket, socket.assigns.candidates || []))}
+
+  def handle_event("clear_candidate_selection", _, socket),
+    do: {:noreply, assign(socket, :selected, MapSet.new())}
+
   def handle_event("toggle_candidate", %{"id" => id}, socket) do
     selected = socket.assigns.selected
 
@@ -249,7 +261,15 @@ defmodule Sigma.Web.ModelsSettingsComponent do
     if current_request?(socket) do
       case result do
         {:ok, candidates} ->
-          {:noreply, assign(socket, discovery: :ready, candidates: candidates)}
+          socket = refresh(socket)
+
+          selected =
+            if socket.assigns.providers[socket.assigns.provider_id]["kind"] == "backplane",
+              do: new_candidate_ids(socket, candidates),
+              else: MapSet.new()
+
+          {:noreply,
+           assign(socket, discovery: :ready, candidates: candidates, selected: selected)}
 
         {:error, code} ->
           {:noreply, assign(socket, discovery: :error, error: discovery_error(code))}
@@ -337,6 +357,12 @@ defmodule Sigma.Web.ModelsSettingsComponent do
 
   defp configured?(rows, pid, mid),
     do: Enum.any?(rows, &(&1.provider_id == pid and &1.model_id == mid))
+
+  defp new_candidate_ids(socket, candidates) do
+    candidates
+    |> Enum.reject(&configured?(socket.assigns.rows, socket.assigns.provider_id, &1["id"]))
+    |> MapSet.new(& &1["id"])
+  end
 
   defp provider_options(providers),
     do:
