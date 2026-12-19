@@ -1,9 +1,68 @@
 defmodule Sigma.Agent.MemoryCitationsTest do
   use ExUnit.Case, async: true
 
-  alias Sigma.Agent.{MemoryCitations, Message}
+  alias Sigma.Agent.{ContextBuilder, MemoryCitations, Message}
 
   @origin %{message_id: "lookup", tool_call_id: "call-1"}
+
+  test "the provider's shared example resolves after substituting an observed record ID" do
+    record = %{
+      "id" => "record-1",
+      "content" => "Build path",
+      "provenance" => %{"agent" => "codex"}
+    }
+
+    observed = MemoryCitations.sources("memory::get", %{"record" => record}, @origin)
+
+    for names <- [~w(memory::get), ~w(memories::read memory::get)] do
+      prompt = memory_prompt(names)
+      assert prompt =~ "memory::get"
+      assert String.contains?(prompt, "MEMORY.md:8-10|note=[") == "memories::read" in names
+      example = citation_example(prompt)
+      assert example =~ "memory:RECORD_ID|note=["
+      assert %{citations: [], unresolved_count: 1} = MemoryCitations.project(example, observed)
+
+      answer = "Answer\n\n" <> String.replace(example, "RECORD_ID", record["id"])
+
+      assert %{
+               text: "Answer",
+               citations: [%{recordId: "record-1", agent: "codex"}],
+               unresolved_count: 0
+             } =
+               MemoryCitations.project(answer, observed)
+
+      assert %{citations: [], unresolved_count: 1} = MemoryCitations.project(answer, [])
+    end
+  end
+
+  test "local-only prompts show a local example and turns without lookups omit references" do
+    prompt = memory_prompt(["memories::read"])
+    refute prompt =~ "memory::get"
+    refute prompt =~ "RECORD_ID"
+    example = citation_example(prompt)
+    assert example =~ "MEMORY.md:8-10|note=["
+
+    observed =
+      MemoryCitations.sources(
+        "memories::read",
+        %{path: "MEMORY.md", start_line_number: 8, content: "one\ntwo\nthree\n"},
+        @origin
+      )
+
+    assert %{
+             citations: [%{path: "MEMORY.md", startLine: 8, endLine: 10}],
+             unresolved_count: 0
+           } = MemoryCitations.project(example, observed)
+
+    refute memory_prompt([]) =~ "<oai-mem-citation>"
+  end
+
+  test "a known shared ID still requires the memory prefix and bracketed note" do
+    record = %{id: "record-1", content: "Build path", provenance: %{agent: "codex"}}
+    observed = MemoryCitations.sources("memory::get", %{record: record}, @origin)
+    malformed = citation("record-1|note=[source]\nmemory:record-1|note=source")
+    assert %{citations: [], unresolved_count: 2} = MemoryCitations.project(malformed, observed)
+  end
 
   test "local references resolve only within line ranges returned by read and search" do
     read = %{
@@ -211,6 +270,15 @@ defmodule Sigma.Agent.MemoryCitationsTest do
     }
 
     assert MemoryCitations.project_message(answer, [call, result, answer]).citations == []
+  end
+
+  defp memory_prompt(names) do
+    ContextBuilder.build(system: "Custom", tools: Enum.map(names, &%{name: &1})).system_prompt
+  end
+
+  defp citation_example(prompt) do
+    assert [[example]] = Regex.scan(~r/^<oai-mem-citation>\n.*?^<\/oai-mem-citation>$/ms, prompt)
+    example
   end
 
   defp citation(entries),

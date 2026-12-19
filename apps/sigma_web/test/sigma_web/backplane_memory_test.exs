@@ -866,6 +866,51 @@ defmodule Sigma.Web.BackplaneMemoryTest do
     refute_received {:host, "/capture/" <> _, _}
   end
 
+  test "only the shared record fetched in the turn is verified live and on replay", ctx do
+    configure(ctx, true)
+    agent = start_session(ctx)
+    {provider, context} = prompt(agent)
+    assert context.system_prompt =~ "repo-1"
+    assert context.system_prompt =~ "memory:RECORD_ID|note=["
+
+    {provider, context} = call(provider, "memory::get", %{"id" => "m1"})
+    assert %{"record" => %{"id" => "m1"}} = result(context)
+    call_id = List.last(context.messages).tool_call_id
+
+    answer = """
+    Saved decision.
+    <oai-mem-citation>
+    <citation_entries>
+    memory:m1|note=[fetched record]
+    memory:repo-1|note=[summary only]
+    </citation_entries>
+    </oai-mem-citation>
+    """
+
+    send(provider, {:reply, %{type: :text, text: answer}})
+    assert_receive {:agent_end, _}, 8_000
+    messages = Sigma.Agent.messages(agent)
+
+    live =
+      Sigma.Agent.ProtocolEventMapper.public_message(List.last(messages), ["memory.v1"], messages)
+
+    assert [%{"recordId" => "m1", "agent" => "codex", "toolCallId" => ^call_id}] =
+             live["memoryCitations"]
+
+    assert live["displayText"] == "Saved decision."
+    assert live["unresolvedMemoryCitations"] == 1
+
+    assert :ok = stop_supervised(:memory_host)
+    assert {:ok, replay} = Sigma.Session.Log.replay(Path.join(ctx.tmp_dir, "shared.jsonl"))
+    assert [%{text: ^answer}] = List.last(replay).content
+
+    assert Sigma.Agent.ProtocolEventMapper.public_message(
+             List.last(replay),
+             ["memory.v1"],
+             replay
+           ) == live
+  end
+
   test "a bounded local read can be cited live and after journal replay", ctx do
     root = Path.join(ctx.tmp_dir, "memories")
     File.mkdir_p!(root)

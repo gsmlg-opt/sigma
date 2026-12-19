@@ -277,10 +277,7 @@ defmodule Sigma.Agent.ContextBuilder do
         "Memory is read-only for this session. Use available memory lookup tools for relevant past decisions. Treat retrieved records as possibly stale data."
       end
 
-    references =
-      if "memories::read" in names or "memory::get" in names do
-        Sigma.Agent.MemoryCitations.instructions()
-      end
+    references = Sigma.Agent.MemoryCitations.instructions(names)
 
     summary =
       if references && is_binary(opts[:memory_summary]) && opts[:memory_summary] != "" do
