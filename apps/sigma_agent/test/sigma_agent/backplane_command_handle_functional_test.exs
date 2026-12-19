@@ -393,18 +393,31 @@ defmodule Sigma.Agent.BackplaneCommandHandleFunctionalTest do
     refute started.is_error
     assert %{"status" => "running", "session_id" => handle} = value!(started)
 
+    finish_command!(provider, handle, "finished\n", "", 5)
+  end
+
+  defp finish_command!(provider, handle, chars, output, attempts) do
     provider =
       call!(provider, "write_stdin", %{
         "session_id" => handle,
-        "chars" => "finished\n",
+        "chars" => chars,
         "yield_time_ms" => 1_000
       })
 
-    completed = result!(provider, "write_stdin")
-    refute completed.is_error
-    assert %{"exit_code" => 0, "output" => output} = value!(completed)
-    assert output =~ "finished"
-    {provider, handle}
+    result = result!(provider, "write_stdin")
+    refute result.is_error
+    value = value!(result)
+    assert %{"command_id" => ^handle, "output" => chunk} = value
+
+    case value do
+      %{"status" => "running", "session_id" => ^handle} when attempts > 1 ->
+        finish_command!(provider, handle, "", output <> chunk, attempts - 1)
+
+      _ ->
+        assert %{"status" => "completed", "exit_code" => 0} = value
+        assert output <> chunk == "finished"
+        {provider, handle}
+    end
   end
 
   test "pre-dispatch empty cmd returns ordinary error in root and child turns while dispatched invocations stay unrefusable (backplane#182)",
