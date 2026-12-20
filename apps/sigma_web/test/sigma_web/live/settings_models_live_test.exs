@@ -2,6 +2,7 @@ defmodule Sigma.Web.SettingsModelsLiveTest do
   use Sigma.Web.ConnCase, async: false
   import Phoenix.LiveViewTest
   alias Sigma.Session.{ConfigManager, Models}
+  alias Sigma.Web.ProtocolSessionOptions
 
   @moduletag :tmp_dir
   setup %{tmp_dir: tmp_dir} do
@@ -208,6 +209,62 @@ defmodule Sigma.Web.SettingsModelsLiveTest do
     view |> element("#models-discover") |> render_click()
     render_async(view)
     assert has_element?(view, "#models-add-selected[disabled]", "Add selected (0)")
+  end
+
+  test "new sessions use the same Backplane API prefix as the imported catalog", %{
+    conn: conn,
+    provider_id: pid,
+    tmp_dir: dir
+  } do
+    origin = "https://example.test/gateway"
+    owner = self()
+
+    for {api, suffix, provider, base, query} <- [
+          {"openai", "", Sigma.Ai.Providers.OpenAIResponses, origin <> "/v1", ""},
+          {"anthropic", "/v1/", Sigma.Ai.Providers.Anthropic, origin,
+           "?protocol=anthropic_messages"}
+        ] do
+      {:ok, _} =
+        ConfigManager.update_provider(pid, %{
+          "kind" => "backplane",
+          "api_type" => api,
+          "base_url" => origin <> suffix
+        })
+
+      model = "provider/" <> api
+      catalog = origin <> "/v1/model-catalog/sigma" <> query
+
+      Application.put_env(:sigma_web, :model_discovery_options,
+        transport: fn request ->
+          send(owner, {:catalog_requested, request.url})
+          body = %{"models" => [%{"slug" => model, "context_window" => 128_000}]}
+          {:ok, %{status: 200, body: body}}
+        end
+      )
+
+      {:ok, view, _} = live(conn, "/settings/models")
+      view |> form("#models-provider-filter", %{"provider_id" => pid}) |> render_change()
+      view |> element("#models-discover") |> render_click()
+      render_async(view)
+      assert_received {:catalog_requested, ^catalog}
+      view |> element("#models-add-selected") |> render_click()
+
+      assert {:ok, session} =
+               ProtocolSessionOptions.prepare_create(%{
+                 "providerId" => pid,
+                 "modelId" => model,
+                 "metadata" => %{"context_limit" => 32_000, "mcp_server_ids" => []}
+               })
+
+      snapshot = %{provider_id: pid, model_id: model, cwd: dir, mcp_server_ids: []}
+      opts = ProtocolSessionOptions.resolve(snapshot, dir, dir, "new", session["metadata"])
+      assert opts[:provider] == provider
+      assert opts[:options][:base_url] == base
+      assert opts[:model].id == model
+      assert opts[:model]["contextWindow"] == 128_000
+      assert opts[:context_limit] == 32_000
+      assert ConfigManager.get_provider_config(pid)["base_url"] == origin <> suffix
+    end
   end
 
   test "empty and malformed Backplane catalogs preserve configured models and default", %{

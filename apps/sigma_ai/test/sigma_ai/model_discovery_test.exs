@@ -1,7 +1,7 @@
 defmodule Sigma.Ai.ModelDiscoveryTest do
   use ExUnit.Case, async: true
 
-  alias Sigma.Ai.ModelDiscovery
+  alias Sigma.Ai.{ModelDiscovery, ProviderEndpoint}
 
   # Hermetic Sigma.Ai.HTTP transport: receives the normalized request.
   defp request_options(adapter), do: [transport: adapter]
@@ -157,7 +157,7 @@ defmodule Sigma.Ai.ModelDiscoveryTest do
   end
 
   test "named Backplane endpoints continue using their restricted model listing" do
-    for api <- ["openai", "anthropic"],
+    for api <- ["openai", "openai-responses", "anthropic"],
         prefix <- ["", "/gateway"],
         version <- ["", "/v1/"] do
       config = %{
@@ -172,6 +172,12 @@ defmodule Sigma.Ai.ModelDiscoveryTest do
       end
 
       assert {:ok, []} = ModelDiscovery.discover(config, request_options(adapter))
+      expected = "https://models.example#{prefix}/endpoints/named"
+      base = ProviderEndpoint.invocation_base(config)
+      assert base == if(api == "anthropic", do: expected, else: expected <> "/v1")
+
+      assert ProviderEndpoint.invocation_base(%{config | "kind" => "custom"}) ==
+               config["base_url"]
     end
   end
 

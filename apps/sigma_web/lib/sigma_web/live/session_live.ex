@@ -7130,28 +7130,10 @@ defmodule Sigma.Web.SessionLive do
          "No model configured for provider #{config["name"]}. Go to Settings to configure one."}
 
       true ->
-        {:ok, {provider_mod, config["model"], config["id"], provider_options(config)}}
+        options = Sigma.Web.ProtocolSessionOptions.provider_options(config)
+        {:ok, {provider_mod, config["model"], config["id"], options}}
     end
   end
-
-  defp provider_options(config) do
-    api_type = config["api_type"] || "anthropic"
-
-    [
-      provider_name: config["name"],
-      api_key: config["resolved_key"] || "",
-      base_url: config["base_url"] || "",
-      auth_type: config["auth_type"] || default_auth_type(api_type),
-      auth_header_name: config["auth_header_name"] || "",
-      hosted_web_search: Sigma.Agent.Backplane.HostedTools.from_config(config)
-    ]
-  end
-
-  defp default_auth_type(api_type)
-       when api_type in ["openai", "openai-responses"],
-       do: "bearer"
-
-  defp default_auth_type(_api_type), do: "x-api-key"
 
   defp session_menu_button_id(session_id) do
     "session-menu-btn-#{session_dom_token(session_id)}"

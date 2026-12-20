@@ -142,13 +142,13 @@ defmodule Sigma.Web.ProtocolSessionOptions do
     end
   end
 
-  defp provider_options(config) do
+  def provider_options(config) do
     api_type = config["api_type"] || "anthropic"
 
     [
       provider_name: config["name"],
       api_key: config["resolved_key"] || "",
-      base_url: config["base_url"] || "",
+      base_url: Sigma.Ai.ProviderEndpoint.invocation_base(config),
       auth_type: config["auth_type"] || default_auth_type(api_type),
       auth_header_name: config["auth_header_name"] || "",
       hosted_web_search: Sigma.Agent.Backplane.HostedTools.from_config(config)

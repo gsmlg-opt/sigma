@@ -1,7 +1,7 @@
 defmodule Sigma.Ai.ModelDiscovery do
   @moduledoc "Discovers model descriptors from a saved provider connection."
 
-  alias Sigma.Ai.ProviderAuth
+  alias Sigma.Ai.{ProviderAuth, ProviderEndpoint}
 
   @max_pages 20
   @openai_apis ["openai", "openai-responses"]
@@ -30,40 +30,22 @@ defmodule Sigma.Ai.ModelDiscovery do
     end
   end
 
-  defp models_url(%{"base_url" => value} = config, api) when is_binary(value) do
-    uri = URI.parse(String.trim(value))
-
-    if uri.scheme in ["http", "https"] and is_binary(uri.host) and uri.host != "" and
-         is_nil(uri.userinfo) and is_nil(uri.query) and is_nil(uri.fragment) do
-      path = String.trim_trailing(uri.path || "", "/")
-
-      if config["kind"] == "backplane" do
-        base = if String.ends_with?(path, "/v1"), do: path, else: path <> "/v1"
-
-        if named_endpoint?(base) do
-          {:ok, {URI.to_string(%{uri | path: base <> "/models"}), :ordinary}}
-        else
-          query = if api == "anthropic", do: "protocol=anthropic_messages"
-
-          {:ok,
-           {URI.to_string(%{uri | path: base <> "/model-catalog/sigma", query: query}), :codex}}
-        end
+  defp models_url(config, api) do
+    with {:ok, uri} <- ProviderEndpoint.parse(config) do
+      if config["kind"] == "backplane" and not named_endpoint?(uri.path) do
+        query = if api == "anthropic", do: "protocol=anthropic_messages"
+        url = URI.to_string(%{uri | path: uri.path <> "/model-catalog/sigma", query: query})
+        {:ok, {url, :codex}}
       else
         suffix =
-          if api == "anthropic" and not String.ends_with?(path, "/v1"),
+          if api == "anthropic" and not String.ends_with?(uri.path, "/v1"),
             do: "/v1/models",
             else: "/models"
 
-        {:ok, {URI.to_string(%{uri | path: path <> suffix}), :ordinary}}
+        {:ok, {URI.to_string(%{uri | path: uri.path <> suffix}), :ordinary}}
       end
-    else
-      {:error, :invalid_url}
     end
-  rescue
-    ArgumentError -> {:error, :invalid_url}
   end
-
-  defp models_url(_, _), do: {:error, :invalid_url}
 
   defp named_endpoint?(path), do: Regex.match?(~r{(?:^|/)endpoints/[^/]+/v1$}, path)
 

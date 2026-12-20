@@ -95,9 +95,11 @@ Provider settings are managed in the UI under `/settings/providers` and are save
 
 To import Backplane's Sigma model selection, save a provider with connection kind
 **Backplane** and its LLM Base URL, then open `/settings/models`, select that
-provider and click **Discover candidates**. Sigma requests
-`<LLM Base URL>/model-catalog/sigma` when the base ends in `/v1`. Anthropic
-connections include `protocol=anthropic_messages`. This dedicated endpoint uses
+provider and click **Discover candidates**. The Backplane base may include or
+omit the final `/v1`. Sigma preserves any gateway prefix and uses one `/v1` for
+discovery and model requests (`/v1/responses` or `/v1/messages`). Discovery uses
+`/v1/model-catalog/sigma` and adds `protocol=anthropic_messages` for Anthropic.
+This dedicated endpoint uses
 the Codex `ModelsResponse` format with a `models` array. Sigma uses each `slug`
 as the invocation ID and imports its display name, context window, input modalities
 and supported reasoning efforts. Explicit output limits and reasoning support
