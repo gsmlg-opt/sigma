@@ -70,16 +70,23 @@ defmodule Sigma.Agent.BackplaneCollaborationBindFunctionalTest do
     writer = Runtime.lookup(dir, "source", :writer)
     host = Runtime.lookup(dir, "source", :subagents)
 
+    # Stop the first generation before its bind task starts. Once the task
+    # exits, cleanup must wait for the real, still-reserved Session.
+    assert :ok = :sys.install(host, {:bind_probe, &observe_bind/3, {:prepare, self()}})
+
     assert {:accepted, %{turn_id: failed_turn}} =
              Sigma.Agent.prompt(handle.agent, "Fail bind once")
 
-    # CodexResources starts during prepare_root. Suspend SkillResources as
-    # soon as that host exists so bind exceeds its 5s caller timeout after
-    # the native Session is reserved.
-    {skills, reserved_session} = capture_and_suspend_skills!(host)
-    await_reserved!(reserved_session)
-    await_bind_timeout!(host)
-    assert :ok = :sys.resume(skills)
+    assert_receive {:skills_suspended, skills, reserved_session}, 5_000
+
+    try do
+      assert_receive {:bind_timeout, ^reserved_session}, 8_000
+      assert %{phase: :reserved} = Session.status(reserved_session)
+      assert {:ok, %{available: false}} = Subagents.snapshot(host)
+      refute_receive {:collaboration_bind_provider, _, _}, 0
+    after
+      :ok = :sys.resume(skills)
+    end
 
     assert_receive {:turn_error, error}, 60_000
     refute_receive {:collaboration_bind_provider, _, _}, 0
@@ -114,93 +121,38 @@ defmodule Sigma.Agent.BackplaneCollaborationBindFunctionalTest do
     assert {:ok, _} = Writer.flush(writer)
     assert {:ok, snapshot} = Log.snapshot(path)
 
-    assert Enum.any?(snapshot.messages, fn message ->
+    assert Enum.count(snapshot.messages, fn message ->
              message.role == :assistant and
                Enum.any?(message.content, &(&1[:text] == "Bind recovered"))
-           end)
+           end) == 1
 
     refute_receive {:turn_error, _}, 0
     refute_receive {:collaboration_bind_provider, _, _}, 0
   end
 
-  defp capture_and_suspend_skills!(host) do
-    await!(
-      fn ->
-        Enum.find_value(Process.list(), fn pid ->
-          if owned_codex_resources?(pid, host) do
-            case bind_owners(pid) do
-              {skills, session} ->
-                assert :ok = :sys.suspend(skills)
-                {skills, session}
-
-              nil ->
-                nil
-            end
-          end
-        end)
-      end,
-      5_000
-    )
+  defp observe_bind(
+         {:prepare, test},
+         {:in, {ref, {:ok, %{codex_resources: resources, session: session}}}},
+         _host
+       )
+       when is_reference(ref) do
+    %{skill_resources: skills} = :sys.get_state(resources)
+    :ok = :sys.suspend(skills)
+    send(test, {:skills_suspended, skills, session})
+    {:binding, test, resources, session}
   end
 
-  defp owned_codex_resources?(pid, host) do
-    with {:dictionary, dict} <- Process.info(pid, :dictionary),
-         {Sigma.Agent.Backplane.CodexResources, :init, 1} <- dict[:"$initial_call"],
-         {:monitors, monitors} <- Process.info(pid, :monitors) do
-      {:process, host} in monitors
-    else
-      _ -> false
-    end
+  defp observe_bind(
+         {:binding, test, resources, session},
+         {:in,
+          {:DOWN, _, :process, _, {:timeout, {GenServer, :call, [resources, {:bind, _, _}, _]}}}},
+         _host
+       ) do
+    send(test, {:bind_timeout, session})
+    :done
   end
 
-  defp bind_owners(pid) do
-    try do
-      state = :sys.get_state(pid, 20)
-
-      if is_map(state) and is_pid(state[:skill_resources]) and is_pid(state[:session]) do
-        {state.skill_resources, state.session}
-      end
-    catch
-      :exit, _ -> nil
-    end
-  end
-
-  defp await_reserved!(session) do
-    await!(
-      fn ->
-        Process.alive?(session) and Session.status(session).phase in [:reserved, :active]
-      end,
-      2_000
-    )
-  end
-
-  defp await_bind_timeout!(host) do
-    await!(
-      fn ->
-        match?({:ok, %{available: false}}, Subagents.snapshot(host))
-      end,
-      8_000
-    )
-  end
-
-  defp await!(fun, remaining)
-
-  defp await!(_fun, 0), do: flunk("timed out waiting for collaboration bind owners")
-
-  defp await!(fun, remaining) do
-    case fun.() do
-      nil ->
-        Process.sleep(1)
-        await!(fun, remaining - 1)
-
-      false ->
-        Process.sleep(1)
-        await!(fun, remaining - 1)
-
-      result ->
-        result
-    end
-  end
+  defp observe_bind(state, _event, _host), do: state
 
   defp error_message(%{message: message}) when is_binary(message), do: message
   defp error_message(error), do: inspect(error)
