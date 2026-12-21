@@ -39,6 +39,7 @@ defmodule Sigma.Agent.ProtocolMemoryCitationsTest do
              projected["memoryCitations"]
 
     assert projected["unresolvedMemoryCitations"] == 0
+    assert projected["unresolvedMemoryCitationReasons"] == %{}
     assert projected["content"] == ProtocolEventMapper.public_message(answer)["content"]
 
     {history, false} =
@@ -50,6 +51,26 @@ defmodule Sigma.Agent.ProtocolMemoryCitationsTest do
 
     {legacy, false} = ProtocolEventMapper.history(messages, limit: 20)
     refute Map.has_key?(List.last(legacy), "memoryCitations")
+    refute Map.has_key?(List.last(legacy), "unresolvedMemoryCitationReasons")
+  end
+
+  test "capable history and reconnect explain missing evidence using the same counts" do
+    [call, result, answer] = transcript()
+    answer = %{answer | metadata: %{turn_id: "later"}}
+    messages = [call, result, answer]
+    snapshot = %Sigma.Session.Snapshot{session_id: "history", messages: messages}
+    payload = ProtocolEventMapper.snapshot_payload(snapshot, "history", ["memory.v1"])
+    {[item], true} = ProtocolEventMapper.history(messages, limit: 1, capabilities: ["memory.v1"])
+
+    for entry <- [item, List.last(payload["messages"])] do
+      assert entry["displayText"] == "Saved decision"
+      assert entry["memoryCitations"] == []
+      assert entry["unresolvedMemoryCitations"] == 1
+      assert entry["unresolvedMemoryCitationReasons"] == %{"local_file_not_observed" => 1}
+    end
+
+    legacy = ProtocolEventMapper.snapshot_payload(snapshot, "history", [])
+    refute Map.has_key?(List.last(legacy["messages"]), "unresolvedMemoryCitationReasons")
   end
 
   test "live capable completion reads the selected transcript only for citation markup" do
@@ -76,7 +97,9 @@ defmodule Sigma.Agent.ProtocolMemoryCitationsTest do
     assert_receive {:sigma_protocol, ^legacy, legacy_event}
     assert capable_event.payload["message"]["displayText"] == "Saved decision"
     assert [%{"path" => "MEMORY.md"}] = capable_event.payload["message"]["memoryCitations"]
+    assert capable_event.payload["message"]["unresolvedMemoryCitationReasons"] == %{}
     refute Map.has_key?(legacy_event.payload["message"], "memoryCitations")
+    refute Map.has_key?(legacy_event.payload["message"], "unresolvedMemoryCitationReasons")
     refute_receive :memory_transcript_read
 
     plain = %{answer | id: "ordinary", content: [%{type: :text, text: "Ordinary answer"}]}

@@ -352,7 +352,8 @@ defmodule Sigma.Agent.ProtocolEventMapper do
       Map.merge(projected, %{
         "displayText" => bounded_text(memory.text),
         "memoryCitations" => public_value(memory.citations),
-        "unresolvedMemoryCitations" => memory.unresolved_count
+        "unresolvedMemoryCitations" => memory.unresolved_count,
+        "unresolvedMemoryCitationReasons" => memory.unresolved_reasons
       })
     else
       projected

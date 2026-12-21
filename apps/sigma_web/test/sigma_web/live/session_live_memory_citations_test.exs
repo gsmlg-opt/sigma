@@ -70,6 +70,7 @@ defmodule Sigma.Web.SessionLiveMemoryCitationsTest do
     assert anchor == MemoryCitations.anchor(%{message_id: "lookup", tool_call_id: "search"})
     assert tool.memoryAnchor == anchor
     assert metadata.unresolvedMemoryCitations == 1
+    assert metadata.unresolvedMemoryCitationReasons == %{"shared_record_not_observed" => 1}
     assert tool.result == raw
     assert tool.output =~ "Synced"
 
@@ -79,6 +80,39 @@ defmodule Sigma.Web.SessionLiveMemoryCitationsTest do
              snapshot(view, sid).messages
 
     assert answer.content == [%{type: :text, text: citation}]
+  end
+
+  test "grouped replies sum reasons without surfacing unverified source labels", ctx do
+    {view, sid} = open_session(ctx)
+
+    messages =
+      for {id, entry} <- [{"first", "invented.md:2|note=[unknown]"}, {"last", "malformed"}] do
+        text = """
+        #{id}
+        <oai-mem-citation>
+        <citation_entries>
+        memory:unseen|note=[guess]
+        #{entry}
+        </citation_entries>
+        </oai-mem-citation>
+        """
+
+        assistant(id, [%{type: :text, text: text}])
+      end
+
+    Enum.each(messages, &send(view.pid, {:message_end, &1}))
+    assert [%{metadata: metadata, content: "first\n\nlast"}] = snapshot(view, sid).messages
+    assert metadata.memoryCitations == []
+    assert metadata.unresolvedMemoryCitations == 4
+
+    assert metadata.unresolvedMemoryCitationReasons == %{
+             "shared_record_not_observed" => 2,
+             "local_file_not_observed" => 1,
+             "invalid_format" => 1
+           }
+
+    send(view.pid, {:retry_committed, "reload", messages})
+    assert [%{metadata: ^metadata}] = snapshot(view, sid).messages
   end
 
   test "separate sync labels retain raw results", ctx do

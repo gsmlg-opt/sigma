@@ -61,7 +61,62 @@ defmodule Sigma.Agent.MemoryCitationsTest do
     record = %{id: "record-1", content: "Build path", provenance: %{agent: "codex"}}
     observed = MemoryCitations.sources("memory::get", %{record: record}, @origin)
     malformed = citation("record-1|note=[source]\nmemory:record-1|note=source")
-    assert %{citations: [], unresolved_count: 2} = MemoryCitations.project(malformed, observed)
+
+    assert %{citations: [], unresolved_count: 2, unresolved_reasons: reasons} =
+             MemoryCitations.project(malformed, observed)
+
+    assert reasons == %{"missing_memory_prefix" => 1, "invalid_note" => 1}
+
+    assert MemoryCitations.project(malformed, []).unresolved_reasons ==
+             %{"invalid_format" => 1, "invalid_note" => 1}
+
+    bare = "Answer\n<memory:record-1|note=[source]>"
+    assert MemoryCitations.project(bare, observed) == MemoryCitations.plain(bare)
+  end
+
+  test "a single lookup must cover the entire requested range" do
+    observed =
+      for start <- [1, 3],
+          source <-
+            MemoryCitations.sources(
+              "memories::read",
+              %{path: "a.md", start_line_number: start, content: "one\ntwo"},
+              @origin
+            ),
+          do: source
+
+    projection =
+      MemoryCitations.project(
+        citation("""
+        a.md:2-3|note=[split across reads]
+        a.md:4-2|note=[reversed]
+        a.md:0-2|note=[zero]
+        other.md:1|note=[unseen]
+        a.md:3-4|note=[observed]
+        """),
+        observed
+      )
+
+    assert [%{label: "a.md:3-4"}] = projection.citations
+    assert projection.unresolved_count == 4
+
+    assert projection.unresolved_reasons == %{
+             "lines_not_observed" => 1,
+             "invalid_line_range" => 2,
+             "local_file_not_observed" => 1
+           }
+  end
+
+  test "entries over the limit are counted once even if they would be valid" do
+    record = %{id: "known", content: "Build", provenance: %{agent: "codex"}}
+    observed = MemoryCitations.sources("memory::get", %{record: record}, @origin)
+    valid = "memory:known|note=[build]"
+    entries = List.duplicate(valid, 31) ++ ["invalid", valid, "memory:missing|note=[extra]"]
+    projection = MemoryCitations.project(citation(Enum.join(entries, "\n")), observed)
+
+    assert [%{recordId: "known"}] = projection.citations
+    assert projection.unresolved_count == 3
+    assert projection.unresolved_reasons == %{"invalid_format" => 1, "entry_limit" => 2}
   end
 
   test "local references resolve only within line ranges returned by read and search" do
@@ -92,6 +147,7 @@ defmodule Sigma.Agent.MemoryCitationsTest do
 
     assert projection.text == "Answer"
     assert projection.unresolved_count == 0
+    assert projection.unresolved_reasons == %{}
 
     assert Enum.map(projection.citations, &{&1.path, &1.startLine, &1.endLine}) == [
              {"MEMORY.md", 8, 9},
@@ -108,6 +164,7 @@ defmodule Sigma.Agent.MemoryCitationsTest do
 
     assert unresolved.citations == []
     assert unresolved.unresolved_count == 2
+    assert unresolved.unresolved_reasons == %{"lines_not_observed" => 2}
   end
 
   test "shared references retain the actual record identity and provenance" do
@@ -164,22 +221,30 @@ defmodule Sigma.Agent.MemoryCitationsTest do
 
     assert MemoryCitations.sources("memory::get", "not-json", @origin) == []
 
-    assert %{text: "Answer", citations: [], unresolved_count: 3} =
+    assert %{text: "Answer", citations: [], unresolved_count: 3, unresolved_reasons: reasons} =
              MemoryCitations.project(
                citation("memory:unobserved|note=[missing]\na.md:0-1|note=[missing]\ninvalid"),
                []
              )
+
+    assert reasons == %{
+             "shared_record_not_observed" => 1,
+             "invalid_line_range" => 1,
+             "invalid_format" => 1
+           }
   end
 
   test "incomplete streamed blocks remain text and ordinary answer whitespace is retained" do
     text = "Answer\n<oai-mem-citation>\n<citation_entries>"
-    assert MemoryCitations.project(text, []).text == text
+    assert MemoryCitations.project(text, []) == MemoryCitations.plain(text)
     assert MemoryCitations.project("Answer\n\n", []).text == "Answer\n\n"
     example = citation("memory:example|note=[example]") <> "\nThis demonstrates the syntax."
     assert MemoryCitations.project(example, []).text == example
 
-    assert MemoryCitations.project("<oai-mem-citation>empty</oai-mem-citation>", []).unresolved_count ==
-             1
+    for block <- ["empty", "<citation_entries>  </citation_entries>"] do
+      assert %{unresolved_count: 1, unresolved_reasons: %{"missing_entries" => 1}} =
+               MemoryCitations.project("<oai-mem-citation>#{block}</oai-mem-citation>", [])
+    end
   end
 
   test "the full transcript projection ignores duplicate settlements and other turns" do
@@ -242,7 +307,11 @@ defmodule Sigma.Agent.MemoryCitationsTest do
 
     later = %{answer | id: "later", metadata: %{turn_id: "next"}}
 
-    assert %{citations: [], unresolved_count: 2} =
+    assert %{
+             citations: [],
+             unresolved_count: 2,
+             unresolved_reasons: %{"local_file_not_observed" => 2}
+           } =
              MemoryCitations.project_message(later, messages ++ [later])
 
     assert result.content == Enum.at(messages, 1).content
@@ -269,7 +338,8 @@ defmodule Sigma.Agent.MemoryCitationsTest do
       content: citation("MEMORY.md:1|note=[failed]")
     }
 
-    assert MemoryCitations.project_message(answer, [call, result, answer]).citations == []
+    assert %{citations: [], unresolved_reasons: %{"local_file_not_observed" => 1}} =
+             MemoryCitations.project_message(answer, [call, result, answer])
   end
 
   defp memory_prompt(names) do

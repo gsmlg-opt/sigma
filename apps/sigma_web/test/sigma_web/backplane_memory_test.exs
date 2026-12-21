@@ -899,6 +899,7 @@ defmodule Sigma.Web.BackplaneMemoryTest do
 
     assert live["displayText"] == "Saved decision."
     assert live["unresolvedMemoryCitations"] == 1
+    assert live["unresolvedMemoryCitationReasons"] == %{"shared_record_not_observed" => 1}
 
     assert :ok = stop_supervised(:memory_host)
     assert {:ok, replay} = Sigma.Session.Log.replay(Path.join(ctx.tmp_dir, "shared.jsonl"))
@@ -949,6 +950,7 @@ defmodule Sigma.Web.BackplaneMemoryTest do
     assert [%{"path" => "MEMORY.md", "startLine" => 2, "endLine" => 2}] = citations
     assert message["displayText"] == "Based on the saved note."
     assert message["unresolvedMemoryCitations"] == 1
+    assert message["unresolvedMemoryCitationReasons"] == %{"lines_not_observed" => 1}
     assert :ok = Sigma.Agent.ProtocolSubscription.detach(subscription, self())
 
     assert {:ok, messages} = Sigma.Session.Log.replay(Path.join(ctx.tmp_dir, "shared.jsonl"))
@@ -959,6 +961,7 @@ defmodule Sigma.Web.BackplaneMemoryTest do
 
     assert replay["memoryCitations"] == citations
     assert replay["unresolvedMemoryCitations"] == 1
+    assert replay["unresolvedMemoryCitationReasons"] == message["unresolvedMemoryCitationReasons"]
     assert [%{text: ^answer}] = List.last(messages).content
   end
 

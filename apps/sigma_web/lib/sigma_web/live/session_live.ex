@@ -1893,6 +1893,11 @@ defmodule Sigma.Web.SessionLive do
 
     last_payload = List.last(payloads)
 
+    reasons =
+      Enum.reduce(payloads, %{}, fn item, counts ->
+        Map.merge(counts, item.metadata.unresolvedMemoryCitationReasons, fn _, a, b -> a + b end)
+      end)
+
     %{
       List.first(payloads)
       | id: first.id,
@@ -1912,8 +1917,8 @@ defmodule Sigma.Web.SessionLive do
             sources: payloads |> Enum.flat_map(& &1.metadata.sources) |> Enum.uniq(),
             memoryCitations:
               payloads |> Enum.flat_map(& &1.metadata.memoryCitations) |> Enum.uniq(),
-            unresolvedMemoryCitations:
-              Enum.reduce(payloads, 0, &(&1.metadata.unresolvedMemoryCitations + &2)),
+            unresolvedMemoryCitations: Enum.sum(Map.values(reasons)),
+            unresolvedMemoryCitationReasons: reasons,
             footerHtml:
               footer |> Enum.map(&Phoenix.HTML.Safe.to_iodata/1) |> IO.iodata_to_binary()
         }
@@ -1958,7 +1963,7 @@ defmodule Sigma.Web.SessionLive do
       if message.role == :assistant and String.contains?(original_content, "<oai-mem-citation>") do
         MemoryCitations.project(original_content, memory_sources(socket, message))
       else
-        %{text: original_content, citations: [], unresolved_count: 0}
+        MemoryCitations.plain(original_content)
       end
 
     blocks =
@@ -2033,6 +2038,7 @@ defmodule Sigma.Web.SessionLive do
         sources: Sigma.Web.HostedCitations.sources(message),
         memoryCitations: memory_projection.citations,
         unresolvedMemoryCitations: memory_projection.unresolved_count,
+        unresolvedMemoryCitationReasons: memory_projection.unresolved_reasons,
         footerHtml: footer |> Enum.map(&Phoenix.HTML.Safe.to_iodata/1) |> IO.iodata_to_binary()
       }
     }

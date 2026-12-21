@@ -93,10 +93,24 @@ The lookup uses the repository name and sends no prompt text.
 
 **Memory sources** below an answer links to the tool results that support the
 citations. A local reference must match a file and lines returned by
-`memories::read` or `memories::search`. A shared reference must match an
-observed record ID. Unverified references are counted separately. Reloading
-uses the saved results from the same turn, so it works offline and never
-executes another lookup. The original answer stays in the journal.
+`memories::read` or `memories::search`. A shared reference must match the
+exact ID returned by `memory::get`, `memory::search` or `memory::recent` in
+the same turn. The repository summary alone cannot verify a reference.
+
+For a complete trailing citation block, Sigma shows the reason and count for
+any references it cannot verify. Incomplete blocks remain in the answer text.
+For example, `memory:RECORD_ID|note=[build procedure]` needs both the prefix
+and the brackets. For `MEMORY.md:8-10|note=[build procedure]`, one lookup must
+cover lines 8 through 10. Sigma checks up to 32 entries per block. Only
+verified references get links. Reloading uses the saved results, so it works
+offline and never executes another lookup. The original answer stays in the
+journal.
+
+When a model returns a tool group such as `memory` instead of a declared
+function such as `memory::get`, inspect the tool result before relying on the
+answer. An unsuccessful call supplies no evidence. Anthropic tool names are
+mapped by Backplane's request-specific codec. The proposal for shorter,
+readable aliases is tracked in [Backplane #220](https://github.com/gsmlg-opt/backplane/issues/220).
 
 The local `memories::*` tools require an explicit user request to add a note.
 Settings shows a local summary preview of up to 32,000 UTF-8 bytes.

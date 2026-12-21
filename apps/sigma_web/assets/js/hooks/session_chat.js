@@ -401,8 +401,21 @@ function revealMemorySource(event, anchor) {
   target.querySelector("summary")?.focus({ preventScroll: true })
 }
 
-function MemorySources({ citations, unresolved }) {
+const memoryReferenceReasons = {
+  missing_entries: "The citation block has no readable entries.",
+  invalid_format: "Use memory:ID or path:line-range followed by |note=[…].",
+  missing_memory_prefix: "The record ID needs the memory: prefix.",
+  invalid_note: "The note needs square brackets, as in |note=[…].",
+  shared_record_not_observed: "No successful lookup returned this record in this turn.",
+  local_file_not_observed: "No successful lookup returned this file in this turn.",
+  invalid_line_range: "Line numbers must start at 1 or higher and run in ascending order.",
+  lines_not_observed: "The cited lines extend beyond the range returned by a single lookup.",
+  entry_limit: "Only the first 32 references in each answer are checked."
+}
+
+function MemorySources({ citations, unresolved, reasons }) {
   if (!citations?.length && !unresolved) return null
+  const explanations = Object.entries(memoryReferenceReasons).filter(([code]) => reasons?.[code] > 0)
   return h("nav", { "aria-label": "Memory sources", className: "mt-2 text-sm" },
     citations?.length > 0 && h("span", null, "Memory sources"),
     citations?.length > 0 && h("ol", { className: "list-inside list-decimal" },
@@ -418,8 +431,11 @@ function MemorySources({ citations, unresolved }) {
           }, source.label) : h("span", null, source.label),
           provenance && h("span", { className: "text-on-surface-variant" }, ` · ${provenance}`))
       })),
-    unresolved > 0 && h("p", { role: "status", className: "text-on-surface-variant" },
-      `${unresolved} memory reference${unresolved === 1 ? " could" : "s could"} not be verified from this conversation.`))
+    unresolved > 0 && h("div", { role: "status", className: "text-on-surface-variant" },
+      h("p", null, `${unresolved} memory reference${unresolved === 1 ? " could" : "s could"} not be verified from this conversation.`),
+      explanations.length > 0 && h("ul", { className: "list-inside list-disc" },
+        ...explanations.map(([code, description]) => h("li", { key: code },
+          description, unresolved > 1 && ` (${reasons[code]})`)))))
 }
 
 const actionIcons = {
@@ -512,7 +528,10 @@ function Message(props) {
     answer.length > 0 && h(Chat.Content, { streaming: message.status === "streaming" }, ...answer.map(renderBlock)),
     images.length > 0 && h("div", null, ...images),
     h(Sources, { sources: metadata.sources }),
-    h(MemorySources, { citations: metadata.memoryCitations, unresolved: metadata.unresolvedMemoryCitations }),
+    h(MemorySources, {
+      citations: metadata.memoryCitations, unresolved: metadata.unresolvedMemoryCitations,
+      reasons: metadata.unresolvedMemoryCitationReasons
+    }),
     ...footer)
 }
 

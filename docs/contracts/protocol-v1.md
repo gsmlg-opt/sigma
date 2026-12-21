@@ -123,17 +123,35 @@ Reads report `gateway`, `offline` or `failed`. Writes report `pending`, `synced`
 operations. The command never polls the gateway. A `distillation` value of
 `managed_by_backplane` gives no indication of extraction progress.
 
-Clients requesting `memory.v1` also receive `displayText`, `memoryCitations` and
-`unresolvedMemoryCitations` for assistant replies containing memory citation
-markup, in completed messages, snapshots and requested history. The display text
-omits a complete citation block. References resolve only against successful
-memory results observed in the selected transcript and matching turn. Citation
+Clients requesting `memory.v1` also receive `displayText`, `memoryCitations`,
+`unresolvedMemoryCitations` and `unresolvedMemoryCitationReasons` for assistant
+replies containing memory citation markup in completed messages, snapshots and
+requested history. The display text omits a complete trailing citation block.
+References resolve only against successful memory results observed in the
+selected transcript and matching turn. Citation
 entries retain the actual tool-call source, local path and line range or shared
 record identity and provenance. Raw message `content` and history `text` retain
 the original saved response. Clients without the capability retain their
 existing message projection. Live resolution reads the current transcript only
 when a completed assistant reply contains citation markup. It performs no tool
 calls or writes.
+
+`unresolvedMemoryCitationReasons` maps reason codes to positive counts. Their
+sum equals `unresolvedMemoryCitations`. An empty object means zero unresolved
+references. Older servers may supply only the total. Each unresolved entry
+contributes once and the counts contain no unverified labels, notes or links.
+
+| Code | Meaning |
+| --- | --- |
+| `missing_entries` | A complete trailing block has no readable entries. It counts as one unresolved reference. |
+| `invalid_format` | The entry does not follow the local or shared reference format. |
+| `missing_memory_prefix` | A bare ID matches an observed shared record but lacks the required `memory:` prefix. |
+| `invalid_note` | The note after `\|note=` lacks its enclosing square brackets. |
+| `shared_record_not_observed` | No successful lookup in this turn supplied that record with provenance. |
+| `local_file_not_observed` | No successful lookup in this turn supplied a usable range for that exact path. |
+| `invalid_line_range` | Line numbers must be positive and the end must be at or after the start. |
+| `lines_not_observed` | The file was observed but no single returned range covers all cited lines. |
+| `entry_limit` | The entry is beyond the first 32 in the block and was not checked. |
 
 ### Questions and durable async interactions
 

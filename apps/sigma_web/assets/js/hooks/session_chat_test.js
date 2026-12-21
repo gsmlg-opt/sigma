@@ -41,6 +41,27 @@ test("memory citations link to the saved tool result and show its provenance", a
   expect(markup).toContain("1 memory reference could not be verified from this conversation.")
 })
 
+test("unverified memory entries show counted explanations without source links", () => {
+  const message = {
+    id: "reply", role: "assistant", content: "Recalled procedure.",
+    metadata: {
+      timestamp: 1000,
+      memoryCitations: [],
+      unresolvedMemoryCitations: 4,
+      unresolvedMemoryCitationReasons: {
+        shared_record_not_observed: 2, invalid_note: 1, missing_memory_prefix: 1
+      }
+    }
+  }
+  const markup = renderToStaticMarkup(createElement(SigmaReactChat.renderMessage, { message, admission: {} }))
+  expect(markup).toContain("4 memory references could not be verified")
+  expect(markup).toContain("No successful lookup returned this record in this turn. (2)")
+  expect(markup).toContain("The note needs square brackets, as in |note=[…]. (1)")
+  expect(markup).toContain("The record ID needs the memory: prefix. (1)")
+  expect(markup).not.toContain("shared_record_not_observed")
+  expect(markup).not.toContain('href="#memory-')
+})
+
 test("Stop targets the turn displayed when the composer was rendered", async () => {
   const previous = globalThis.document
   const send = mock(async () => ({}))
