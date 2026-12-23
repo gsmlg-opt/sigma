@@ -260,6 +260,7 @@ mix test apps/sigma_web/test/sigma_web/live/session_live_test.exs
 ```
 
 The web app uses DuskMoon UI. Keep UI work on `duskmoon_phoenix` components and the configured Tailwind/DuskMoon pipeline; do not add DaisyUI or Phoenix `core_components.ex`.
+See [DESIGN.md](DESIGN.md#datagrid-actions) for the icon-only DataGrid Actions column and confirmation behavior.
 
 Architecture contracts, ADRs, feature plans, and archived historical docs live under [docs/](docs/README.md).
 
