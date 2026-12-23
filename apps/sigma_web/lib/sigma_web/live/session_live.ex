@@ -110,7 +110,9 @@ defmodule Sigma.Web.SessionLive do
           log_session_id
         )
       end)
-      |> start_async(:plugin_slash_skills, fn -> PluginInventory.skills().skills end)
+      |> start_async(:plugin_slash_skills, fn ->
+        PluginInventory.skills(workdir).skills |> Enum.filter(& &1.enabled?)
+      end)
 
     {:ok, socket}
   end

@@ -47,7 +47,7 @@ defmodule Sigma.Web.NewSessionLive do
     branches = list_git_branches(workdir)
     worktrees = list_existing_worktrees(workdir)
     mcp_servers = ConfigManager.list_mcp_servers()
-    plugin_mcp_servers = PluginInventory.mcp_servers()
+    plugin_mcp_servers = PluginInventory.mcp_servers(workdir) |> Enum.filter(& &1.enabled?)
     system_config = ConfigManager.get_config()
     active_provider_id = system_config["active_provider_id"]
     model_options = model_options(system_config, active_provider_id)
@@ -338,7 +338,7 @@ defmodule Sigma.Web.NewSessionLive do
                       {mcp_server_summary(plugin_server.server)}
                     </p>
                   </div>
-                  <span class="shrink-0 text-xs text-on-surface-variant">Active from plugin</span>
+                  <span class="shrink-0 text-xs text-on-surface-variant">Enabled</span>
                 </div>
               </div>
             </.dm_card>

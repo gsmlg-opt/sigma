@@ -161,6 +161,33 @@ defmodule Sigma.Session.RepoManager do
 
   def set_disabled_skills(_path, _names), do: {:error, :invalid_names}
 
+  def set_availability(path, skill_names, plugin_keys, value)
+      when value in [true, false, :inherit] do
+    repo = get_repo(path) || %{}
+    overrides = repo["plugin_component_overrides"] || %{}
+
+    components =
+      case value do
+        :inherit -> Map.drop(overrides, plugin_keys)
+        enabled? -> Map.merge(overrides, Map.new(plugin_keys, &{&1, enabled?}))
+      end
+
+    updates =
+      Map.new([{"enabled_skills", true}, {"disabled_skills", false}], fn {field, status} ->
+        names = MapSet.new(repo[field] || [])
+        selected = MapSet.new(skill_names)
+
+        updated =
+          if value == status,
+            do: MapSet.union(names, selected),
+            else: MapSet.difference(names, selected)
+
+        {field, Enum.sort(updated)}
+      end)
+
+    update_repo(path, Map.put(updates, "plugin_component_overrides", components))
+  end
+
   defp write_repos(repos) do
     root = get_repos_root()
     File.mkdir_p!(root)

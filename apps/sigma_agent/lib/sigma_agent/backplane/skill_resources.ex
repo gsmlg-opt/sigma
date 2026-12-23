@@ -30,7 +30,7 @@ defmodule Sigma.Agent.Backplane.SkillResources do
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   def bind(resources, binding, opts \\ []),
-    do: GenServer.call(resources, {:bind, binding, Keyword.get(opts, :plugins, [])}, :infinity)
+    do: GenServer.call(resources, {:bind, binding, opts}, :infinity)
 
   def close(resources), do: GenServer.call(resources, :close, :infinity)
 
@@ -58,10 +58,13 @@ defmodule Sigma.Agent.Backplane.SkillResources do
   end
 
   @impl true
-  def handle_call({:bind, binding, plugins}, _from, state) do
+  def handle_call({:bind, binding, opts}, _from, state) do
     case release(state) do
       {:ok, next} ->
-        case PluginSkills.load(plugins) do
+        case PluginSkills.load(
+               Keyword.get(opts, :plugins, []),
+               Keyword.get(opts, :components, %{})
+             ) do
           {:ok, plugin_skills} ->
             next =
               Map.merge(next, %{

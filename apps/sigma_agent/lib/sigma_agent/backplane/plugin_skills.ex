@@ -5,17 +5,20 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
   alias Backplane.PluginProtocol
   alias Backplane.PluginProtocol.Archive
   alias Backplane.SkillProtocol.Eligibility
+  alias Sigma.Agent.PluginComponents
   alias Sigma.Session.Skills.{Protocol, Skill}
 
   # A resource binding receives installed receipts, never a live registry. Only
   # the public package readers run here; MCP servers and scripts stay inactive.
-  def load(installations) when is_list(installations) do
+  def load(installations, components \\ %{})
+
+  def load(installations, components) when is_list(installations) do
     Enum.reduce_while(installations, {:ok, %{entries: %{}, diagnostics: []}}, fn record,
                                                                                  {:ok, acc} ->
       case load_verified(record) do
         {:ok, package} ->
           plugin_name = package.manifest["name"] || record["plugin_id"]
-          {entries, diagnostics} = entries(record, package.skills, plugin_name)
+          {entries, diagnostics} = entries(record, package.skills, plugin_name, components)
 
           {:cont,
            {:ok,
@@ -33,7 +36,7 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
     end)
   end
 
-  def load(_), do: failure("installed plugin skill receipts must be a list", nil)
+  def load(_, _), do: failure("installed plugin skill receipts must be a list", nil)
 
   def verify(%{"status" => "installed", "root" => root, "content_digest" => digest})
       when is_binary(root) and is_binary(digest) do
@@ -70,7 +73,7 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
   def reference(%{source: :plugin, source_id: source_id, source_key: source_key}),
     do: "plugin:" <> source_id <> "/" <> source_key
 
-  defp entries(record, skills, plugin_name) do
+  defp entries(record, skills, plugin_name, components) do
     source_id =
       Archive.digest(
         Formata.JSON.encode!([
@@ -85,7 +88,10 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
     Enum.reduce(skills, {%{}, []}, fn plugin_skill, {entries, diagnostics} ->
       case apply(Protocol, :parse_document, [plugin_skill.content]) do
         {:ok, document} ->
-          if apply(Eligibility, :evaluate, [document, :automatic, %{enabled: true}]) ==
+          key = PluginComponents.skill_key(record, plugin_skill.name)
+          enabled? = PluginComponents.skill_enabled?(components, key)
+
+          if apply(Eligibility, :evaluate, [document, :automatic, %{enabled: enabled?}]) ==
                {:ok, :eligible} do
             skill =
               struct(Skill,
@@ -96,6 +102,7 @@ defmodule Sigma.Agent.Backplane.PluginSkills do
                 skill_id: source_id <> ":" <> plugin_skill.name,
                 source_id: source_id,
                 source_key: plugin_skill.name,
+                component_key: key,
                 plugin_name: plugin_name,
                 metadata: document.metadata,
                 argument_hint: document.metadata["argument-hint"],

@@ -2,7 +2,7 @@ defmodule Sigma.Session.Skills.Catalog do
   @moduledoc "Source-aware local skill catalog and deterministic resolver."
 
   alias Backplane.SkillProtocol.{Eligibility, Resolver}
-  alias Sigma.Session.{ConfigManager, RepoManager, Skills}
+  alias Sigma.Session.Skills
 
   @type t :: %{
           revision: binary(),
@@ -13,18 +13,9 @@ defmodule Sigma.Session.Skills.Catalog do
 
   @spec build(binary()) :: t()
   def build(workdir) when is_binary(workdir) do
-    global = Skills.discover_dir(Skills.global_skills_dir(), :global)
-    repository = Skills.discover_dir(Skills.repository_skills_dir(workdir), :repository)
-
-    entries =
-      repository.entries
-      |> mark_entries_enabled(RepoManager.disabled_skills(workdir))
-      |> Kernel.++(
-        global.entries
-        |> mark_entries_enabled(
-          ConfigManager.disabled_global_skills() ++ RepoManager.disabled_skills(workdir)
-        )
-      )
+    global = Skills.discover_for_repository(workdir, :global)
+    repository = Skills.discover_for_repository(workdir, :repository)
+    entries = repository.entries ++ global.entries
 
     skills = Enum.map(entries, & &1.skill)
 
@@ -93,14 +84,6 @@ defmodule Sigma.Session.Skills.Catalog do
       |> Enum.map(& &1.descriptor)
 
     Resolver.resolve(descriptors, name)
-  end
-
-  defp mark_entries_enabled(entries, disabled_names) do
-    disabled = MapSet.new(disabled_names)
-
-    Enum.map(entries, fn %{skill: skill} = entry ->
-      %{entry | skill: %{skill | enabled?: not MapSet.member?(disabled, skill.name)}}
-    end)
   end
 
   defp revision(skills, diagnostics) do

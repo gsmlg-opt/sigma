@@ -22,6 +22,8 @@ defmodule Sigma.Session.Skills do
       :source_id,
       :source_key,
       :plugin_name,
+      :component_key,
+      overridden?: false,
       metadata: %{},
       argument_hint: nil,
       disable_model_invocation?: false,
@@ -51,27 +53,32 @@ defmodule Sigma.Session.Skills do
   end
 
   def list_repository(workdir),
-    do:
-      workdir
-      |> repository_skills_dir()
-      |> discover_dir(:repository)
-      |> mark_enabled(MapSet.new(RepoManager.disabled_skills(workdir)))
-      |> public_result()
+    do: workdir |> discover_for_repository(:repository) |> public_result()
 
-  @doc """
-  Global skills with the project-level disabled names for `workdir` applied
-  on top of the global `disabledSkills` setting. A global skill is enabled
-  only when it is enabled globally and not disabled for this project.
-  """
-  def list_global_for_repository(workdir) do
-    disabled = disabled_global_and_project(workdir)
-    global_skills_dir() |> discover_dir(:global) |> mark_enabled(disabled) |> public_result()
-  end
+  def list_global_for_repository(workdir),
+    do: workdir |> discover_for_repository(:global) |> public_result()
 
-  defp disabled_global_and_project(workdir) do
-    ConfigManager.disabled_global_skills()
-    |> Enum.concat(RepoManager.disabled_skills(workdir))
-    |> MapSet.new()
+  @doc false
+  def discover_for_repository(workdir, source) do
+    repo = RepoManager.get_repo(workdir) || %{}
+    disabled = MapSet.new(repo["disabled_skills"] || [])
+    enabled = MapSet.new(repo["enabled_skills"] || [])
+
+    case source do
+      :repository ->
+        repository_skills_dir(workdir) |> discover_dir(:repository) |> mark_enabled(disabled)
+
+      :global ->
+        effective =
+          ConfigManager.disabled_global_skills()
+          |> MapSet.new()
+          |> MapSet.difference(enabled)
+          |> MapSet.union(disabled)
+
+        global_skills_dir()
+        |> discover_dir(:global)
+        |> mark_enabled(effective, MapSet.union(enabled, disabled))
+    end
   end
 
   def list_dir(root_dir, source) do
@@ -200,10 +207,17 @@ defmodule Sigma.Session.Skills do
     %Diagnostic{path: path, message: message}
   end
 
-  defp mark_enabled(result, disabled_names) do
+  defp mark_enabled(result, disabled_names, overrides \\ MapSet.new()) do
     entries =
       Enum.map(result.entries, fn %{skill: skill} = entry ->
-        %{entry | skill: %{skill | enabled?: not MapSet.member?(disabled_names, skill.name)}}
+        %{
+          entry
+          | skill: %{
+              skill
+              | enabled?: not MapSet.member?(disabled_names, skill.name),
+                overridden?: MapSet.member?(overrides, skill.name)
+            }
+        }
       end)
 
     %{

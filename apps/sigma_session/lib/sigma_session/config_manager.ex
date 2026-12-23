@@ -1068,6 +1068,17 @@ defmodule Sigma.Session.ConfigManager do
     get_in(config, ["activation", url, id]) != false and installed?
   end
 
+  def set_plugin_components_enabled([], _enabled?), do: :ok
+
+  def set_plugin_components_enabled(keys, enabled?) when is_list(keys) and is_boolean(enabled?) do
+    transaction(fn ->
+      settings = load_json(@settings_file, %{})
+      config = settings["plugins"] || %{}
+      components = Map.merge(config["components"] || %{}, Map.new(keys, &{&1, enabled?}))
+      save_plugin_config(settings, Map.put(config, "components", components))
+    end)
+  end
+
   def set_plugin_enabled(url, id, enabled?)
       when is_binary(url) and is_binary(id) and is_boolean(enabled?) do
     url = normalize_marketplace_url(url)
@@ -1103,7 +1114,8 @@ defmodule Sigma.Session.ConfigManager do
 
       cond do
         builtin != nil ->
-          overrides = if is_map(old["builtinMarketplaces"]), do: old["builtinMarketplaces"], else: %{}
+          overrides =
+            if is_map(old["builtinMarketplaces"]), do: old["builtinMarketplaces"], else: %{}
 
           updated_override =
             overrides
@@ -1111,7 +1123,13 @@ defmodule Sigma.Session.ConfigManager do
             |> then(&if(is_map(&1), do: &1, else: %{}))
             |> Map.put("enabled", enabled?)
 
-          next = Map.put(old, "builtinMarketplaces", Map.put(overrides, builtin["id"], updated_override))
+          next =
+            Map.put(
+              old,
+              "builtinMarketplaces",
+              Map.put(overrides, builtin["id"], updated_override)
+            )
+
           save_plugin_config(settings, next)
 
         is_binary(old["registryUrl"]) and normalize_marketplace_url(old["registryUrl"]) == url ->
@@ -1168,13 +1186,17 @@ defmodule Sigma.Session.ConfigManager do
 
             next =
               old
-              |> Map.put("builtinMarketplaces", Map.put(overrides, builtin["id"], updated_override))
+              |> Map.put(
+                "builtinMarketplaces",
+                Map.put(overrides, builtin["id"], updated_override)
+              )
               |> update_matching_custom_credential(url, credential_id)
 
             save_plugin_config(settings, next)
 
           is_binary(old["registryUrl"]) and normalize_marketplace_url(old["registryUrl"]) == url ->
-            marketplaces = update_marketplace_credential_in_list(old["marketplaces"], url, credential_id)
+            marketplaces =
+              update_marketplace_credential_in_list(old["marketplaces"], url, credential_id)
 
             next =
               old
@@ -1190,7 +1212,9 @@ defmodule Sigma.Session.ConfigManager do
             _ ->
               false
           end) ->
-            marketplaces = update_marketplace_credential_in_list(old["marketplaces"], url, credential_id)
+            marketplaces =
+              update_marketplace_credential_in_list(old["marketplaces"], url, credential_id)
+
             save_plugin_config(settings, Map.put(old, "marketplaces", marketplaces))
 
           true ->
@@ -1292,7 +1316,8 @@ defmodule Sigma.Session.ConfigManager do
 
   defp update_matching_custom_credential(config, url, credential_id) do
     config =
-      if is_binary(config["registryUrl"]) and normalize_marketplace_url(config["registryUrl"]) == url do
+      if is_binary(config["registryUrl"]) and
+           normalize_marketplace_url(config["registryUrl"]) == url do
         Map.put(config, "credentialId", credential_id)
       else
         config

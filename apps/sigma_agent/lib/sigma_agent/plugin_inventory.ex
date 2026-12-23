@@ -8,6 +8,7 @@ defmodule Sigma.Agent.PluginInventory do
   alias Backplane.PluginProtocol
   alias Backplane.PluginProtocol.Archive
   alias Sigma.Agent.Backplane.{PluginResources, PluginSkills}
+  alias Sigma.Agent.PluginComponents
   alias Sigma.Coding.Hooks.{Catalog, Discovery, Spec}
   alias Sigma.Coding.Hooks.Spec.{Command, McpTool}
   alias Sigma.Session.{ConfigManager, SlashCommands}
@@ -29,7 +30,10 @@ defmodule Sigma.Agent.PluginInventory do
     installations =
       case PluginResources.enabled_installations(config) do
         {:ok, records} ->
-          Enum.map(records, &Map.take(&1, ~w(registry_url plugin_id release_id artifact_digest content_digest)))
+          Enum.map(
+            records,
+            &Map.take(&1, ~w(registry_url plugin_id release_id artifact_digest content_digest))
+          )
 
         {:error, _} ->
           :error
@@ -68,19 +72,19 @@ defmodule Sigma.Agent.PluginInventory do
   end
 
   @doc "Returns all valid skills provided by currently enabled installed plugins."
-  def skills, do: skill_inventory(:all)
+  def skills(workdir \\ nil), do: skill_inventory(:all, workdir)
 
   @doc "Returns diagnostics attributable to enabled installations in the selected marketplace."
   def skill_diagnostics(registry_url) when is_binary(registry_url) do
-    skill_inventory(registry_url).diagnostics |> Enum.filter(&Map.has_key?(&1, :plugin_id))
+    skill_inventory(registry_url, nil).diagnostics |> Enum.filter(&Map.has_key?(&1, :plugin_id))
   end
 
-  defp skill_inventory(scope) do
-    {packages, package_diagnostics} = load_packages(scope)
+  defp skill_inventory(scope, workdir) do
+    {packages, package_diagnostics, preferences} = load_components(scope, workdir)
 
     {skills, skill_diagnostics} =
       Enum.reduce(packages, {[], []}, fn pkg, {acc_skills, acc_diags} ->
-        {parsed, diags} = extract_skills(pkg)
+        {parsed, diags} = extract_skills(pkg, preferences)
 
         owned =
           Enum.map(
@@ -98,15 +102,16 @@ defmodule Sigma.Agent.PluginInventory do
   end
 
   @doc "Prepares an enabled plugin skill for slash-command expansion."
-  def prepare_skill("plugin:" <> _ = reference, arguments, _opts \\ []) do
-    {packages, _diagnostics} = load_packages()
+  def prepare_skill("plugin:" <> _ = reference, arguments, opts \\ []) do
+    {packages, _diagnostics, preferences} = load_components(:all, opts[:cwd])
 
     match =
       Enum.find_value(packages, fn pkg ->
-        {parsed, _diags} = extract_skills(pkg)
+        {parsed, _diags} = extract_skills(pkg, preferences)
 
         Enum.find_value(parsed, fn skill ->
-          if PluginSkills.reference(skill) == reference, do: {skill, pkg.record}
+          if skill.enabled? and PluginSkills.reference(skill) == reference,
+            do: {skill, pkg.record}
         end)
       end)
 
@@ -128,8 +133,11 @@ defmodule Sigma.Agent.PluginInventory do
              ]
            }}
         else
-          {:error, %{message: message}} -> {:error, "Could not prepare skill #{skill.name}: #{message}"}
-          {:error, reason} -> {:error, "Could not prepare skill #{skill.name}: #{reason}"}
+          {:error, %{message: message}} ->
+            {:error, "Could not prepare skill #{skill.name}: #{message}"}
+
+          {:error, reason} ->
+            {:error, "Could not prepare skill #{skill.name}: #{reason}"}
         end
 
       nil ->
@@ -138,14 +146,21 @@ defmodule Sigma.Agent.PluginInventory do
   end
 
   @doc "Returns all portable MCP server definitions declared by enabled installed plugins."
-  def mcp_servers do
-    {packages, _diagnostics} = load_packages()
+  def mcp_servers(workdir \\ nil) do
+    {packages, _diagnostics, preferences} = load_components(:all, workdir)
 
     packages
     |> Enum.flat_map(fn pkg ->
-      Enum.map(pkg.package.mcp_servers || %{}, fn {server_name, server_config} ->
+      servers = pkg.package.mcp_servers || %{}
+      key = PluginComponents.mcp_key(pkg.record)
+
+      Enum.map(servers, fn {server_name, server_config} ->
         %{
           row_id: "plugin:" <> pkg.source_id <> ":" <> server_name,
+          component_key: key,
+          enabled?: PluginComponents.mcp_enabled?(preferences.values, pkg.record),
+          overridden?: Map.has_key?(preferences.overrides, key),
+          server_count: map_size(servers),
           server_name: server_name,
           plugin_id: pkg.record["plugin_id"],
           plugin_name: pkg.plugin_name,
@@ -190,9 +205,15 @@ defmodule Sigma.Agent.PluginInventory do
     end)
   end
 
-  defp load_packages(scope \\ :all) do
+  defp load_components(scope, workdir) do
     config = apply(ConfigManager, :get_plugin_config, []) || %{}
+    {packages, diagnostics} = load_packages(scope, config)
+    {packages, diagnostics, PluginComponents.preferences(config, workdir)}
+  end
 
+  defp load_packages, do: load_packages(:all, apply(ConfigManager, :get_plugin_config, []) || %{})
+
+  defp load_packages(scope, config) do
     case PluginResources.enabled_installations(config, scope) do
       {:ok, records} ->
         Enum.reduce(records, {[], []}, fn record, {pkgs, diags} ->
@@ -242,10 +263,12 @@ defmodule Sigma.Agent.PluginInventory do
     )
   end
 
-  defp extract_skills(pkg) do
+  defp extract_skills(pkg, preferences) do
     Enum.reduce(pkg.package.skills || [], {[], []}, fn plugin_skill, {skills, diagnostics} ->
       case apply(Protocol, :parse_document, [plugin_skill.content]) do
         {:ok, document} ->
+          key = PluginComponents.skill_key(pkg.record, plugin_skill.name)
+
           skill =
             struct(Skill,
               name: document.name,
@@ -259,7 +282,9 @@ defmodule Sigma.Agent.PluginInventory do
               metadata: document.metadata,
               argument_hint: document.metadata["argument-hint"],
               disable_model_invocation?: document.metadata["disable-model-invocation"] == true,
-              enabled?: true
+              component_key: key,
+              overridden?: Map.has_key?(preferences.overrides, key),
+              enabled?: PluginComponents.skill_enabled?(preferences.values, key)
             )
 
           {skills ++ [skill], diagnostics}

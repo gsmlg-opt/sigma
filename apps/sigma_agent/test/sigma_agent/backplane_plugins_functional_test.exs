@@ -14,10 +14,10 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
   alias Backplane.AgentRuntime.Codex.Reconciliation.Evidence
   alias Backplane.AgentRuntime.Plugins.Session, as: PluginSession
   alias Backplane.PluginProtocol.Archive
-  alias Sigma.Agent.{PluginInstallations, Runtime, Subagents}
+  alias Sigma.Agent.{PluginComponents, PluginInstallations, Runtime, Subagents}
   alias Sigma.Coding.Hooks.Spec
   alias Sigma.Coding.Hooks.Spec.Command
-  alias Sigma.Session.{ConfigManager, Log, Writer}
+  alias Sigma.Session.{ConfigManager, Log, RepoManager, Writer}
 
   @moduletag :tmp_dir
   @root "plugins-functional"
@@ -50,7 +50,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     end
   end
 
-  setup %{tmp_dir: dir} do
+  setup %{tmp_dir: dir} = context do
     previous_builtin = Application.fetch_env(:sigma_session, :builtin_plugin_marketplaces)
     Application.put_env(:sigma_session, :builtin_plugin_marketplaces, [])
 
@@ -79,6 +79,20 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     {number, ""} = Integer.parse(String.trim(address))
     root = Path.join(dir, "plugins")
     config = %{"registryUrl" => "http://127.0.0.1:#{number}", "requestsRoot" => root}
+
+    config =
+      if context[:enable_plugin_mcp] do
+        key =
+          PluginComponents.mcp_key(%{
+            "registry_url" => config["registryUrl"],
+            "plugin_id" => "plugin-example"
+          })
+
+        Map.put(config, "components", %{key => true})
+      else
+        config
+      end
+
     assert {:ok, host} = PluginResources.open(config)
 
     on_exit(fn ->
@@ -243,6 +257,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
   test "an exact request retry survives writer replacement and preserves its original receipt",
        c do
     package!(c)
+
     resources =
       start_supervised!(
         {CodexResources,
@@ -410,6 +425,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
   # Exact retirement of the observer preserves the unknown installation outcome;
   # late installation and the next binding remain independent effects.
   for mode <- [:direct, :code_mode], post_hooks <- [false, true] do
+    @tag :enable_plugin_mcp
     @tag :plugin_cancellation
     @tag plugin_post_hook_cancellation: post_hooks
     test "real Engine cancellation rejects late #{mode} plugin completion and admits a fresh binding#{if post_hooks, do: " with PostToolUse", else: ""}",
@@ -506,6 +522,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
   end
 
   for mode <- [:direct, :code_mode] do
+    @tag :enable_plugin_mcp
     @tag :plugin_child_cancellation
     test "managed child #{mode} plugin wait retires its exact proof before a fresh archived followup",
          c do
@@ -745,6 +762,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert package_state(c, installed) == before
   end
 
+  @tag :enable_plugin_mcp
   test "real root plugin catalogs refresh across turns and cold history never replays MCP calls",
        c do
     package = package!(c)
@@ -835,6 +853,28 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
 
     receipts = Path.join(c.config["requestsRoot"], "installations.json")
     before = file_state(receipts)
+    mcp_key = PluginComponents.mcp_key(installed)
+    skill_key = PluginComponents.skill_key(installed, "example")
+    assert {:ok, _} = RepoManager.add_repo(c.dir)
+
+    root = prompt!(agent)
+    {root, _skill} = plugin_skill!(root)
+    refute "tool_search" in names(root)
+    refute File.exists?(package.mcp_log)
+    finish!(root, agent, c)
+
+    assert :ok = ConfigManager.set_plugin_components_enabled([mcp_key], true)
+    assert :ok = ConfigManager.set_plugin_components_enabled([skill_key], false)
+    assert {:ok, _} = RepoManager.set_availability(c.dir, [], [mcp_key], false)
+    assert {:ok, _} = RepoManager.set_availability(c.dir, [], [skill_key], true)
+
+    root = prompt!(agent)
+    {root, _skill} = plugin_skill!(root)
+    refute "tool_search" in names(root)
+    refute File.exists?(package.mcp_log)
+    finish!(root, agent, c)
+
+    assert {:ok, _} = RepoManager.set_availability(c.dir, [], [mcp_key], :inherit)
 
     root = prompt!(agent)
     {root, skill} = plugin_skill!(root)
@@ -863,11 +903,20 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     {root, ^function} = plugin_function!(root)
     assert length(plugin_starts(package)) == 2
     finish!(root, agent, c)
+
+    assert {:ok, _} = RepoManager.set_availability(c.dir, [], [skill_key], :inherit)
+    root = prompt!(agent)
+    {root, []} = plugin_skills!(root)
+    {root, ^function} = plugin_function!(root)
+    assert length(plugin_starts(package)) == 3
+    finish!(root, agent, c)
+
     assert length(http_requests(c)) == 2
     assert file_state(receipts) == before
     refute File.exists?(c.requests)
   end
 
+  @tag :enable_plugin_mcp
   test "installed plugins join the next real root and child runs with owned MCP catalogs and immutable skills",
        c do
     previous_skills = Application.fetch_env(:sigma_session, :global_skills_dir)
@@ -1280,6 +1329,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert {:ok, %{status: :confirmed}} = CodexResources.close(resources)
   end
 
+  @tag :enable_plugin_mcp
   test "actual child stdio cleanup retains an unconfirmed guardian crash without retrying or closing the root",
        c do
     package = package!(c)

@@ -33,6 +33,7 @@ defmodule Sigma.Agent.Backplane.CodexResources do
     Store
   }
 
+  alias Sigma.Agent.PluginComponents
   alias Sigma.Session.ConfigManager
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -112,7 +113,8 @@ defmodule Sigma.Agent.Backplane.CodexResources do
                  do: :configured,
                  else: opts[:plugins]
                ),
-             plugin_installations: [],
+             plugin_count: 0,
+             mcp_installations: [],
              plugin_runtime: nil,
              plugin_binding: nil,
              skill_resources: skill_resources,
@@ -147,7 +149,7 @@ defmodule Sigma.Agent.Backplane.CodexResources do
 
   def handle_call({:bound_plugin_count, binding}, _from, %{binding: binding, closed: nil} = state)
       when is_map(binding),
-      do: {:reply, length(state.plugin_installations), state}
+      do: {:reply, state.plugin_count, state}
 
   def handle_call({:bound_plugin_count, _binding}, _from, state), do: {:reply, nil, state}
 
@@ -179,7 +181,7 @@ defmodule Sigma.Agent.Backplane.CodexResources do
         case register_retirement_binding(state, binding) do
           {:ok, state} ->
             case start_extension(state, binding, authority) do
-              {:ok, runtime, memories, notes, plugins, installations} ->
+              {:ok, runtime, memories, notes, plugins, count, mcp_installations} ->
                 {:reply, result,
                  %{
                    state
@@ -189,7 +191,8 @@ defmodule Sigma.Agent.Backplane.CodexResources do
                      memory_resources: memories,
                      notes_resources: notes,
                      plugin_resources: plugins,
-                     plugin_installations: installations
+                     plugin_count: count,
+                     mcp_installations: mcp_installations
                  }}
 
               error ->
@@ -557,14 +560,14 @@ defmodule Sigma.Agent.Backplane.CodexResources do
 
   defp prepare_plugin_runtime(state, binding) do
     case close_plugin_runtime(state) do
-      {:ok, %{plugin_installations: []} = state} ->
+      {:ok, %{mcp_installations: []} = state} ->
         {:ok, %{state | plugin_binding: binding}}
 
       {:ok, state} ->
         case PluginRuntime.start_link(
                owner_pid: self(),
                run_id: binding.run_id,
-               installations: state.plugin_installations
+               installations: state.mcp_installations
              ) do
           {:ok, runtime} -> {:ok, %{state | plugin_runtime: runtime, plugin_binding: binding}}
           {:error, error} -> {:error, error, state}
@@ -614,7 +617,9 @@ defmodule Sigma.Agent.Backplane.CodexResources do
     }
 
     with {:ok, plugin_host} <- refresh_plugin_host(state),
-         {:ok, plugins} <- PluginResources.enabled_installations(plugin_activation_config(state)),
+         config = plugin_activation_config(state),
+         {:ok, plugins} <- PluginResources.enabled_installations(config),
+         components = PluginComponents.preferences(config, state.workspace).values,
          {:ok, memories} <- MemoryResources.open(root: state.memory_root),
          {:ok, notes} <- open_notes(state.archive),
          {:ok, runtime} <-
@@ -637,8 +642,13 @@ defmodule Sigma.Agent.Backplane.CodexResources do
              }
            ) do
       with :ok <- stop_optional(state.extension_runtime),
-           :ok <- SkillResources.bind(state.skill_resources, binding, plugins: plugins) do
-        {:ok, runtime, memories, notes, plugin_host, plugins}
+           :ok <-
+             SkillResources.bind(state.skill_resources, binding,
+               plugins: plugins,
+               components: components
+             ) do
+        mcp_installations = Enum.filter(plugins, &PluginComponents.mcp_enabled?(components, &1))
+        {:ok, runtime, memories, notes, plugin_host, length(plugins), mcp_installations}
       else
         error ->
           stop_resource(runtime)
