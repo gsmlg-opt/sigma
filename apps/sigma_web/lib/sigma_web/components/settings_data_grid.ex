@@ -3,6 +3,7 @@ defmodule Sigma.Web.SettingsDataGrid do
   use Sigma.Web, :live_component
 
   alias DuskmoonPhoenix.Component.DataDisplay.DataGrid
+  alias Phoenix.LiveView.JS
 
   @default_query %{
     "keyword" => "",
@@ -36,8 +37,24 @@ defmodule Sigma.Web.SettingsDataGrid do
     column(field, label, Keyword.merge(opts, valueType: "enum", filter: filter))
   end
 
-  def action_column(renderer, width) do
+  def action_column(renderer, width \\ 96) do
     column(:actions, "Actions", renderer: renderer, width: width, pin: "right", searchable: false)
+  end
+
+  def action_icons(assigns) do
+    ~H"""
+    <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
+      <defs>
+        <.dm_mdi
+          :for={icon <- ~w(plus pencil-outline delete-outline download check-circle-outline close-circle-outline earth)}
+          id={"settings-grid-icon-#{icon}"}
+          name={icon}
+          width="24"
+          height="24"
+        />
+      </defs>
+    </svg>
+    """
   end
 
   def disable_model_invocation_column do
@@ -73,7 +90,7 @@ defmodule Sigma.Web.SettingsDataGrid do
 
   @impl true
   def mount(socket) do
-    {:ok, assign(socket, query: @default_query, token: nil, revision: 0)}
+    {:ok, assign(socket, query: @default_query, token: nil, revision: 0, confirmation: nil)}
   end
 
   @impl true
@@ -87,6 +104,7 @@ defmodule Sigma.Web.SettingsDataGrid do
       |> assign(assigns)
       |> assign(:reset_key, assigns[:reset_key])
       |> assign(:selection_target, assigns[:selection_target])
+      |> assign(:status_event, assigns[:status_event])
       |> assign(:track_search, assigns[:track_search] || false)
       |> assign(:toolbar_action, assigns[:toolbar_action])
       |> assign(:empty_message, assigns[:empty_message])
@@ -123,6 +141,34 @@ defmodule Sigma.Web.SettingsDataGrid do
         row_actions={false}
         target={@myself}
       />
+      <.dm_modal
+        :if={@confirmation}
+        id={"#{@id}-status-dialog"}
+        phx-hook="ModalHook"
+        hide_close
+        size="sm"
+        phx-window-keydown="cancel_status"
+        phx-key="Escape"
+        phx-target={@myself}
+      >
+        <:title>{@confirmation.action}</:title>
+        <:body><p class="break-words">{@confirmation.question}</p></:body>
+        <:footer>
+          <.dm_btn type="button" variant="ghost" phx-click="cancel_status" phx-target={@myself}>Cancel</.dm_btn>
+          <.dm_btn
+            id={"#{@id}-confirm-status"}
+            type="button"
+            variant="primary"
+            phx-click={JS.push(@status_event) |> JS.push("cancel_status", target: @myself)}
+            phx-target={@confirmation.target}
+            phx-value-id={@confirmation.id}
+            phx-value-key={@confirmation.id}
+            phx-value-enabled={@confirmation.enabled}
+          >
+            {@confirmation.action}
+          </.dm_btn>
+        </:footer>
+      </.dm_modal>
     </div>
     """
   end
@@ -131,6 +177,36 @@ defmodule Sigma.Web.SettingsDataGrid do
   defp empty_message(_rows, _message), do: nil
 
   @impl true
+  def handle_event("request_status", %{"id" => id, "enabled" => enabled}, socket) do
+    row = Enum.find(socket.assigns.page_rows, &(&1.id == id))
+
+    action =
+      case {row, enabled} do
+        {%{enabled: "Disabled"}, "true"} -> "Enable"
+        {%{enabled: "Enabled"}, "false"} -> "Disable"
+        {%{overridden: true}, "inherit"} -> "Use global"
+        _ -> nil
+      end
+
+    if action && socket.assigns.status_event && !row[:busy] do
+      prompt = if enabled == "inherit", do: "Use global settings for", else: action
+
+      confirmation = %{
+        id: id,
+        enabled: enabled,
+        action: action,
+        question: "#{prompt} #{status_subject(row)}?",
+        target: row[:target]
+      }
+
+      {:noreply, assign(socket, :confirmation, confirmation)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("cancel_status", _, socket), do: {:noreply, assign(socket, :confirmation, nil)}
+
   def handle_event(
         "data_grid.event",
         %{"id" => id, "type" => "toolbar", "value" => %{"action" => action}},
@@ -194,6 +270,13 @@ defmodule Sigma.Web.SettingsDataGrid do
   def handle_event(event, _params, socket)
       when event in ["toggle_page_selection", "toggle_matching_selection"],
       do: {:noreply, socket}
+
+  defp status_subject(%{server_count: count, plugin_name: name}) when count > 1,
+    do: "all #{count} MCP servers from #{name}"
+
+  defp status_subject(%{name: name, marketplace: url}), do: "#{name} from #{url}"
+  defp status_subject(%{name: name, source_label: source}), do: "#{name} (#{source})"
+  defp status_subject(%{url: url}), do: url
 
   defp validate_query(
          %{
@@ -358,10 +441,19 @@ defmodule Sigma.Web.SettingsDataGrid do
     page = min(query["pageIndex"], div(max(count - 1, 0), size))
 
     page_rows =
-      results |> Enum.slice(page * size, size) |> Enum.map(&Map.delete(&1, :search_text))
+      results
+      |> Enum.slice(page * size, size)
+      |> Enum.map(fn row ->
+        row = Map.delete(row, :search_text)
+
+        if socket.assigns.status_event,
+          do: Map.put(row, :confirm_target, socket.assigns.myself.cid),
+          else: row
+      end)
 
     socket
     |> assign(
+      confirmation: nil,
       query: %{query | "pageIndex" => page},
       page_columns: selection_headers(columns, page_rows, results, socket.assigns),
       page_rows: page_rows,

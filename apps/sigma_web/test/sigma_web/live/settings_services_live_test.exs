@@ -307,7 +307,7 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     assert find_skill(view, "Remote Review")["selected"]
     assert find_skill(view, "Second Remote")["selected"]
     refute find_skill(view, "Pending Remote")["selectable"]
-    view |> element("#skills-disable-selected") |> render_click()
+    view |> element("#skills-disable-selected-confirm") |> render_click()
     assert find_skill(view, "Remote Review")["enabled"] == "Disabled"
     assert find_skill(view, "Second Remote")["enabled"] == "Disabled"
     assert [%{disabled_skill_keys: keys}] = ConfigManager.skill_sources()
@@ -328,7 +328,7 @@ defmodule Sigma.Web.SettingsServicesLiveTest do
     view |> element("button[phx-click='close_skill_preview']") |> render_click()
 
     render_click(view, "toggle_visible_skill_selection", %{"selected" => "true"})
-    view |> element("#skills-enable-selected") |> render_click()
+    view |> element("#skills-enable-selected-confirm") |> render_click()
     assert find_skill(view, "Remote Review")["enabled"] == "Enabled"
     assert find_skill(view, "Second Remote")["enabled"] == "Enabled"
 

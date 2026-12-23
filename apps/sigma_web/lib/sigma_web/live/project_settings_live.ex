@@ -23,9 +23,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
           |> assign(:mcp_servers, mcp_servers)
           |> assign(:selected_mcp_server_ids, repo_mcp_server_ids(repo, mcp_servers))
           |> assign(:error, nil)
-          |> assign_async(:plugin_mcp_servers, fn ->
-            {:ok, %{plugin_mcp_servers: PluginInventory.mcp_servers()}}
-          end)
+          |> load_plugin_mcp_servers()
 
         {:ok, socket}
 
@@ -133,9 +131,12 @@ defmodule Sigma.Web.ProjectSettingsLive do
                       Could not load plugin MCP servers.
                     </div>
                   </:failed>
+                  <p :if={plugin_mcp_servers != []} class="text-sm text-on-surface-variant">
+                    Plugin MCP servers inherit global settings. Confirming a change saves it immediately for new sessions in this project.
+                  </p>
                   <div
                     :for={plugin_server <- plugin_mcp_servers}
-                    class="flex items-start justify-between gap-3 p-3 rounded-xl border border-secondary/30 bg-surface-container"
+                    class="flex flex-wrap items-start justify-between gap-3 p-3 rounded-xl border border-secondary/30 bg-surface-container"
                   >
                     <div class="min-w-0">
                       <div class="flex flex-wrap items-center gap-2">
@@ -146,7 +147,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
                         {mcp_server_summary(plugin_server.server)}
                       </p>
                     </div>
-                    <span class="shrink-0 text-xs text-on-surface-variant">Active from plugin</span>
+                    <.plugin_mcp_actions server={plugin_server} />
                   </div>
                 </.async_result>
               </div>
@@ -200,6 +201,30 @@ defmodule Sigma.Web.ProjectSettingsLive do
   @impl true
   def handle_event("theme_changed", _, socket) do
     {:noreply, socket}
+  end
+
+  def handle_event("toggle_plugin_mcp", %{"id" => id, "enabled" => enabled}, socket)
+      when enabled in ["true", "false", "inherit"] do
+    case Enum.find(socket.assigns.plugin_mcp_servers.result || [], &(&1.row_id == id)) do
+      nil ->
+        {:noreply, socket}
+
+      server ->
+        value = if enabled == "inherit", do: :inherit, else: enabled == "true"
+
+        case RepoManager.set_availability(
+               socket.assigns.workdir,
+               [],
+               [server.component_key],
+               value
+             ) do
+          {:ok, _repo} ->
+            {:noreply, load_plugin_mcp_servers(socket)}
+
+          {:error, _} ->
+            {:noreply, put_flash(socket, :error, "Could not update project MCP settings.")}
+        end
+    end
   end
 
   @impl true
@@ -354,6 +379,46 @@ defmodule Sigma.Web.ProjectSettingsLive do
       {false, false} ->
         {:ok, nil}
     end
+  end
+
+  defp load_plugin_mcp_servers(socket) do
+    workdir = socket.assigns.workdir
+
+    assign_async(socket, :plugin_mcp_servers, fn ->
+      {:ok, %{plugin_mcp_servers: PluginInventory.mcp_servers(workdir)}}
+    end)
+  end
+
+  defp plugin_mcp_actions(%{server: server} = assigns) do
+    subject =
+      if server.server_count > 1,
+        do: "all #{server.server_count} MCP servers from #{server.plugin_name}",
+        else: "#{server.server_name} from #{server.plugin_name}"
+
+    assigns =
+      assign(assigns,
+        id: "project-mcp-" <> Base.url_encode64(server.row_id, padding: false),
+        subject: subject,
+        action: if(server.enabled?, do: "Disable", else: "Enable")
+      )
+
+    ~H"""
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="text-xs text-on-surface-variant">
+        {if @server.enabled?, do: "Enabled", else: "Disabled"} · {if @server.overridden?, do: "Project", else: "Global"}
+      </span>
+      <.dm_btn id={@id} type="button" variant="outline" size="sm"
+        confirm_title={"#{@action} plugin MCP"} confirm={"#{@action} #{@subject} for this project?"} confirm_text={@action}
+        phx-click="toggle_plugin_mcp" phx-value-id={@server.row_id} phx-value-enabled={to_string(!@server.enabled?)}>
+        {@action}{if @server.server_count > 1, do: " all"}
+      </.dm_btn>
+      <.dm_btn :if={@server.overridden?} id={@id <> "-inherit"} type="button" variant="ghost" size="sm"
+        confirm_title="Use global settings" confirm={"Use global settings for #{@subject}?"} confirm_text="Use global"
+        phx-click="toggle_plugin_mcp" phx-value-id={@server.row_id} phx-value-enabled="inherit">
+        Use global
+      </.dm_btn>
+    </div>
+    """
   end
 
   defp plugin_mcp_servers_empty?(%AsyncResult{ok?: true, result: []}), do: true

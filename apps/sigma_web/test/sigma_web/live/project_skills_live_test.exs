@@ -4,7 +4,8 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
   import Phoenix.LiveViewTest
   import Sigma.Web.DataGridCase
 
-  alias Sigma.Session.RepoManager
+  alias Sigma.Session.{ConfigManager, RepoManager}
+  alias Sigma.Session.Skills.Catalog
 
   @old_file_time {{2000, 1, 1}, {0, 0, 0}}
 
@@ -222,7 +223,8 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
 
         assert RepoManager.disabled_skills(workdir) == []
 
-        render_click(view, "toggle_skill", %{"name" => "global-only", "enabled" => "false"})
+        [row] = grid_rows(view, "project-skills-table")
+        grid_confirm_status(view, "project-skills-table", row, false)
 
         assert RepoManager.disabled_skills(workdir) == ["global-only"]
 
@@ -230,10 +232,25 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
         assert html =~ "global-only disabled for this project"
         assert [%{"enabled" => "Disabled"}] = grid_rows(html, "project-skills-table")
 
-        render_click(view, "toggle_skill", %{"name" => "global-only", "enabled" => "true"})
+        :ok = ConfigManager.set_global_skills_enabled(["global-only"], false)
+        [row] = grid_rows(view, "project-skills-table")
+        grid_confirm_status(view, "project-skills-table", row, true)
         render_async(view, 5_000)
 
         assert RepoManager.disabled_skills(workdir) == []
+        assert [%{name: "global-only"}] = workdir |> Catalog.build() |> Catalog.automatic()
+
+        assert [%{"enabled" => "Enabled", "overridden" => true} = row] =
+                 grid_rows(view, "project-skills-table")
+
+        assert has_element?(view, "defs #settings-grid-icon-earth")
+        grid_confirm_status(view, "project-skills-table", row, :inherit)
+        render_async(view, 5_000)
+
+        assert [%{"enabled" => "Disabled", "overridden" => false}] =
+                 grid_rows(view, "project-skills-table")
+
+        assert [] = workdir |> Catalog.build() |> Catalog.automatic()
       after
         Application.delete_env(:sigma_session, :global_skills_dir)
       end
@@ -266,7 +283,8 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
 
       assert RepoManager.disabled_skills(workdir) == []
 
-      render_click(view, "toggle_skill", %{"name" => "repo-only", "enabled" => "false"})
+      [row] = grid_rows(view, "project-skills-table")
+      grid_confirm_status(view, "project-skills-table", row, false)
 
       assert RepoManager.disabled_skills(workdir) == ["repo-only"]
 

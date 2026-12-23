@@ -1,7 +1,7 @@
 defmodule Sigma.Web.SettingsLive do
   use Sigma.Web, :live_view
 
-  alias Sigma.Agent.{ContextBuilder, PluginInventory}
+  alias Sigma.Agent.{ContextBuilder, PluginComponents, PluginInventory}
   alias Sigma.Session.{ConfigEvents, ConfigManager, Providers, Skills}
   alias Sigma.Session.Skills.RemoteAdapter
   alias Sigma.Web.{SettingsDataGrid, SkillDiagnosticRows, SkillInventory, SkillSelection}
@@ -199,6 +199,7 @@ defmodule Sigma.Web.SettingsLive do
             </div>
           </div>
 
+          <SettingsDataGrid.action_icons :if={@live_action in [:credentials, :skills, :mcp, :plugins]} />
           <.general_settings_layout action={@live_action}>
             <%= case @live_action do %>
               <% :appearance -> %>
@@ -826,16 +827,6 @@ defmodule Sigma.Web.SettingsLive do
   defp provider_reference_path(:mcp), do: ~p"/settings/mcp"
   defp provider_reference_path(:skills), do: ~p"/settings/skills"
 
-  defp grid_action_icons(assigns) do
-    ~H"""
-    <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
-      <defs>
-        <.dm_mdi :for={icon <- ~w(plus pencil-outline delete-outline)} id={"settings-grid-icon-#{icon}"} name={icon} width="24" height="24" />
-      </defs>
-    </svg>
-    """
-  end
-
   defp render_credentials(assigns) do
     credentials =
       case assigns[:credentials] do
@@ -857,7 +848,7 @@ defmodule Sigma.Web.SettingsLive do
       SettingsDataGrid.column(:name, "Name", minWidth: 240),
       SettingsDataGrid.column(:id, "Credential ID", width: 200, renderer: "code"),
       SettingsDataGrid.column(:preview, "Secret Key", searchable: false, renderer: "code"),
-      SettingsDataGrid.action_column("credentialActions", 96)
+      SettingsDataGrid.action_column("credentialActions")
     ]
 
     assigns = assign(assigns, rows: rows, columns: columns)
@@ -866,7 +857,6 @@ defmodule Sigma.Web.SettingsLive do
     <div class="space-y-6">
       <h2 class="text-2xl font-bold font-display text-on-surface">API Credentials</h2>
 
-      <.grid_action_icons />
       <.live_component
         module={SettingsDataGrid}
         id="credentials-table"
@@ -1155,6 +1145,9 @@ defmodule Sigma.Web.SettingsLive do
           </.dm_btn>
           <.dm_btn
             id="skills-enable-selected"
+            confirm_title="Enable skills"
+            confirm={"Enable #{@selected_skill_count} selected skills?"}
+            confirm_text="Enable"
             type="button"
             phx-click="set_selected_skills_enabled"
             phx-value-enabled="true"
@@ -1167,6 +1160,9 @@ defmodule Sigma.Web.SettingsLive do
           </.dm_btn>
           <.dm_btn
             id="skills-disable-selected"
+            confirm_title="Disable skills"
+            confirm={"Disable #{@selected_skill_count} selected skills?"}
+            confirm_text="Disable"
             type="button"
             phx-click="set_selected_skills_enabled"
             phx-value-enabled="false"
@@ -1191,6 +1187,7 @@ defmodule Sigma.Web.SettingsLive do
         :if={@rows != []}
         module={SettingsDataGrid}
         id="skills-table"
+        status_event="toggle_skill"
         columns={@columns}
         rows={@rows}
         search={@query}
@@ -1231,6 +1228,7 @@ defmodule Sigma.Web.SettingsLive do
           id: row.id,
           name: row.id,
           source_label: "User",
+          enabled: "Per project",
           from_plugin: false,
           transport: mcp_transport_label(row.server["type"]),
           endpoint: mcp_server_summary(row.server),
@@ -1244,6 +1242,8 @@ defmodule Sigma.Web.SettingsLive do
           id: row.row_id,
           name: row.server_name,
           source_label: "Plugin: #{row.plugin_name}",
+          enabled: if(row.enabled?, do: "Enabled", else: "Disabled"),
+          server_count: row.server_count,
           from_plugin: true,
           plugin_name: row.plugin_name,
           transport: mcp_transport_label(row.server["type"]),
@@ -1257,6 +1257,9 @@ defmodule Sigma.Web.SettingsLive do
     columns = [
       SettingsDataGrid.column(:name, "Server", width: 200),
       SettingsDataGrid.column(:source_label, "Source", width: 180, renderer: "sourceBadge"),
+      SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled", "Per project"],
+        width: 126
+      ),
       SettingsDataGrid.enum_column(:transport, "Transport", ["stdio", "http"], width: 115),
       SettingsDataGrid.column(:endpoint, "Endpoint / Command",
         minWidth: 350,
@@ -1264,7 +1267,7 @@ defmodule Sigma.Web.SettingsLive do
         wrap: true
       ),
       SettingsDataGrid.column(:linked_values, "Linked Values", width: 150),
-      SettingsDataGrid.action_column("mcpActions", 128)
+      SettingsDataGrid.action_column("mcpActions")
     ]
 
     assigns =
@@ -1279,13 +1282,14 @@ defmodule Sigma.Web.SettingsLive do
     <div class="space-y-6">
       <div class="text-on-surface">
         <h2 class="text-2xl font-bold font-display">MCP Servers</h2>
+        <p class="text-sm text-on-surface-variant">Plugin MCP servers are off by default. Enable them per plugin for new sessions. Projects can override this setting.</p>
         <p class="text-sm text-on-surface-variant font-mono mt-1">{@file}</p>
       </div>
 
-      <.grid_action_icons />
       <.live_component
         module={SettingsDataGrid}
         id="mcp-servers-table"
+        status_event="toggle_plugin_mcp"
         columns={@columns}
         rows={@rows}
         empty_message="No MCP servers configured"
@@ -1926,7 +1930,8 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   @impl true
-  def handle_event("toggle_skill", %{"key" => key, "enabled" => enabled}, socket) do
+  def handle_event("toggle_skill", %{"key" => key, "enabled" => enabled}, socket)
+      when enabled in ["true", "false"] do
     skills = Enum.filter(current_skills(socket.assigns), &(SkillSelection.dom_key(&1) == key))
     {:noreply, update_skill_selection(socket, skills, enabled == "true")}
   end
@@ -1969,6 +1974,20 @@ defmodule Sigma.Web.SettingsLive do
   end
 
   @impl true
+  def handle_event("toggle_plugin_mcp", %{"id" => id, "enabled" => enabled}, socket)
+      when enabled in ["true", "false"] do
+    servers = socket.assigns.settings_data.result.plugin_servers
+
+    case Enum.find(servers, &(&1.row_id == id)) do
+      nil ->
+        {:noreply, socket}
+
+      row ->
+        :ok = ConfigManager.set_plugin_components_enabled([row.component_key], enabled == "true")
+        {:noreply, refresh_settings_data(socket, :mcp)}
+    end
+  end
+
   def handle_event("edit_mcp_server", %{"id" => id}, socket) do
     server = ConfigManager.get_mcp_server(id) || %{"type" => "stdio"}
     {:noreply, assign(socket, :mcp_form, mcp_form_from_server(id, server))}
@@ -2088,6 +2107,7 @@ defmodule Sigma.Web.SettingsLive do
     socket =
       socket
       |> assign(:skills_source, config)
+      |> assign(:plugin_components, ConfigManager.get_plugin_config()["components"] || %{})
       |> assign(:disabled_local_skills, disabled_local_skills(config.mode))
 
     socket =
@@ -2170,11 +2190,12 @@ defmodule Sigma.Web.SettingsLive do
 
   defp current_skills(%{
          skills_source: %{mode: "remote", source: source},
+         plugin_components: components,
          skills_inventory: %{result: %{skills: skills}}
        }) do
     Enum.map(skills, fn skill ->
       if plugin_skill?(skill) do
-        %{skill | enabled?: true}
+        %{skill | enabled?: PluginComponents.skill_enabled?(components, skill.component_key)}
       else
         %{
           skill
@@ -2188,12 +2209,13 @@ defmodule Sigma.Web.SettingsLive do
 
   defp current_skills(%{
          skills_source: %{mode: "local"},
+         plugin_components: components,
          skills_inventory: %{result: %{skills: skills}},
          disabled_local_skills: disabled
        }) do
     Enum.map(skills, fn skill ->
       if plugin_skill?(skill) do
-        %{skill | enabled?: true}
+        %{skill | enabled?: PluginComponents.skill_enabled?(components, skill.component_key)}
       else
         %{skill | enabled?: not MapSet.member?(disabled, skill.name)}
       end
@@ -2205,31 +2227,36 @@ defmodule Sigma.Web.SettingsLive do
   defp update_skill_selection(socket, skills, enabled?) do
     skills = Enum.filter(skills, &selectable_skill?/1)
     names = Enum.map(skills, & &1.name)
+    {plugins, others} = Enum.split_with(skills, &plugin_skill?/1)
 
-    case {skills, socket.assigns.skills_source} do
-      {[], _config} ->
-        put_flash(socket, :info, "No matching skills")
-
-      {skills, %{mode: "remote", source: source}} ->
-        keys = Enum.map(skills, & &1.source_key)
-
-        case ConfigManager.set_remote_skills_enabled(source.source_id, keys, enabled?) do
-          :ok ->
-            socket
-            |> refresh_skills_source()
-            |> put_flash(:info, bulk_skill_status_message(names, enabled?))
-
-          {:error, _} ->
-            put_flash(socket, :error, "The remote source changed. Try again.")
-        end
-
-      {_skills, _config} ->
-        :ok = ConfigManager.set_global_skills_enabled(names, enabled?)
-
-        socket
-        |> refresh_skills_source()
-        |> put_flash(:info, bulk_skill_status_message(names, enabled?))
+    with [_ | _] <- skills,
+         :ok <- set_source_skills_enabled(socket.assigns.skills_source, others, enabled?),
+         :ok <-
+           ConfigManager.set_plugin_components_enabled(
+             Enum.map(plugins, & &1.component_key),
+             enabled?
+           ) do
+      socket
+      |> refresh_skills_source()
+      |> put_flash(:info, bulk_skill_status_message(names, enabled?))
+    else
+      [] -> put_flash(socket, :info, "No matching skills")
+      {:error, _} -> put_flash(socket, :error, "The skill source changed. Try again.")
     end
+  end
+
+  defp set_source_skills_enabled(_config, [], _enabled?), do: :ok
+
+  defp set_source_skills_enabled(%{mode: "remote", source: source}, skills, enabled?) do
+    ConfigManager.set_remote_skills_enabled(
+      source.source_id,
+      Enum.map(skills, & &1.source_key),
+      enabled?
+    )
+  end
+
+  defp set_source_skills_enabled(_config, skills, enabled?) do
+    ConfigManager.set_global_skills_enabled(Enum.map(skills, & &1.name), enabled?)
   end
 
   defp load_skill_preview(socket, path) do
@@ -2449,15 +2476,15 @@ defmodule Sigma.Web.SettingsLive do
       SettingsDataGrid.selection_column("skills-select-all"),
       SettingsDataGrid.column(:name, "Name", width: 210, renderer: "skillName", wrap: true),
       SettingsDataGrid.column(:source_label, "Source", width: 170, renderer: "sourceBadge"),
-      SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled", "Unavailable"],
-        width: 120,
-        renderer: "skillEnabled"
+      SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled", "Unavailable"],
+        width: 120
       ),
       SettingsDataGrid.disable_model_invocation_column(),
       SettingsDataGrid.column(:description, "Description",
         minWidth: 340,
         renderer: "skillDescription"
-      )
+      ),
+      SettingsDataGrid.action_column("skillActions")
     ]
   end
 
@@ -2505,7 +2532,6 @@ defmodule Sigma.Web.SettingsLive do
   defp local_skill?(%Skills.Skill{}), do: true
   defp local_skill?(_skill), do: false
 
-  defp selectable_skill?(%Skills.Skill{source: :plugin}), do: false
   defp selectable_skill?(%{status: status}), do: status == "ready"
   defp selectable_skill?(%Skills.Skill{}), do: true
 

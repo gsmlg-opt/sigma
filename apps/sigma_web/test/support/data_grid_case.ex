@@ -37,6 +37,17 @@ defmodule Sigma.Web.DataGridCase do
     grid_event(view, id, "toolbar", %{"action" => action}, 1)
   end
 
+  def grid_request_status(view, row, value) do
+    view
+    |> with_target(to_string(Map.fetch!(row, "confirm_target")))
+    |> render_click("request_status", %{"id" => row["id"], "enabled" => to_string(value)})
+  end
+
+  def grid_confirm_status(view, id, row, value) do
+    grid_request_status(view, row, value)
+    view |> element("##{id}-confirm-status") |> render_click()
+  end
+
   defp grid_event(view, id, type, value, request) do
     [target] =
       view

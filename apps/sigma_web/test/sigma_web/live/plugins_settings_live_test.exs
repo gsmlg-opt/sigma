@@ -6,7 +6,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
   alias Backplane.PluginProtocol.Archive
   alias Sigma.Agent.Backplane.PluginResources
-  alias Sigma.Agent.PluginInstallations
+  alias Sigma.Agent.{PluginInstallations, PluginInventory}
   alias Sigma.Session.{ConfigEvents, ConfigManager, RepoManager}
 
   @moduletag :tmp_dir
@@ -231,7 +231,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
   defp configure!(c), do: File.write!(c.settings, Formata.JSON.encode!(%{"plugins" => c.config}))
 
-  test "marketplaces feed one searchable plugin grid with independent saved switches", c do
+  test "marketplaces feed one searchable plugin grid with confirmed status changes", c do
     configure!(c)
     {:ok, view, _} = live(c.conn, "/settings/plugins")
     render_async(view, 5_000)
@@ -250,6 +250,13 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert has_element?(view, "[role=tab]", "Marketplaces")
     assert has_element?(view, "[role=tab]", "Plugins")
 
+    document = Floki.parse_document!(render(view))
+    icons = ~w(check-circle-outline close-circle-outline pencil-outline delete-outline download)
+
+    for icon <- icons do
+      assert [_] = Floki.find(document, "defs #settings-grid-icon-#{icon}")
+    end
+
     assert Enum.map(grid_rows(view, "plugin-marketplaces-grid"), & &1["url"]) ==
              [primary, secondary, unavailable]
 
@@ -261,6 +268,12 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     refute first["id"] == second["id"]
     assert first["enabled"] == "Disabled"
     assert second["enabled"] == "Disabled"
+    assert installation_requests(c) == []
+
+    grid_request_status(view, second, true)
+    assert has_element?(view, "#marketplace-plugins-status-dialog", secondary)
+    view |> element("#marketplace-plugins-status-dialog button", "Cancel") |> render_click()
+    refute has_element?(view, "#marketplace-plugins-status-dialog")
     assert installation_requests(c) == []
 
     toggle_plugin(view, second)
@@ -379,7 +392,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert has_element?(view, "#plugins-enable-selected", "Enable selected (2)")
     assert installation_requests(c) == []
 
-    view |> element("#plugins-enable-selected") |> render_click()
+    view |> element("#plugins-enable-selected-confirm") |> render_click()
     render_async(view, 5_000)
     assert {:ok, records} = enabled_plugins()
     assert Enum.sort(Enum.map(records, & &1["registry_url"])) == [team_one, team_two]
@@ -398,7 +411,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     select_plugin(reopened, primary)
     select_plugin(reopened, first)
     assert has_element?(reopened, "#plugins-disable-selected", "Disable selected (2)")
-    reopened |> element("#plugins-disable-selected") |> render_click()
+    reopened |> element("#plugins-disable-selected-confirm") |> render_click()
     render_async(reopened, 5_000)
     assert {:ok, [%{"registry_url" => ^team_two}]} = enabled_plugins()
     assert installation_requests(c) == requests
@@ -415,7 +428,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     render_async(view, 5_000)
 
     select_matching_plugins(view)
-    view |> element("#plugins-enable-selected") |> render_click()
+    view |> element("#plugins-enable-selected-confirm") |> render_click()
     settle_async(view)
     assert has_element?(view, "#plugin-activation-error", failed)
     assert has_element?(view, "#plugin-activation-error", "no longer available")
@@ -431,7 +444,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
            ] = grid_rows(view, "marketplace-plugins")
 
     File.rm!(Path.join(c.dir, "withdraw-release"))
-    view |> element("#plugins-enable-selected") |> render_click()
+    view |> element("#plugins-enable-selected-confirm") |> render_click()
     settle_async(view)
     refute has_element?(view, "#plugin-activation-error")
     assert {:ok, records} = enabled_plugins()
@@ -454,7 +467,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
     File.touch!(Path.join(c.dir, "gate-withdrawn"))
     select_matching_plugins(view_refresh_first)
-    view_refresh_first |> element("#plugins-enable-selected") |> render_click()
+    view_refresh_first |> element("#plugins-enable-selected-confirm") |> render_click()
 
     assert eventually(fn -> File.exists?(Path.join(c.dir, "withdrawn-hit")) end)
     # Wait for the config-triggered catalog refresh to complete while activation is still gated.
@@ -486,7 +499,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
 
     File.touch!(Path.join(c.dir, "gate-catalog"))
     select_matching_plugins(view_activation_first)
-    view_activation_first |> element("#plugins-enable-selected") |> render_click()
+    view_activation_first |> element("#plugins-enable-selected-confirm") |> render_click()
 
     # Wait until the activation failure is recorded AND the refresh hit the catalog gate.
     assert eventually(fn ->
@@ -515,7 +528,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     artifacts_before_retry =
       Enum.count(installation_requests(c), &String.contains?(&1, "/artifacts/"))
 
-    view_activation_first |> element("#plugins-enable-selected") |> render_click()
+    view_activation_first |> element("#plugins-enable-selected-confirm") |> render_click()
     settle_async(view_activation_first)
     refute has_element?(view_activation_first, "#plugin-activation-error")
 
@@ -786,9 +799,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     toggle_plugin(view, builtin_plugin)
     assert {:ok, [%{"registry_url" => ^builtin_url}]} = enabled_plugins()
 
-    view
-    |> with_target(to_string(builtin_row["target"]))
-    |> render_click("toggle_marketplace", %{"id" => builtin_row["id"]})
+    grid_confirm_status(view, "plugin-marketplaces-grid", builtin_row, false)
 
     render_async(view, 5_000)
 
@@ -805,16 +816,12 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
              &(&1["marketplace"] == builtin_url)
            )
 
-    view
-    |> with_target(to_string(builtin_row["target"]))
-    |> render_click("toggle_marketplace", %{"id" => builtin_row["id"]})
+    grid_confirm_status(view, "plugin-marketplaces-grid", builtin_row, true)
 
     render_async(view, 5_000)
     assert {:ok, [%{"registry_url" => ^builtin_url}]} = enabled_plugins()
 
-    view
-    |> with_target(to_string(custom1_row["target"]))
-    |> render_click("toggle_marketplace", %{"id" => custom1_row["id"]})
+    grid_confirm_status(view, "plugin-marketplaces-grid", custom1_row, false)
 
     view
     |> with_target(to_string(custom2_row["target"]))
@@ -1066,13 +1073,15 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
                "name" => "atlas-review",
                "source_label" => "Plugin: atlas-tools",
                "from_plugin" => true,
-               "selectable" => false
+               "selectable" => true,
+               "enabled" => "Enabled"
              } = skill_row
            ] = grid_rows(skills_view, "skills-table")
 
     render_click(skills_view, "preview_skill", %{"key" => skill_row["id"]})
     preview_html = render_async(skills_view, 5_000)
     assert preview_html =~ "Plugin: atlas-tools"
+    skills_view |> element("#skill-detail-back") |> render_click()
 
     # 2. Project -> Skills (Global tab)
     workdir = Path.join(c.dir, "repo")
@@ -1088,8 +1097,10 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
                "name" => "atlas-review",
                "source_label" => "Plugin: atlas-tools",
                "from_plugin" => true,
-               "selectable" => false
-             }
+               "selectable" => true,
+               "enabled" => "Enabled",
+               "overridden" => false
+             } = project_skill
            ] = grid_rows(project_skills_view, "project-skills-table")
 
     # 3. Settings -> MCP
@@ -1110,11 +1121,66 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
                  &1["from_plugin"] == false)
            )
 
-    assert Enum.any?(
-             mcp_rows,
-             &(&1["name"] == "atlas_mcp" and &1["source_label"] == "Plugin: atlas-tools" and
-                 &1["from_plugin"] == true)
-           )
+    assert %{
+             "name" => "atlas_mcp",
+             "source_label" => "Plugin: atlas-tools",
+             "enabled" => "Disabled"
+           } =
+             mcp = Enum.find(mcp_rows, & &1["from_plugin"])
+
+    assert [%{enabled?: false, overridden?: false}] = PluginInventory.mcp_servers(workdir)
+    grid_confirm_status(mcp_view, "mcp-servers-table", mcp, true)
+    render_async(mcp_view, 5_000)
+    assert [%{enabled?: true, overridden?: false}] = PluginInventory.mcp_servers(workdir)
+    assert [%{enabled?: true}] = PluginInventory.skills(workdir).skills
+
+    {:ok, settings, _} = live(c.conn, "/repository/#{encoded_repo}/settings")
+    render_async(settings, 5_000)
+    action = "#project-mcp-" <> Base.url_encode64(mcp["id"], padding: false)
+    settings |> element(action <> "-confirm") |> render_click()
+    render_async(settings, 5_000)
+    assert [%{enabled?: false, overridden?: true}] = PluginInventory.mcp_servers(workdir)
+    assert [%{enabled?: true}] = PluginInventory.mcp_servers()
+
+    [current_skill] = grid_rows(skills_view, "skills-table")
+    grid_confirm_status(skills_view, "skills-table", current_skill, false)
+    assert [%{"enabled" => "Disabled"}] = grid_rows(skills_view, "skills-table")
+
+    assert [%{enabled?: false, overridden?: false} = skill] =
+             PluginInventory.skills(workdir).skills
+
+    ref = Sigma.Agent.Backplane.PluginSkills.reference(skill)
+    assert {:error, _} = PluginInventory.prepare_skill(ref, "", cwd: workdir)
+
+    {:ok, project, _} = live(c.conn, "/repository/#{encoded_repo}/skills?tab=global")
+    render_async(project, 5_000)
+
+    assert [%{"id" => id, "enabled" => "Disabled"} = inherited] =
+             grid_rows(project, "project-skills-table")
+
+    assert project_skill["id"] == id
+    grid_confirm_status(project, "project-skills-table", inherited, true)
+    render_async(project, 5_000)
+
+    assert [%{"enabled" => "Enabled", "overridden" => true} = overridden] =
+             grid_rows(project, "project-skills-table")
+
+    assert [%{enabled?: false}] = PluginInventory.skills().skills
+    assert {:ok, expanded} = PluginInventory.prepare_skill(ref, "", cwd: workdir)
+    assert expanded.content =~ "Run atlas checks."
+    Enum.each(expanded.prepared_resources, & &1.release.())
+    assert [%{enabled?: false}] = PluginInventory.mcp_servers(workdir)
+
+    grid_confirm_status(project, "project-skills-table", overridden, :inherit)
+    render_async(project, 5_000)
+
+    assert [%{"enabled" => "Disabled", "overridden" => false}] =
+             grid_rows(project, "project-skills-table")
+
+    settings |> element(action <> "-inherit-confirm") |> render_click()
+    render_async(settings, 5_000)
+    assert [%{enabled?: true, overridden?: false}] = PluginInventory.mcp_servers(workdir)
+    assert RepoManager.disabled_skills(workdir) == []
 
     # 4. Settings -> Hooks
     {:ok, hooks_view, _hooks_html} = live(c.conn, "/settings/hooks")
@@ -1265,9 +1331,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     try do
       tab1 |> element(req2_btn) |> render_click()
 
-      tab2
-      |> with_target(to_string(source["target"]))
-      |> render_click("toggle_marketplace", %{"id" => source["id"]})
+      grid_confirm_status(tab2, "plugin-marketplaces-grid", source, false)
 
       assert ConfigManager.enabled_plugin_marketplaces(ConfigManager.get_plugin_config()) == []
     after
@@ -1364,10 +1428,7 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
   end
 
   defp toggle_plugin(view, row) do
-    view
-    |> with_target(to_string(row["target"]))
-    |> render_click("toggle_plugin", %{"id" => row["id"]})
-
+    grid_confirm_status(view, "marketplace-plugins", row, row["enabled"] != "Enabled")
     settle_async(view)
   end
 

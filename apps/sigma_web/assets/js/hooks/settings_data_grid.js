@@ -14,30 +14,40 @@ function rowButton(id, label, event, values, style = "btn btn-xs btn-outline") {
   }, label)
 }
 
-function rowActions(row, prefix, edit, remove) {
-  const action = (name, label, event, icon, color) => h(Button, {
-    id: `${prefix}-${name}-${row.id}`,
+function actionButton(icon, label, attributes) {
+  return h(Button, {
     type: "button",
     size: "xs",
     shape: "square",
     appearance: "ghost",
     className: "p-0",
-    color,
     title: label,
     "aria-label": label,
+    ...attributes,
+  }, gridIcon(icon))
+}
+
+function rowActions(...buttons) {
+  return h("div", { className: "data-grid-row-actions" }, ...buttons)
+}
+
+function editDeleteActions(row, prefix, edit, remove) {
+  const action = (name, label, event, icon, color) => actionButton(icon, label, {
+    id: `${prefix}-${name}-${row.id}`,
+    color,
     "phx-click": event,
     "phx-value-id": row.id,
-  }, gridIcon(`settings-grid-icon-${icon}`))
+  })
 
-  return h("div", { className: "data-grid-row-actions" },
+  return rowActions(
     action("edit", "Edit", edit, "pencil-outline"),
     action("delete", "Delete", remove, "delete-outline", "error"),
   )
 }
 
-function gridIcon(id) {
+function gridIcon(name) {
   return h("svg", { width: 16, height: 16, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: `#${id}` }))
+    h("use", { href: `#settings-grid-icon-${name}` }))
 }
 
 function selectionCheckbox(selected, label, attributes) {
@@ -108,56 +118,38 @@ function mountGrid(element) {
   }
 }
 
-function skillEnabled(value, row) {
-  if (!row.selectable) return value
+function statusButton(row, inherit = false) {
+  const enabled = row.enabled !== "Enabled"
+  const [action, icon] = inherit
+    ? ["Use global settings for", "earth"]
+    : enabled ? ["Enable", "check-circle-outline"] : ["Disable", "close-circle-outline"]
+  const subject = row.server_count > 1
+    ? `all ${row.server_count} servers from ${row.plugin_name}`
+    : row.marketplace ? `${row.name} from ${row.marketplace}` : row.name || row.url
 
-  return h("input", {
-    type: "checkbox",
-    role: "switch",
-    className: "switch switch-sm switch-primary skill-grid-switch",
-    checked: value === "Enabled",
-    readOnly: true,
-    "aria-label": `Enable ${row.name}`,
-    "phx-click": "toggle_skill",
-    "phx-value-key": row.id,
-    "phx-value-name": row.name,
-    "phx-value-enabled": String(value !== "Enabled"),
+  return actionButton(icon, `${action} ${subject}`, {
+    disabled: row.busy,
+    "aria-haspopup": "dialog",
+    "phx-click": "request_status",
+    "phx-target": String(row.confirm_target),
+    "phx-value-id": row.id,
+    "phx-value-enabled": inherit ? "inherit" : String(enabled),
   })
 }
 
-function pluginEnabled(value, row) {
-  return h("input", {
-    type: "checkbox",
-    role: "switch",
-    className: "switch switch-sm switch-primary skill-grid-switch",
-    checked: value === "Enabled",
-    disabled: row.busy,
-    readOnly: true,
-    title: value,
-    "aria-label": `Enable ${row.name} from ${row.marketplace}`,
-    "phx-click": "toggle_plugin",
-    "phx-target": String(row.target),
-    "phx-value-id": row.id,
-  })
+function skillActions(_, row) {
+  if (!row.selectable) return null
+  return rowActions(statusButton(row), row.overridden && statusButton(row, true))
 }
 
 function pluginActions(_, row) {
-  if (!row.upgrade) return null
-
-  const label = "Install latest release"
-  return h("div", { className: "data-grid-row-actions" }, h(Button, {
-    type: "button",
-    size: "xs",
-    shape: "square",
-    appearance: "ghost",
-    className: "p-0",
+  const upgrade = row.upgrade && actionButton("download", "Install latest release", {
     disabled: row.busy,
-    title: label,
-    "aria-label": label,
     "phx-click": "install_plugin_release",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
-  }, gridIcon("plugin-download-icon")))
+  })
+  return rowActions(statusButton(row), upgrade)
 }
 
 function sourceBadge(value, row) {
@@ -172,66 +164,31 @@ function marketplaceOrigin(value, row) {
   }, value)
 }
 
-function marketplaceEnabled(value, row) {
-  return h("input", {
-    type: "checkbox",
-    role: "switch",
-    className: "switch switch-sm switch-primary skill-grid-switch",
-    checked: value === "Enabled",
-    readOnly: true,
-    title: value,
-    "aria-label": `Enable ${row.url}`,
-    "phx-click": "toggle_marketplace",
-    "phx-target": String(row.target),
-    "phx-value-id": row.id,
-  })
-}
-
 function marketplaceActions(_, row) {
-  const editLabel = "Configure credential"
-  const editButton = h(Button, {
+  const editButton = actionButton("pencil-outline", `Configure credential for ${row.url}`, {
     id: `marketplace-edit-${row.id}`,
-    type: "button",
-    size: "xs",
-    shape: "square",
-    appearance: "ghost",
-    className: "p-0",
-    title: editLabel,
-    "aria-label": `${editLabel} for ${row.url}`,
     "phx-click": "edit_marketplace",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
-  }, gridIcon("marketplace-edit-icon"))
+  })
 
-  if (row.builtin) {
-    return h("div", { className: "data-grid-row-actions" }, editButton)
-  }
-
-  const deleteLabel = "Delete marketplace"
-  const deleteButton = h(Button, {
+  const deleteButton = !row.builtin && actionButton("delete-outline", "Delete marketplace", {
     id: `marketplace-delete-${row.id}`,
-    type: "button",
-    size: "xs",
-    shape: "square",
-    appearance: "ghost",
-    className: "p-0",
     color: "error",
-    title: deleteLabel,
-    "aria-label": deleteLabel,
     "phx-click": "delete_marketplace",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
-  }, gridIcon("marketplace-delete-icon"))
+  })
 
-  return h("div", { className: "data-grid-row-actions" }, editButton, deleteButton)
+  return rowActions(statusButton(row), editButton, deleteButton)
 }
 
 function mcpActions(_, row) {
   if (row.from_plugin) {
-    return h("span", { className: "text-xs text-on-surface-variant" }, "Managed by plugin")
+    return rowActions(statusButton(row))
   }
 
-  return rowActions(row, "mcp-server", "edit_mcp_server", "confirm_delete_mcp_server")
+  return editDeleteActions(row, "mcp-server", "edit_mcp_server", "confirm_delete_mcp_server")
 }
 
 function DiagnosticsButton({ name, diagnostics }) {
@@ -318,19 +275,17 @@ function skillDescription(value, row) {
 
 export const SettingsDataGrid = createDuskmoonDataGrid({
   mountRoot: mountGrid,
-  actionIcons: { plus: gridIcon("settings-grid-icon-plus") },
+  actionIcons: { plus: gridIcon("plus") },
   renderers: {
     code: (value) => h("code", { className: "break-all text-xs" }, value),
-    credentialActions: (_, row) => rowActions(row, "credential", "edit_credential", "confirm_delete_credential"),
+    credentialActions: (_, row) => editDeleteActions(row, "credential", "edit_credential", "confirm_delete_credential"),
     mcpActions,
     sourceBadge,
     marketplaceOrigin,
-    marketplaceEnabled,
     marketplaceActions,
     skillSelection,
     pluginSelection,
-    skillEnabled,
-    pluginEnabled,
+    skillActions,
     pluginActions,
     skillDescription,
     skillName,

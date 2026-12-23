@@ -106,27 +106,20 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           ),
           SettingsDataGrid.column(:url, "Marketplace URL", minWidth: 280, renderer: "code"),
           SettingsDataGrid.column(:credential, "Credential", width: 130),
-          SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled"],
-            width: 104,
-            renderer: "marketplaceEnabled"
-          ),
-          SettingsDataGrid.action_column("marketplaceActions", 96)
+          SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled"], width: 104),
+          SettingsDataGrid.action_column("marketplaceActions", 112)
         ]
       )
 
     ~H"""
     <section id={@id} class="min-w-0 space-y-4">
-      <svg class="hidden" aria-hidden="true">
-        <.dm_mdi id="marketplace-edit-icon" name="pencil-outline" width="24" height="24" />
-        <.dm_mdi id="marketplace-delete-icon" name="delete-outline" width="24" height="24" />
-      </svg>
       <.form for={@form} id="plugin-marketplace-form" phx-target={@myself} phx-submit="save_marketplace" class="flex flex-wrap items-end gap-3">
         <.dm_input field={@form[:registryUrl]} type="url" label="Marketplace URL" placeholder="https://backplane.gsmlg.net/marketplaces/backplane" required class="min-w-0 grow" />
         <.dm_select field={@form[:credentialId]} label="Credential" options={@options} />
         <.dm_btn type="submit" variant="primary">Add marketplace</.dm_btn>
       </.form>
       <p :if={@error} id="marketplace-error" role="alert" class="text-error">{@error}</p>
-      <.live_component module={SettingsDataGrid} id="plugin-marketplaces-grid" rows={@rows} columns={@columns} />
+      <.live_component module={SettingsDataGrid} id="plugin-marketplaces-grid" rows={@rows} columns={@columns} status_event="toggle_marketplace" />
       <.dm_modal :if={@editing_marketplace} id="marketplace-credential-modal" phx-hook="ModalHook" size="md" hide_close={true}>
         <:title>Configure marketplace credential</:title>
         <:body>
@@ -190,21 +183,31 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           ),
           SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled"],
             width: 104,
-            renderer: "pluginEnabled",
             sort: %{directions: ["asc", "desc"]}
           ),
-          SettingsDataGrid.action_column("pluginActions", 86)
+          SettingsDataGrid.action_column("pluginActions")
         ]
       )
 
     ~H"""
     <section id={@id} class="min-w-0 space-y-3">
-      <svg class="hidden" aria-hidden="true"><.dm_mdi id="plugin-download-icon" name="download" width="24" height="24" /></svg>
       <div class="flex flex-wrap items-center gap-2">
         <%= if @rows != [] do %>
           <span id="plugins-selection-count" class="text-xs font-medium text-on-surface-variant" role="status">{@selection_count} selected</span>
-          <.dm_btn id="plugins-enable-selected" type="button" variant="outline" size="sm" phx-click="set_selected_plugins_enabled" phx-value-enabled="true" phx-target={@myself} disabled={@selection_count == 0 or @loading or @busy != nil}>Enable selected<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
-          <.dm_btn id="plugins-disable-selected" type="button" variant="outline" size="sm" phx-click="set_selected_plugins_enabled" phx-value-enabled="false" phx-target={@myself} disabled={@selection_count == 0 or @loading or @busy != nil}>Disable selected<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
+          <.dm_btn
+            :for={action <- ["Enable", "Disable"]}
+            id={"plugins-#{String.downcase(action)}-selected"}
+            type="button"
+            variant="outline"
+            size="sm"
+            confirm_title={"#{action} plugins"}
+            confirm={"#{action} #{@selection_count} selected plugins?"}
+            confirm_text={action}
+            phx-click="set_selected_plugins_enabled"
+            phx-value-enabled={to_string(action == "Enable")}
+            phx-target={@myself}
+            disabled={@selection_count == 0 or @loading or @busy != nil}
+          >{action} selected<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
           <.dm_btn id="plugins-clear-selection" type="button" variant="ghost" size="sm" phx-click="clear_plugin_selection" phx-target={@myself} disabled={@selection_count == 0 or @busy != nil}>Clear<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
         <% end %>
         <.dm_btn id="refresh-plugin-catalogs" type="button" variant="ghost" shape="circle" class="ml-auto p-0" phx-click="refresh_catalogs" phx-target={@myself} disabled={@loading or @busy != nil} aria-label="Refresh plugin catalogs" title="Refresh plugin catalogs">
@@ -221,7 +224,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
       <p :for={{url, _entries, _diagnostics, error} <- @catalogs} :if={error} role="alert" class="break-all text-error">
         {url} · {catalog_error(error)}
       </p>
-      <.live_component module={SettingsDataGrid} id="marketplace-plugins" rows={@rows} columns={@columns} selection_target={@myself} />
+      <.live_component module={SettingsDataGrid} id="marketplace-plugins" rows={@rows} columns={@columns} selection_target={@myself} status_event="toggle_plugin" />
     </section>
     """
   end
@@ -300,15 +303,17 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
     end
   end
 
-  def handle_event("toggle_marketplace", %{"id" => id}, socket) do
+  def handle_event("toggle_marketplace", %{"id" => id, "enabled" => enabled}, socket)
+      when enabled in ["true", "false"] do
     case find_source_by_id(socket.assigns.sources, id) do
       nil ->
         {:noreply, socket}
 
       source ->
-        next_enabled = source["enabled"] == false
-
-        case ConfigManager.set_plugin_marketplace_enabled(source["registryUrl"], next_enabled) do
+        case ConfigManager.set_plugin_marketplace_enabled(
+               source["registryUrl"],
+               enabled == "true"
+             ) do
           :ok ->
             {:noreply, socket |> reload_sources() |> assign(:error, nil)}
 
@@ -372,11 +377,12 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
 
   def handle_event(
         "toggle_plugin",
-        %{"id" => id},
+        %{"id" => id, "enabled" => enabled},
         %{assigns: %{busy: nil, loading: false}} = socket
-      ) do
+      )
+      when enabled in ["true", "false"] do
     rows = Enum.filter(plugin_rows(socket.assigns), &(&1.id == id))
-    run_plugin_actions(socket, rows, :single, &set_enabled(&1, &1.enabled != "Enabled"))
+    run_plugin_actions(socket, rows, :single, &set_enabled(&1, enabled == "true"))
   end
 
   def handle_event(

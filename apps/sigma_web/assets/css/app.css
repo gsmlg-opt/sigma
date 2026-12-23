@@ -226,10 +226,6 @@ input[type="radio"].radio-lg {
   overflow-y: auto;
 }
 
-.skill-grid-switch {
-  --dm-table-control-size: var(--switch-width);
-}
-
 .skill-grid-description {
   max-inline-size: min(24rem, calc(100vw - 2rem));
   overflow-wrap: anywhere;

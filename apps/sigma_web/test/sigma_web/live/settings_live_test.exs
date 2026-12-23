@@ -564,7 +564,7 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert_select_all_checked(html, true)
 
       view
-      |> element("#skills-disable-selected")
+      |> element("#skills-disable-selected-confirm")
       |> render_click()
 
       html = render_async(view, 500)
@@ -588,7 +588,7 @@ defmodule Sigma.Web.SettingsLiveTest do
       assert_select_all_checked(html, true)
 
       view
-      |> element("#skills-enable-selected")
+      |> element("#skills-enable-selected-confirm")
       |> render_click()
 
       html = render_async(view, 500)

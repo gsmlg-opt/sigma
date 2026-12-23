@@ -104,6 +104,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
             </.dm_link>
           </div>
 
+          <SettingsDataGrid.action_icons />
           <.project_skills_tab_content {assigns} />
 
           <div :if={@remote_skill_sources != []} id="remote-skill-sources" class="mt-6 border-t border-outline-variant pt-4">
@@ -135,7 +136,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
     ~H"""
     <div class="space-y-6">
       <p class="text-sm text-on-surface-variant">
-        Global skills available to this repository. Switches here override availability for this project only — use
+        Skills inherit their global status until you override it for this project. Use
         <.dm_link navigate={~p"/settings/skills"} class="link link-primary">
           Settings → Skills
         </.dm_link>
@@ -168,7 +169,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
     ~H"""
     <div class="space-y-6">
       <p class="text-sm text-on-surface-variant">
-        Repository skills are enabled by default; toggles write this project's disabled list.
+        Repository skills are enabled by default. Changes apply only to this project.
       </p>
       <.skills_toolbar {assigns} />
       <.skills_table {assigns} />
@@ -198,6 +199,9 @@ defmodule Sigma.Web.ProjectSkillsLive do
       </.dm_btn>
       <.dm_btn
         id="project-skills-enable-selected"
+        confirm_title="Enable project skills"
+        confirm={"Enable #{@selected_skill_count} selected skills for this project?"}
+        confirm_text="Enable"
         type="button"
         phx-click="set_selected_skills_enabled"
         phx-value-enabled="true"
@@ -210,6 +214,9 @@ defmodule Sigma.Web.ProjectSkillsLive do
       </.dm_btn>
       <.dm_btn
         id="project-skills-disable-selected"
+        confirm_title="Disable project skills"
+        confirm={"Disable #{@selected_skill_count} selected skills for this project?"}
+        confirm_text="Disable"
         type="button"
         phx-click="set_selected_skills_enabled"
         phx-value-enabled="false"
@@ -240,6 +247,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
       :if={@rows != []}
       module={SettingsDataGrid}
       id="project-skills-table"
+      status_event="toggle_skill"
       reset_key={@tab}
       columns={@columns}
       rows={@rows}
@@ -315,48 +323,54 @@ defmodule Sigma.Web.ProjectSkillsLive do
   end
 
   @impl true
-  def handle_event("toggle_skill", %{"name" => name, "enabled" => enabled}, socket) do
-    enabled? = enabled == "true"
-    set_project_skill_enabled(socket.assigns.workdir, name, enabled?)
+  def handle_event("toggle_skill", %{"key" => key, "enabled" => enabled}, socket)
+      when enabled in ["true", "false", "inherit"] do
+    case Enum.find(current_skills_result(socket).skills, &(SkillSelection.dom_key(&1) == key)) do
+      nil ->
+        {:noreply, socket}
 
-    {:noreply,
-     socket
-     |> reload_skills()
-     |> put_flash(:info, skill_status_message(name, enabled?))}
+      skill ->
+        value = if enabled == "inherit", do: :inherit, else: enabled == "true"
+        save_availability(socket, [skill], value, skill_status_message(skill.name, value))
+    end
   end
 
   @impl true
-  def handle_event("set_selected_skills_enabled", %{"enabled" => enabled}, socket) do
+  def handle_event("set_selected_skills_enabled", %{"enabled" => enabled}, socket)
+      when enabled in ["true", "false"] do
     enabled? = enabled == "true"
-    workdir = socket.assigns.workdir
+    selected = socket.assigns.selected_skill_ids
 
-    names =
-      SkillSelection.names(
-        socket.assigns.selected_skill_ids,
-        current_skills_result(socket).skills
+    skills =
+      Enum.filter(
+        current_skills_result(socket).skills,
+        &MapSet.member?(selected, Skills.identity(&1))
       )
 
-    Enum.each(names, &set_project_skill_enabled(workdir, &1, enabled?))
-
-    {:noreply,
-     socket
-     |> assign(:selected_skill_ids, MapSet.new())
-     |> reload_skills()
-     |> put_flash(:info, bulk_skill_status_message(names, enabled?))}
+    save_availability(
+      assign(socket, :selected_skill_ids, MapSet.new()),
+      skills,
+      enabled?,
+      bulk_skill_status_message(skills, enabled?)
+    )
   end
 
-  defp set_project_skill_enabled(workdir, name, true) do
-    disabled =
-      workdir
-      |> RepoManager.disabled_skills()
-      |> List.delete(name)
+  defp save_availability(socket, [], _, message),
+    do: {:noreply, put_flash(socket, :info, message)}
 
-    RepoManager.set_disabled_skills(workdir, disabled)
-  end
+  defp save_availability(socket, skills, value, message) do
+    {plugins, local} = Enum.split_with(skills, &(&1.source == :plugin))
+    value = if socket.assigns.tab == :project and value == true, do: :inherit, else: value
 
-  defp set_project_skill_enabled(workdir, name, false) do
-    disabled = [name | RepoManager.disabled_skills(workdir)]
-    RepoManager.set_disabled_skills(workdir, disabled)
+    case RepoManager.set_availability(
+           socket.assigns.workdir,
+           Enum.map(local, & &1.name),
+           Enum.map(plugins, & &1.component_key),
+           value
+         ) do
+      {:ok, _repo} -> {:noreply, socket |> reload_skills() |> put_flash(:info, message)}
+      {:error, _} -> {:noreply, put_flash(socket, :error, "Could not update project skills.")}
+    end
   end
 
   defp reload_skills(%{assigns: %{workdir: workdir}} = socket) do
@@ -366,7 +380,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
     |> assign(:project_skills, project)
     |> assign(:project_skill_count, count_enabled_skills(project))
     |> assign(:project_skill_total, count_skills(project))
-    |> assign_skill_inventory(workdir, reset: true)
+    |> assign_skill_inventory(workdir)
   end
 
   defp maybe_assign_skill_inventory(socket, workdir) do
@@ -376,13 +390,10 @@ defmodule Sigma.Web.ProjectSkillsLive do
     end
   end
 
-  defp assign_skill_inventory(socket, workdir, opts \\ []) do
-    assign_async(
-      socket,
-      :skill_inventory,
-      fn -> {:ok, %{skill_inventory: load_skill_results(workdir)}} end,
-      opts
-    )
+  defp assign_skill_inventory(socket, workdir) do
+    assign_async(socket, :skill_inventory, fn ->
+      {:ok, %{skill_inventory: load_skill_results(workdir)}}
+    end)
   end
 
   defp skill_view_assigns(assigns) do
@@ -410,7 +421,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
 
   defp load_skill_results(workdir) do
     global = Skills.list_global_for_repository(workdir)
-    plugin_inventory = PluginInventory.skills()
+    plugin_inventory = PluginInventory.skills(workdir)
 
     %{
       project: Skills.list_repository(workdir),
@@ -458,7 +469,14 @@ defmodule Sigma.Web.ProjectSkillsLive do
         description: skill.description,
         enabled: if(skill.enabled?, do: "Enabled", else: "Disabled"),
         disable_model_invocation: to_string(skill.disable_model_invocation?),
-        selectable: not from_plugin?,
+        selectable: true,
+        overridden: skill.overridden?,
+        scope:
+          cond do
+            skill.source == :repository -> "Repository"
+            skill.overridden? -> "Project"
+            true -> "Global"
+          end,
         selected: MapSet.member?(selected_skill_ids, Skills.identity(skill)),
         search_text: skill_search_text(skill)
       }
@@ -469,9 +487,11 @@ defmodule Sigma.Web.ProjectSkillsLive do
     [
       SettingsDataGrid.selection_column("project-skills-select-all"),
       SettingsDataGrid.column(:name, "Name", width: 210, renderer: "pluginName", wrap: true),
-      SettingsDataGrid.enum_column(:enabled, "Enabled", ["Enabled", "Disabled", "Unavailable"],
-        width: 120,
-        renderer: "skillEnabled"
+      SettingsDataGrid.enum_column(:enabled, "Status", ["Enabled", "Disabled", "Unavailable"],
+        width: 120
+      ),
+      SettingsDataGrid.enum_column(:scope, "Setting", ["Global", "Project", "Repository"],
+        width: 120
       ),
       SettingsDataGrid.disable_model_invocation_column(),
       SettingsDataGrid.column(:description, "Description",
@@ -482,7 +502,8 @@ defmodule Sigma.Web.ProjectSkillsLive do
         width: 200,
         renderer: "sourceBadge",
         wrap: true
-      )
+      ),
+      SettingsDataGrid.action_column("skillActions")
     ]
   end
 
@@ -510,6 +531,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
 
   defp skill_status_message(name, true), do: "#{name} enabled for this project"
   defp skill_status_message(name, false), do: "#{name} disabled for this project"
+  defp skill_status_message(name, :inherit), do: "#{name} now follows global settings"
 
   defp bulk_skill_status_message([], _enabled?), do: "No matching skills"
 

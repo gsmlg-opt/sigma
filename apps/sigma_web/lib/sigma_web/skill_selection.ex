@@ -12,12 +12,4 @@ defmodule Sigma.Web.SkillSelection do
 
   def set(selection, identities, true), do: MapSet.union(selection, MapSet.new(identities))
   def set(selection, identities, false), do: MapSet.difference(selection, MapSet.new(identities))
-
-  def names(selection, skills) do
-    skills
-    |> Enum.filter(&MapSet.member?(selection, Skills.identity(&1)))
-    |> Enum.map(& &1.name)
-    |> Enum.uniq()
-    |> Enum.sort()
-  end
 end
