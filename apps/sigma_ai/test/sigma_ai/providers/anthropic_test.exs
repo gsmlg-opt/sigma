@@ -467,6 +467,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
       format: %{"type" => "grammar", "syntax" => "lark", "definition" => "start: /.+/"}
     }
 
+    @search_wire_name "history__search_contents"
     @search_tool %{
       name: "history::search_contents",
       description: "Search history.",
@@ -522,7 +523,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
                  "additionalProperties" => false
                }
 
-        assert search["name"] == wire_alias("history::search_contents")
+        assert search["name"] == @search_wire_name
         assert search["name"] =~ ~r/\A[a-zA-Z0-9_-]{1,64}\z/
         assert String.starts_with?(search["description"], "Search history.")
         assert search["description"] =~ "codex::output_schema"
@@ -541,11 +542,27 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
       end)
     end
 
+    test "keeps a plain tool name when it collides with a projected namespace" do
+      plain = %{@read_tool | name: @search_wire_name}
+
+      with_capture_server(@empty_sse, fn base_url, captured ->
+        Anthropic.stream(%{
+          model: %{id: "claude-test", api: "anthropic-messages", provider: "anthropic"},
+          context: %{messages: [], tools: [@search_tool, plain]},
+          options: [api_key: "test-key", base_url: base_url, receive_timeout: 1_000]
+        })
+        |> Enum.to_list()
+
+        assert [search, read] = Agent.get(captured, & &1["tools"])
+        assert search["name"] == hashed_alias("history::search_contents")
+        assert read["name"] == @search_wire_name
+      end)
+    end
+
     test "decodes streamed custom and namespaced calls to canonical identities" do
       raw = "  *** Begin Patch\r\n+héllo ✓ wörld\n*** End Patch \n"
       wrapper = Formata.JSON.encode!(%{"input" => raw})
       {first, rest} = String.split_at(wrapper, 7)
-      alias_name = wire_alias("history::search_contents")
 
       sse =
         Enum.map(
@@ -592,7 +609,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
               "content_block" => %{
                 "type" => "tool_use",
                 "id" => "toolu_search",
-                "name" => alias_name,
+                "name" => @search_wire_name,
                 "input" => %{}
               }
             },
@@ -744,7 +761,6 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
 
     test "replays custom and namespaced history with exact re-wrapped input" do
       raw = " line one\r\nline ✓ two \n"
-      alias_name = wire_alias("history::search_contents")
 
       messages = [
         %{role: :user, content: "go"},
@@ -803,7 +819,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
                  %{
                    "type" => "tool_use",
                    "id" => "toolu_search",
-                   "name" => alias_name,
+                   "name" => @search_wire_name,
                    "input" => %{"query" => "x"}
                  }
                ]
@@ -860,7 +876,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
         assert %{"messages" => [assistant, _results], "tools" => []} = Agent.get(captured, & &1)
 
         assert [%{"name" => name, "input" => %{"query" => "x"}}] = assistant["content"]
-        assert name == wire_alias("history::search_contents")
+        assert name == @search_wire_name
       end)
     end
 
@@ -1064,7 +1080,7 @@ defmodule Sigma.Ai.Providers.AnthropicTest do
     end)
   end
 
-  defp wire_alias(name) do
+  defp hashed_alias(name) do
     "bp_" <> binary_part(Base.encode16(:crypto.hash(:sha256, name), case: :lower), 0, 60)
   end
 
