@@ -29,7 +29,7 @@ defmodule Sigma.Session.MixProject do
       {:sigma_agent, in_umbrella: true, only: :test},
       {:backplane_skill_protocol, "~> 1.10"},
       {:formata, "~> 0.4"},
-      {:telemetry, "~> 1.0"}
+      {:telemetry, "~> 1.4"}
     ]
   end
 end

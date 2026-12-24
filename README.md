@@ -53,8 +53,7 @@ mix phx.server
 `mix sigma.rel-run` builds the frontend assets, overwrites the `sigma` release for the current Mix environment, and runs it in the foreground.
 
 The QuickBEAM build hooks and macOS pipe broker use the published Backplane
-Runtime dependency locked in `mix.lock` (historically introduced at 1.10.106;
-currently locked at 1.10.121).
+Runtime version recorded in `mix.lock`.
 
 Code Mode uses Backplane's standalone QuickBEAM runner. Setup builds it under
 `_build/<env>/backplane_code_mode_runner`; every `mix release sigma` builds a

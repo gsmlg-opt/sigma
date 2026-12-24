@@ -24,10 +24,10 @@ defmodule Sigma.Ai.MixProject do
 
   defp deps do
     [
-      {:backplane_ai_protocol, "~> 1.10 and >= 1.10.112"},
+      {:backplane_ai_protocol, "~> 1.10"},
       {:http_fetch, "~> 1.0"},
       {:formata, "~> 0.4"},
-      {:telemetry, "~> 1.0"}
+      {:telemetry, "~> 1.4"}
     ]
   end
 end

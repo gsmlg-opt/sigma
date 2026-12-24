@@ -31,23 +31,24 @@ defmodule Sigma.Web.MixProject do
     [
       {:phoenix, "~> 1.8"},
       {:phoenix_live_view, "~> 1.2"},
-      {:phoenix_html, "~> 4.1"},
-      {:phoenix_live_reload, "~> 1.5", only: :dev},
+      {:phoenix_html, "~> 4.4"},
+      {:phoenix_live_reload, "~> 1.7", only: :dev},
       {:formata, "~> 0.4"},
       {:http_fetch, "~> 1.0", only: :test},
       {:http_web_socket, "~> 1.0", only: :test},
       {:gaoxy_http, "~> 0.16"},
       {:websock_adapter, "~> 0.16", hex: :gaoxy_websock_adapter, override: true},
-      {:samgita_protocol, "~> 0.5"},
-      {:samgita_protocol_websocket, "~> 0.5"},
-      {:gettext, "~> 1.0"},
-      {:duskmoon_bundler, "~> 10.0"},
-      {:duskmoon_phoenix, "~> 2.6"},
+      {:samgita_protocol, "~> 0.6"},
+      {:samgita_protocol_websocket, "~> 0.6"},
+      {:gettext, "~> 1.1"},
+      {:duskmoon_bundler, "~> 10.1"},
+      {:duskmoon_phoenix, "~> 2.7"},
+      {:mdex_native, "~> 0.5"},
       {:sigma_agent, in_umbrella: true},
       {:sigma_session, in_umbrella: true},
       {:sigma_logs, in_umbrella: true},
-      {:floki, ">= 0.30.0"},
-      {:lazy_html, ">= 0.1.13"}
+      {:floki, "~> 0.38"},
+      {:lazy_html, "~> 0.1"}
     ]
   end
 end

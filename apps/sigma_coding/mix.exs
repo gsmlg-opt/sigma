@@ -25,9 +25,9 @@ defmodule Sigma.Coding.MixProject do
   defp deps do
     [
       {:sigma_ai, in_umbrella: true},
-      {:backplane_mcp_protocol, "~> 1.1"},
+      {:backplane_mcp_protocol, "~> 1.10"},
       {:formata, "~> 0.4"},
-      {:telemetry, "~> 1.0"}
+      {:telemetry, "~> 1.4"}
     ]
   end
 end

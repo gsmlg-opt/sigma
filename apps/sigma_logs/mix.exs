@@ -24,7 +24,7 @@ defmodule Sigma.Logs.MixProject do
 
   defp deps do
     [
-      {:telemetry, "~> 1.0"},
+      {:telemetry, "~> 1.4"},
       {:phoenix_pubsub, "~> 2.4"}
     ]
   end
