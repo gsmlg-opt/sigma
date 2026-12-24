@@ -31,7 +31,7 @@ defmodule Sigma.Web.SessionDiffComponents do
         aria-controls="session-diff-drawer"
         class="inline-flex items-center gap-1.5"
       >
-        <.dm_mdi name="file-compare" class="h-4 w-4" />
+        <.dm_icon name="ui:file-diff" class="h-4 w-4" />
         <span class="text-xs font-medium">Diff</span>
         <span
           :if={is_binary(@branch) and @branch != ""}
@@ -106,14 +106,14 @@ defmodule Sigma.Web.SessionDiffComponents do
         <header class="flex flex-wrap items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low px-4 py-3">
           <div class="w-full min-w-0 md:flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <.dm_mdi name="file-compare" class="h-4 w-4 shrink-0 text-primary" />
+              <.dm_icon name="ui:file-diff" class="h-4 w-4 shrink-0 text-primary" />
               <h2 class="text-sm font-semibold">Workspace diff</h2>
               <span
                 :if={@summary && is_binary(@summary[:branch])}
                 id="diff-branch-label"
                 class="sigma-session-chip"
               >
-                <.dm_mdi name="source-branch" class="mr-1 h-3.5 w-3.5" />
+                <.dm_icon name="ui:git-branch" class="mr-1 h-3.5 w-3.5" />
                 {@summary.branch}
               </span>
               <.dm_badge :if={@is_worktree} id="diff-worktree-badge" variant="secondary" size="sm">
@@ -174,7 +174,7 @@ defmodule Sigma.Web.SessionDiffComponents do
               disabled={@summary_loading?}
               aria-label="Refresh workspace diff"
             >
-              <.dm_mdi name="refresh" class="h-4 w-4 sm:mr-1" />
+              <.dm_icon name="ui:refresh" class="h-4 w-4 sm:mr-1" />
               <span class="hidden sm:inline">Refresh</span>
             </.dm_btn>
             <.dm_btn
@@ -185,14 +185,14 @@ defmodule Sigma.Web.SessionDiffComponents do
               size="sm"
               aria-label="Close workspace diff"
             >
-              <.dm_mdi name="close" class="h-4 w-4" />
+              <.dm_icon name="ui:close" class="h-4 w-4" />
             </.dm_btn>
           </div>
         </header>
 
         <div :if={@mode == "turns"} id="diff-turns-view" class="flex min-h-0 flex-1 flex-col">
           <div :if={@turn_diffs == []} id="diff-turns-empty" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-sm text-on-surface-variant">
-            <.dm_mdi name="history" class="h-8 w-8 opacity-60" />
+            <.dm_icon name="ui:history" class="h-8 w-8 opacity-60" />
             <p class="font-semibold text-on-surface">No confirmed per-turn patches recorded</p>
             <p class="max-w-md text-xs">
               Per-turn diffs track confirmed <code class="font-mono">apply_patch</code> changes per turn.
@@ -320,7 +320,7 @@ defmodule Sigma.Web.SessionDiffComponents do
         </div>
 
         <div :if={@mode == "workspace" and @summary && @summary.status == :not_git_repo} id="diff-not-git-repo" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-          <.dm_mdi name="folder-outline" class="h-8 w-8 text-on-surface-variant" />
+          <.dm_icon name="ui:folder" class="h-8 w-8 text-on-surface-variant" />
           <p class="text-sm font-semibold">Not a Git repository</p>
           <p class="max-w-md text-xs text-on-surface-variant">
             No Git repository was detected at <code class="font-mono">{@effective_cwd}</code>.
@@ -328,13 +328,14 @@ defmodule Sigma.Web.SessionDiffComponents do
         </div>
 
         <div :if={@mode == "workspace" and @summary && @summary.status == :missing_directory} id="diff-missing-dir" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-          <.dm_mdi name="folder-alert-outline" class="h-8 w-8 text-error" />
+          <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-warning when published. --%>
+          <.dm_icon name="ui:warning-triangle" class="h-8 w-8 text-error" />
           <p class="text-sm font-semibold text-error">Workspace directory not found</p>
           <p class="max-w-md font-mono text-xs text-on-surface-variant">{@effective_cwd}</p>
         </div>
 
         <div :if={@mode == "workspace" and @summary && @summary.status == :error} id="diff-error" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-          <.dm_mdi name="alert-circle-outline" class="h-8 w-8 text-error" />
+          <.dm_icon name="ui:error-circle" class="h-8 w-8 text-error" />
           <p class="text-sm font-semibold text-error">Could not read Git status</p>
           <p class="max-w-md text-xs text-on-surface-variant">{@summary.error}</p>
         </div>
@@ -371,7 +372,7 @@ defmodule Sigma.Web.SessionDiffComponents do
           </div>
 
           <div :if={@counts.total_entries == 0} id="diff-clean-state" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-            <.dm_mdi name="check-circle-outline" class="h-8 w-8 text-success" />
+            <.dm_icon name="ui:check-circle" class="h-8 w-8 text-success" />
             <p class="text-sm font-semibold">Working tree is clean</p>
             <p class="text-xs text-on-surface-variant">
               No staged, unstaged, or untracked changes in this workspace.
@@ -408,7 +409,7 @@ defmodule Sigma.Web.SessionDiffComponents do
 
             <section id="diff-patch-viewer" aria-label="File diff" class="flex min-h-0 flex-col overflow-hidden bg-surface">
               <div :if={is_nil(@selected_file)} id="diff-patch-empty-selection" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-sm text-on-surface-variant">
-                <.dm_mdi name="file-document-outline" class="h-7 w-7 opacity-60" />
+                <.dm_icon name="ui:file-text" class="h-7 w-7 opacity-60" />
                 <p>Select a file to load its patch.</p>
               </div>
 

@@ -14,24 +14,17 @@ const attachmentDrafts = new Map()
 const deliveryLabels = { send: "Send", steer: "Steer current turn", follow_up: "Queue for next turn" }
 const attachmentErrors = { slash_command: "Images cannot be combined with slash commands.", too_many: "Attach no more than four images.", too_large: "Each image must be at most 5 MiB; total at most 10 MiB.", unsupported_type: "Attach PNG, JPEG, GIF or WebP images." }
 
-function ComposerIcon({ kind }) {
-  const paths = {
-    folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
-    laptop: "M4 4h16v13H4ZM2 20h20",
-    shield: "m12 3 8 4v5c0 5-8 9-8 9s-8-4-8-9V7ZM12 8v5M12 16h.01"
-  }
-  return h("svg", {
-    width: 18, height: 18, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
-    strokeWidth: 1.75, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true
-  }, h("path", { d: paths[kind] }))
+function messageIcon(name, size) {
+  return h("svg", { width: size, height: size, viewBox: "0 0 24 24", "aria-hidden": true },
+    h("use", { href: `#message-icon-${name}` }))
 }
 
 function ComposerContext({ metadata, connected, synchronizing, active, label, queue }) {
   const cwd = metadata.cwd
   const project = cwd?.split("/").filter(Boolean).at(-1) || cwd
   return h(Chat.ComposerContext, { "data-session-context": true },
-    project && h(Chat.ComposerContextItem, { icon: h(ComposerIcon, { kind: "folder" }), title: cwd }, project),
-    h(Chat.ComposerContextItem, { icon: h(ComposerIcon, { kind: "laptop" }) }, "Local"),
+    project && h(Chat.ComposerContextItem, { icon: messageIcon("folder", 18), title: cwd }, project),
+    h(Chat.ComposerContextItem, { icon: messageIcon("laptop", 18) }, "Local"),
     active && h(Chat.ComposerContextItem, { role: "status" }, label),
     queue,
     h(Chat.ComposerContextEnd, null,
@@ -59,7 +52,8 @@ function Settings({ metadata, bridge, conversationId, disabled }) {
       id: "access", label: "Access", value: metadata.accessLabel,
       choices: [{ value: metadata.accessLabel, label: metadata.accessLabel, description: metadata.accessDescription, tone: "warning" }]
     })
-    groups.push({ id: "access", label: "Access", settingIds: ["access"], appearance: "access", icon: h(ComposerIcon, { kind: "shield" }) })
+    // WORKAROUND(upstream): duskmoon-dev/design#8. Use shield-alert when published.
+    groups.push({ id: "access", label: "Access", settingIds: ["access"], appearance: "access", icon: messageIcon("shield", 18) })
   }
   if (settings.some((setting) => setting.id === "model")) {
     groups.push({ id: "model", label: "Model settings", settingIds: ["model", "effort"], nestedSettingIds: ["model"], appearance: "model" })
@@ -439,8 +433,8 @@ function MemorySources({ citations, unresolved, reasons }) {
 }
 
 const actionIcons = {
-  copy: "content-copy", edit_message: "pencil-outline", fork_at: "source-branch",
-  prepare_retry: "refresh", retry_message: "refresh", continue_session: "play-outline"
+  copy: "copy", edit_message: "edit", fork_at: "git-branch",
+  prepare_retry: "refresh", retry_message: "refresh", continue_session: "play"
 }
 
 function MessageTime({ timestamp }) {
@@ -453,8 +447,7 @@ function ActionButton({ action, label, title = label, ...props }) {
   return h(Button, {
     ...props, type: "button", appearance: "ghost", shape: "square", size: "sm",
     title, "aria-label": label
-  }, h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", "aria-hidden": true },
-    h("use", { href: `#message-icon-${actionIcons[action]}` })))
+  }, messageIcon(actionIcons[action], 20))
 }
 
 function Actions({ message, bridge, active, connected, synchronizing, admission, setNotice }) {
@@ -535,6 +528,7 @@ function Message(props) {
     ...footer)
 }
 
+// TODO(upstream): duskmoon-dev/duskmoon-web#17. Check the built-in scroll icons after the Web upgrade.
 const chat = createDuskmoonReactChat({ Composer, renderMessage: Message, resumeFollowOnScroll: true })
 export const SigmaReactChat = {
   ...chat,

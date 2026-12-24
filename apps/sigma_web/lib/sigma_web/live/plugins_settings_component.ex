@@ -56,7 +56,7 @@ defmodule Sigma.Web.PluginsSettingsComponent do
           <div class="flex items-center justify-between gap-3">
             <h3 class="text-lg font-semibold">Installation requests</h3>
             <.dm_btn id="plugins-refresh" type="button" variant="ghost" shape="circle" class="p-0" phx-click="refresh_plugins" phx-target={@myself} disabled={@loading} aria-label="Refresh plugin requests" title="Refresh plugin requests">
-              <.dm_mdi name="refresh" width="20" height="20" />
+              <.dm_icon name="ui:refresh" width="20" height="20" />
             </.dm_btn>
           </div>
           <p :if={@notice} role="status" class="text-on-surface-variant">{@notice}</p>

@@ -45,10 +45,10 @@ defmodule Sigma.Web.SettingsDataGrid do
     ~H"""
     <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
       <defs>
-        <.dm_mdi
-          :for={icon <- ~w(plus pencil-outline delete-outline download check-circle-outline close-circle-outline earth)}
+        <.dm_icon
+          :for={icon <- ~w(add edit trash download check-circle close-circle globe warning-triangle)}
           id={"settings-grid-icon-#{icon}"}
-          name={icon}
+          name={"ui:#{icon}"}
           width="24"
           height="24"
         />

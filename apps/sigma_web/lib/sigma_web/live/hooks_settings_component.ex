@@ -222,7 +222,7 @@ defmodule Sigma.Web.HooksSettingsComponent do
               variant="outline"
               size="sm"
             >
-              <:prefix><.dm_mdi name="plus" class="w-4 h-4" /></:prefix>
+              <:prefix><.dm_icon name="ui:add" class="w-4 h-4" /></:prefix>
               Add command
             </.dm_btn>
           </div>
@@ -418,7 +418,7 @@ defmodule Sigma.Web.HooksSettingsComponent do
         class="cursor-pointer text-sm font-semibold"
       >
         <span class="inline-flex items-center gap-2">
-          <.dm_mdi name="help-circle-outline" class="w-4 h-4" />
+          <.dm_icon name="ui:help-circle" class="w-4 h-4" />
           Input & output help
         </span>
       </summary>

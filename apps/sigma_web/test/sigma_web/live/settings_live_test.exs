@@ -48,6 +48,12 @@ defmodule Sigma.Web.SettingsLiveTest do
 
     assert [_] = Floki.find(active_link, "[data-left-menu-label]")
 
+    assert [_] =
+             Floki.find(active_link, ~s(svg[data-icon="ui:server-network"][aria-hidden="true"]))
+
+    assert [_] = Floki.find(inactive_link, ~s(svg[data-icon="ui:sparkles"]))
+    assert [] = Floki.find(tree, ~s([data-icon-missing], [data-icon-provider^="legacy-"]))
+
     assert class_values(active_link) =~ "bg-primary"
     assert class_values(active_link) =~ "text-primary-content"
     assert class_values(active_link) =~ "hover:!opacity-100"

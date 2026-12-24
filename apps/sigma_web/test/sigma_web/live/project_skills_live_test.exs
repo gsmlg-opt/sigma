@@ -243,7 +243,7 @@ defmodule Sigma.Web.ProjectSkillsLiveTest do
         assert [%{"enabled" => "Enabled", "overridden" => true} = row] =
                  grid_rows(view, "project-skills-table")
 
-        assert has_element?(view, "defs #settings-grid-icon-earth")
+        assert has_element?(view, ~s(defs #settings-grid-icon-globe[data-icon="ui:globe"]))
         grid_confirm_status(view, "project-skills-table", row, :inherit)
         render_async(view, 5_000)
 

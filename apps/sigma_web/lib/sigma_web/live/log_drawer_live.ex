@@ -24,7 +24,7 @@ defmodule Sigma.Web.LogDrawerLive do
           phx-target={@myself}
           class="text-surface-content/60 hover:text-surface-content"
         >
-          <.dm_mdi name="close" class="w-5 h-5" />
+          <.dm_icon name="ui:close" class="w-5 h-5" />
         </button>
       </div>
 
@@ -104,7 +104,7 @@ defmodule Sigma.Web.LogDrawerLive do
               phx-target={@myself}
               class="text-surface-content/60 hover:text-surface-content"
             >
-              <.dm_mdi name="close" class="w-5 h-5" />
+              <.dm_icon name="ui:close" class="w-5 h-5" />
             </button>
           </div>
           <div class="flex-1 overflow-auto p-4">

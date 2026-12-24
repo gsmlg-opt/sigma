@@ -81,7 +81,8 @@ defmodule Sigma.Web.ProjectSkillsLive do
               class={"btn btn-sm #{if @tab == :project, do: "btn-primary", else: "btn-ghost"}"}
             >
               <div class="flex items-center gap-2">
-                <.dm_mdi name="folder-code-outline" class="w-4 h-4" />
+                <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-code when published. --%>
+                <.dm_icon name="ui:folder" class="w-4 h-4" />
                 <span>Project Skills</span>
                 <span class="badge badge-sm badge-ghost">
                   {@project_skill_count} / {@project_skill_total}
@@ -93,7 +94,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
               class={"btn btn-sm #{if @tab == :global, do: "btn-primary", else: "btn-ghost"}"}
             >
               <div class="flex items-center gap-2">
-                <.dm_mdi name="earth" class="w-4 h-4" />
+                <.dm_icon name="ui:globe" class="w-4 h-4" />
                 <span>Global Skills</span>
                 <span class="badge badge-sm badge-ghost">
                   {if @skill_inventory.ok?,
@@ -194,7 +195,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
         size="sm"
         disabled={@selected_skill_count == 0}
       >
-        <:prefix><.dm_mdi name="checkbox-blank-off-outline" /></:prefix>
+        <:prefix><.dm_icon name="ui:checkbox-unchecked" /></:prefix>
         Clear
       </.dm_btn>
       <.dm_btn
@@ -209,7 +210,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
         size="sm"
         disabled={@selected_skill_count == 0}
       >
-        <:prefix><.dm_mdi name="check-circle-outline" /></:prefix>
+        <:prefix><.dm_icon name="ui:check-circle" /></:prefix>
         Enable selected
       </.dm_btn>
       <.dm_btn
@@ -224,7 +225,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
         size="sm"
         disabled={@selected_skill_count == 0}
       >
-        <:prefix><.dm_mdi name="close-circle-outline" /></:prefix>
+        <:prefix><.dm_icon name="ui:close-circle" /></:prefix>
         Disable selected
       </.dm_btn>
     </div>
@@ -233,7 +234,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
       :if={@rows == []}
       class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
     >
-      <.dm_mdi name="auto-fix-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
+      <.dm_icon name="ui:sparkles-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
       <p class="font-semibold text-on-surface">
         {if @tab == :global, do: "No global skills found", else: "No project skills found"}
       </p>

@@ -40,8 +40,8 @@ function editDeleteActions(row, prefix, edit, remove) {
   })
 
   return rowActions(
-    action("edit", "Edit", edit, "pencil-outline"),
-    action("delete", "Delete", remove, "delete-outline", "error"),
+    action("edit", "Edit", edit, "edit"),
+    action("delete", "Delete", remove, "trash", "error"),
   )
 }
 
@@ -121,8 +121,8 @@ function mountGrid(element) {
 function statusButton(row, inherit = false) {
   const enabled = row.enabled !== "Enabled"
   const [action, icon] = inherit
-    ? ["Use global settings for", "earth"]
-    : enabled ? ["Enable", "check-circle-outline"] : ["Disable", "close-circle-outline"]
+    ? ["Use global settings for", "globe"]
+    : enabled ? ["Enable", "check-circle"] : ["Disable", "close-circle"]
   const subject = row.server_count > 1
     ? `all ${row.server_count} servers from ${row.plugin_name}`
     : row.marketplace ? `${row.name} from ${row.marketplace}` : row.name || row.url
@@ -165,14 +165,14 @@ function marketplaceOrigin(value, row) {
 }
 
 function marketplaceActions(_, row) {
-  const editButton = actionButton("pencil-outline", `Configure credential for ${row.url}`, {
+  const editButton = actionButton("edit", `Configure credential for ${row.url}`, {
     id: `marketplace-edit-${row.id}`,
     "phx-click": "edit_marketplace",
     "phx-target": String(row.target),
     "phx-value-id": row.id,
   })
 
-  const deleteButton = !row.builtin && actionButton("delete-outline", "Delete marketplace", {
+  const deleteButton = !row.builtin && actionButton("trash", "Delete marketplace", {
     id: `marketplace-delete-${row.id}`,
     color: "error",
     "phx-click": "delete_marketplace",
@@ -207,10 +207,7 @@ function DiagnosticsButton({ name, diagnostics }) {
       "aria-label": label,
       popoverTarget: id,
       onClick: (event) => event.stopPropagation(),
-    }, h("svg", {
-      width: 16, height: 16, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
-      strokeWidth: 2, strokeLinejoin: "round", strokeLinecap: "round", "aria-hidden": true,
-    }, h("path", { d: "M12 3 22 21H2z M12 9v5 M12 17v.1" }))),
+    }, gridIcon("warning-triangle")),
     h("div", {
       id,
       popover: "auto",
@@ -275,7 +272,7 @@ function skillDescription(value, row) {
 
 export const SettingsDataGrid = createDuskmoonDataGrid({
   mountRoot: mountGrid,
-  actionIcons: { plus: gridIcon("plus") },
+  actionIcons: { add: gridIcon("add") },
   renderers: {
     code: (value) => h("code", { className: "break-all text-xs" }, value),
     credentialActions: (_, row) => editDeleteActions(row, "credential", "edit_credential", "confirm_delete_credential"),

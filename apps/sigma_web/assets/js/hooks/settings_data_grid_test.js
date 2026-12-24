@@ -22,13 +22,13 @@ const diagnostics = [
 
 test("every Actions column uses only labeled icon buttons", () => {
   const cases = [
-    ["credentialActions", {}, ["pencil-outline", "delete-outline"]],
-    ["mcpActions", {}, ["pencil-outline", "delete-outline"]],
-    ["mcpActions", { from_plugin: true }, ["check-circle-outline"]],
-    ["marketplaceActions", { url: "https://example.org" }, ["check-circle-outline", "pencil-outline", "delete-outline"]],
-    ["marketplaceActions", { url: "https://example.org", builtin: true }, ["check-circle-outline", "pencil-outline"]],
-    ["pluginActions", { upgrade: true }, ["check-circle-outline", "download"]],
-    ["skillActions", { selectable: true, overridden: true, enabled: "Enabled" }, ["close-circle-outline", "earth"]],
+    ["credentialActions", {}, ["edit", "trash"]],
+    ["mcpActions", {}, ["edit", "trash"]],
+    ["mcpActions", { from_plugin: true }, ["check-circle"]],
+    ["marketplaceActions", { url: "https://example.org" }, ["check-circle", "edit", "trash"]],
+    ["marketplaceActions", { url: "https://example.org", builtin: true }, ["check-circle", "edit"]],
+    ["pluginActions", { upgrade: true }, ["check-circle", "download"]],
+    ["skillActions", { selectable: true, overridden: true, enabled: "Enabled" }, ["close-circle", "globe"]],
   ]
 
   for (const [renderer, props, icons] of cases) {
@@ -90,6 +90,7 @@ test("plugin actions distinguish grouped MCP activation from unavailable actions
 test("skills with diagnostics keep their preview and expose each diagnostic as text", () => {
   const html = renderToStaticMarkup(gridCell("skillName", { ...row, diagnostics }))
   expect(html).toContain('phx-click="preview_skill"')
+  expect(html).toContain('href="#settings-grid-icon-warning-triangle"')
   expect(html).toMatch(/<button[^>]*aria-label="[^"]*Examples[^"]*"[^>]*>/)
   expect(html).toContain('popover="auto"')
   const entries = Array.from(html.matchAll(/<li\b[^>]*>(.*?)<\/li>/gs), ([, entry]) => entry)

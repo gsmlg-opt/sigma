@@ -29,7 +29,7 @@ defmodule Sigma.Web.SessionReviewComponents do
         aria-controls="session-review-drawer"
         class="inline-flex items-center gap-1.5"
       >
-        <.dm_mdi name="code-tags-check" class="h-4 w-4" />
+        <.dm_icon name="ui:code-check" class="h-4 w-4" />
         <span class="text-xs font-medium">Review</span>
         <span
           :if={@running_count > 0}
@@ -94,7 +94,7 @@ defmodule Sigma.Web.SessionReviewComponents do
         <header class="flex items-center justify-between gap-3 border-b border-outline-variant bg-surface-container-low px-4 py-3">
           <div class="min-w-0">
             <div class="flex items-center gap-2">
-              <.dm_mdi name="code-tags-check" class="h-4 w-4 text-primary" />
+              <.dm_icon name="ui:code-check" class="h-4 w-4 text-primary" />
               <h2 class="text-sm font-semibold">Standalone code review</h2>
               <.dm_badge size="sm" variant="secondary">Read-only</.dm_badge>
             </div>
@@ -110,7 +110,7 @@ defmodule Sigma.Web.SessionReviewComponents do
             size="sm"
             aria-label="Close code review"
           >
-            <.dm_mdi name="close" class="h-4 w-4" />
+            <.dm_icon name="ui:close" class="h-4 w-4" />
           </.dm_btn>
         </header>
 
@@ -187,7 +187,7 @@ defmodule Sigma.Web.SessionReviewComponents do
                 size="sm"
                 disabled={@model_unavailable}
               >
-                <.dm_mdi name="play" class="mr-1 h-3.5 w-3.5" /> Start review
+                <.dm_icon name="ui:play" class="mr-1 h-3.5 w-3.5" /> Start review
               </.dm_btn>
             </div>
 
@@ -337,7 +337,7 @@ defmodule Sigma.Web.SessionReviewComponents do
                 id="review-zero-findings"
                 class="flex items-center gap-2 rounded-lg border border-success/30 bg-success/10 p-4 text-sm text-success"
               >
-                <.dm_mdi name="check-circle-outline" class="h-5 w-5" />
+                <.dm_icon name="ui:check-circle" class="h-5 w-5" />
                 <span>Zero findings — no concrete defects were reported for this target.</span>
               </div>
 

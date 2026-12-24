@@ -184,7 +184,7 @@ defmodule Sigma.Web.SettingsLive do
             aria-current={if @nav_action == action, do: if(action == :general, do: "location", else: "page")}
             class={settings_nav_class(@nav_action, action)}
           >
-            <.dm_mdi name={icon} class="size-5 shrink-0" aria-hidden="true" />
+            <.dm_icon name={icon} class="size-5 shrink-0" />
             <span data-left-menu-label>{label}</span>
           </.dm_link>
         </:menu>
@@ -298,23 +298,23 @@ defmodule Sigma.Web.SettingsLive do
 
   defp settings_navigation do
     [
-      {:general, "General", "cog-outline", ~p"/settings/providers"},
-      {:plugins, "Plugins", "puzzle-outline", ~p"/settings/plugins"},
-      {:skills, "Skills", "auto-fix", ~p"/settings/skills"},
-      {:memory, "Memory", "brain", ~p"/settings/memory"},
-      {:mcp, "MCP", "server-network-outline", ~p"/settings/mcp"},
-      {:hooks, "Hooks", "hook", ~p"/settings/hooks"}
+      {:general, "General", "ui:settings", ~p"/settings/providers"},
+      {:plugins, "Plugins", "ui:puzzle", ~p"/settings/plugins"},
+      {:skills, "Skills", "ui:sparkles", ~p"/settings/skills"},
+      {:memory, "Memory", "ui:brain", ~p"/settings/memory"},
+      {:mcp, "MCP", "ui:server-network", ~p"/settings/mcp"},
+      {:hooks, "Hooks", "ui:hook", ~p"/settings/hooks"}
     ]
   end
 
   defp general_settings_navigation do
     [
-      {:appearance, "Appearance", "palette-outline", ~p"/settings/appearance"},
-      {:providers, "Providers", "robot-outline", ~p"/settings/providers"},
-      {:models, "Models", "view-grid-outline", ~p"/settings/models"},
-      {:credentials, "Credentials", "key-outline", ~p"/settings/credentials"},
-      {:session_titles, "Session Titles", "format-title", ~p"/settings/session-titles"},
-      {:system_prompt, "Context", "text-box-outline", ~p"/settings/system_prompt"}
+      {:appearance, "Appearance", "ui:palette", ~p"/settings/appearance"},
+      {:providers, "Providers", "ui:agent", ~p"/settings/providers"},
+      {:models, "Models", "ui:grid", ~p"/settings/models"},
+      {:credentials, "Credentials", "ui:key", ~p"/settings/credentials"},
+      {:session_titles, "Session Titles", "ui:heading", ~p"/settings/session-titles"},
+      {:system_prompt, "Context", "ui:file-text", ~p"/settings/system_prompt"}
     ]
   end
 
@@ -336,7 +336,7 @@ defmodule Sigma.Web.SettingsLive do
         >
           <:menu :for={{action, label, icon, path} <- general_settings_navigation()}>
             <.dm_link patch={path} aria-current={if @action == action, do: "page"} class="min-w-0 font-medium hover:!opacity-100">
-              <.dm_mdi name={icon} class="size-4 shrink-0" aria-hidden="true" />
+              <.dm_icon name={icon} class="size-4 shrink-0" />
               <span class="min-w-0 break-words">{label}</span>
             </.dm_link>
           </:menu>
@@ -369,7 +369,7 @@ defmodule Sigma.Web.SettingsLive do
       <:failed>
         <div class="rounded-2xl border border-error/30 bg-error/10 p-6 text-error">
           <div class="flex items-center gap-2 font-bold">
-            <.dm_mdi name="alert-circle-outline" class="w-5 h-5" />
+            <.dm_icon name="ui:error-circle" class="w-5 h-5" />
             <span>Could not load settings data</span>
           </div>
           <p class="mt-2 text-sm">Please try loading this page again.</p>
@@ -404,7 +404,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_card variant="bordered" class="bg-surface-container-low">
         <:title>
           <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="palette-outline" class="w-5 h-5 text-primary" />
+            <.dm_icon name="ui:palette" class="w-5 h-5 text-primary" />
             <span>Theme</span>
           </div>
         </:title>
@@ -423,7 +423,7 @@ defmodule Sigma.Web.SettingsLive do
 
       <div class="bg-primary/5 rounded-2xl p-6 border border-primary/10 text-sm space-y-3">
         <div class="flex items-center gap-2 text-primary font-bold">
-          <.dm_mdi name="information-outline" class="w-5 h-5" />
+          <.dm_icon name="ui:info-circle" class="w-5 h-5" />
           <span>About Themes</span>
         </div>
         <p class="text-on-surface-variant leading-relaxed">
@@ -658,7 +658,7 @@ defmodule Sigma.Web.SettingsLive do
           variant="primary"
           size="sm"
         >
-          <:prefix><.dm_mdi name="plus" /></:prefix>
+          <:prefix><.dm_icon name="ui:add" /></:prefix>
           New Provider
         </.dm_btn>
       </div>
@@ -667,7 +667,9 @@ defmodule Sigma.Web.SettingsLive do
         :if={Enum.empty?(@providers)}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
-        <.dm_mdi name="robot-off-outline" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
+        <%!-- TODO(upstream): duskmoon-dev/design#8. Use agent-off when published. --%>
+        <%!-- WORKAROUND(upstream): duskmoon-dev/design#8. Keep the agent and empty-state label together. --%>
+        <.dm_icon name="ui:agent" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
         <p class="font-semibold text-on-surface">No providers configured</p>
       </div>
 
@@ -691,7 +693,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_modal :if={@form} id="provider-settings-modal" phx-hook="ModalHook" size="lg" hide_close={true}>
         <:title>
           <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="robot-outline" class="w-6 h-6 text-primary" />
+            <.dm_icon name="ui:agent" class="w-6 h-6 text-primary" />
             <span>{if @form["mode"] == "new", do: "New Provider", else: "Edit Provider"}</span>
           </div>
         </:title>
@@ -776,7 +778,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_modal :if={@deleting_provider} id="delete-provider-modal" phx-hook="ModalHook">
         <:title>
           <div class="flex items-center gap-2 text-error">
-            <.dm_mdi name="alert-circle-outline" class="w-6 h-6" />
+            <.dm_icon name="ui:error-circle" class="w-6 h-6" />
             <span>Delete Provider</span>
           </div>
         </:title>
@@ -867,7 +869,7 @@ defmodule Sigma.Web.SettingsLive do
           name: "add_credential",
           label: "Add Key",
           description: "Add an API credential.",
-          icon: "plus",
+          icon: "add",
           primary: true
         }}
       />
@@ -875,7 +877,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_modal :if={@form} id="credential-settings-modal" phx-hook="ModalHook" size="md" hide_close={true}>
         <:title>
           <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="key-outline" class="w-6 h-6 text-primary" />
+            <.dm_icon name="ui:key" class="w-6 h-6 text-primary" />
             <span>{if @form["mode"] == "new", do: "New Credential", else: "Edit Credential"}</span>
           </div>
         </:title>
@@ -926,7 +928,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_modal :if={@deleting_credential} id="delete-credential-modal" phx-hook="ModalHook">
         <:title>
           <div class="flex items-center gap-2 text-error">
-            <.dm_mdi name="alert-circle-outline" class="w-6 h-6" />
+            <.dm_icon name="ui:error-circle" class="w-6 h-6" />
             <span>Delete Credential</span>
           </div>
         </:title>
@@ -1020,7 +1022,7 @@ defmodule Sigma.Web.SettingsLive do
     ~H"""
     <section id="skill-detail" class="min-w-0 space-y-6" phx-mounted={JS.focus(to: "#skill-detail-back")}>
       <button id="skill-detail-back" type="button" phx-click="close_skill_preview" class="inline-flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
-        <.dm_mdi name="arrow-left" class="size-4" />
+        <.dm_icon name="ui:arrow-left" class="size-4" />
         Back to Skills
       </button>
       <header class="flex flex-wrap items-center gap-3">
@@ -1140,7 +1142,7 @@ defmodule Sigma.Web.SettingsLive do
             size="sm"
             disabled={@selected_skill_count == 0}
           >
-            <:prefix><.dm_mdi name="checkbox-blank-off-outline" /></:prefix>
+            <:prefix><.dm_icon name="ui:checkbox-unchecked" /></:prefix>
             Clear
           </.dm_btn>
           <.dm_btn
@@ -1155,7 +1157,7 @@ defmodule Sigma.Web.SettingsLive do
             size="sm"
             disabled={@selected_skill_count == 0}
           >
-            <:prefix><.dm_mdi name="check-circle-outline" /></:prefix>
+            <:prefix><.dm_icon name="ui:check-circle" /></:prefix>
             Enable selected
           </.dm_btn>
           <.dm_btn
@@ -1170,7 +1172,7 @@ defmodule Sigma.Web.SettingsLive do
             size="sm"
             disabled={@selected_skill_count == 0}
           >
-            <:prefix><.dm_mdi name="close-circle-outline" /></:prefix>
+            <:prefix><.dm_icon name="ui:close-circle" /></:prefix>
             Disable selected
           </.dm_btn>
       </div>
@@ -1179,7 +1181,7 @@ defmodule Sigma.Web.SettingsLive do
         :if={@rows == []}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
-        <.dm_mdi name="auto-fix-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
+        <.dm_icon name="ui:sparkles-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
         <p class="font-semibold text-on-surface">No skills found</p>
       </div>
 
@@ -1297,7 +1299,7 @@ defmodule Sigma.Web.SettingsLive do
           name: "new_mcp_server",
           label: "New Server",
           description: "Add an MCP server.",
-          icon: "plus",
+          icon: "add",
           primary: true
         }}
       />
@@ -1305,7 +1307,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_modal :if={@form} id="mcp-server-modal" phx-hook="ModalHook" size="xl" hide_close={true}>
         <:title>
           <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="server-network-outline" class="w-6 h-6 text-primary" />
+            <.dm_icon name="ui:server-network" class="w-6 h-6 text-primary" />
             <span>{if @form["mode"] == "new", do: "New MCP Server", else: "Edit MCP Server"}</span>
           </div>
         </:title>
@@ -1463,7 +1465,7 @@ defmodule Sigma.Web.SettingsLive do
       <.dm_modal :if={@deleting_server_id} id="delete-mcp-server-modal" phx-hook="ModalHook">
         <:title>
           <div class="flex items-center gap-2 text-error">
-            <.dm_mdi name="alert-circle-outline" class="w-6 h-6" />
+            <.dm_icon name="ui:error-circle" class="w-6 h-6" />
             <span>Delete MCP Server</span>
           </div>
         </:title>
@@ -1565,7 +1567,7 @@ defmodule Sigma.Web.SettingsLive do
           variant="outline"
           size="xs"
         >
-          <:prefix><.dm_mdi name="plus" class="w-3 h-3" /></:prefix>
+          <:prefix><.dm_icon name="ui:add" class="w-3 h-3" /></:prefix>
           Add
         </.dm_btn>
       </div>
@@ -1623,7 +1625,7 @@ defmodule Sigma.Web.SettingsLive do
             size="sm"
             shape="circle"
           >
-            <.dm_mdi name="minus" class="w-4 h-4" />
+            <.dm_icon name="ui:minus" class="w-4 h-4" />
           </.dm_btn>
         </div>
       </div>

@@ -266,3 +266,7 @@ Architecture contracts, ADRs, feature plans, and archived historical docs live u
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+[Duskmoon UI icons](https://github.com/duskmoon-dev/design/tree/main/icons/ui)
+by Duskmoon design / OpenAI are licensed separately under
+[CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).

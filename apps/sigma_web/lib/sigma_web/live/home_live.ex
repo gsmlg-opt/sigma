@@ -41,19 +41,19 @@ defmodule Sigma.Web.HomeLive do
           <p class="text-on-surface-variant text-lg">Select a project directory to start an agent session.</p>
         </div>
         <.dm_link navigate={~p"/repository/new"} class="btn btn-primary btn-lg" id="add-repo-btn">
-          <.dm_mdi name="plus" class="w-5 h-5" />
+          <.dm_icon name="ui:add" class="w-5 h-5" />
           <span>Add Repository</span>
         </.dm_link>
       </div>
 
       <div :if={@live_action == :index && Enum.empty?(@repos)} class="text-center py-24 bg-surface-container-low rounded-3xl border-2 border-dashed border-outline-variant">
-        <.dm_mdi name="folder-open-outline" class="w-16 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
+        <.dm_icon name="ui:folder-open" class="w-16 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
         <h3 class="text-2xl font-semibold text-on-surface">No repositories added</h3>
         <p class="text-on-surface-variant mt-2 max-w-sm mx-auto">
           Add your first project directory to begin collaborating with ∑.
         </p>
         <.dm_link navigate={~p"/repository/new"} class="btn btn-primary btn-lg mt-8" id="add-first-repo-btn">
-          <.dm_mdi name="plus" class="w-5 h-5" />
+          <.dm_icon name="ui:add" class="w-5 h-5" />
           <span>Add First Repository</span>
         </.dm_link>
       </div>
@@ -68,7 +68,7 @@ defmodule Sigma.Web.HomeLive do
           <:title>
             <div class="flex items-center gap-3 py-1">
               <div class="shrink-0 p-3 bg-primary/10 rounded-xl text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors duration-300">
-                <.dm_mdi name={if is_git_repo?(repo["path"]), do: "git", else: "folder-sync"} class="w-6 h-6" />
+                <.dm_icon name={if is_git_repo?(repo["path"]), do: "ui:git-branch", else: "ui:folder"} class="w-6 h-6" />
               </div>
               <span class="truncate font-bold text-xl tracking-tight" title={repo["name"]}>{repo["name"]}</span>
             </div>
@@ -76,7 +76,7 @@ defmodule Sigma.Web.HomeLive do
 
           <div class="py-3">
             <div class="flex items-center gap-2 text-on-surface-variant opacity-40 mb-1">
-               <.dm_mdi name="map-marker-outline" class="w-3 h-3" />
+               <.dm_icon name="ui:map-pin" class="w-3 h-3" />
                <span class="text-[10px] font-bold uppercase tracking-widest">Local Path</span>
             </div>
             <code class="block rounded-lg border border-outline-variant bg-surface-container p-2 font-mono text-[11px] leading-4 opacity-70" title={repo["path"]}>
@@ -90,7 +90,7 @@ defmodule Sigma.Web.HomeLive do
               class="btn btn-primary w-full"
             >
               <span>Open Project</span>
-              <.dm_mdi name="arrow-right" class="w-4 h-4" />
+              <.dm_icon name="ui:arrow-right" class="w-4 h-4" />
             </.dm_link>
           </:action>
         </.dm_card>
@@ -100,7 +100,7 @@ defmodule Sigma.Web.HomeLive do
       <div :if={@live_action == :add} class="w-full">
         <div class="mb-8 flex items-center gap-4 text-on-surface">
            <.dm_link navigate={~p"/"} class="btn btn-ghost btn-sm btn-circle">
-             <.dm_mdi name="arrow-left" class="w-5 h-5" />
+             <.dm_icon name="ui:arrow-left" class="w-5 h-5" />
            </.dm_link>
            <h1 class="text-3xl font-bold font-display">Add Project Repository</h1>
         </div>
@@ -121,11 +121,11 @@ defmodule Sigma.Web.HomeLive do
 
             <div class="flex items-center gap-2 mb-4 p-2 bg-surface-container-high rounded-lg border border-outline-variant">
               <.dm_btn id="browser-up-btn" phx-click="browser_up" variant="ghost" size="xs">
-                <.dm_mdi name="arrow-up" class="w-4 h-4" />
+                <.dm_icon name="ui:arrow-up" class="w-4 h-4" />
               </.dm_btn>
               <div class="text-xs font-mono truncate flex-1 text-on-surface-variant">{@browsing_path}</div>
               <.dm_chip :if={is_git_repo?(@browsing_path)} id="is-git-badge" color="success" size="sm">
-                <.dm_mdi name="git" class="w-4 h-4" />
+                <.dm_icon name="ui:git-branch" class="w-4 h-4" />
               </.dm_chip>
             </div>
 
@@ -135,10 +135,10 @@ defmodule Sigma.Web.HomeLive do
                    phx-click="browser_select" 
                    phx-value-name={entry.name}
                    class="flex items-center gap-3 p-3 hover:bg-primary/5 cursor-pointer group transition-colors text-on-surface">
-                <.dm_mdi name={if entry.is_dir, do: "folder", else: "file-outline"} 
+                <.dm_icon name={if entry.is_dir, do: "ui:folder", else: "ui:file"}
                          class={["w-5 h-5 shrink-0", if(entry.is_dir, do: "text-secondary", else: "text-on-surface-variant opacity-40")]} />
                 <span class={"text-sm truncate flex-1 #{if !entry.is_dir, do: "opacity-60"}"}>{entry.name}</span>
-                <.dm_mdi :if={entry.is_dir} name="chevron-right" class="w-4 h-4 opacity-0 group-hover:opacity-40 transition-opacity" />
+                <.dm_icon :if={entry.is_dir} name="ui:chevron-right" class="w-4 h-4 opacity-0 group-hover:opacity-40 transition-opacity" />
               </div>
             </div>
 
@@ -148,7 +148,7 @@ defmodule Sigma.Web.HomeLive do
                  {@browsing_path}
               </div>
               <div :if={@error} class="text-error text-sm mt-2 flex items-center gap-1 font-medium">
-                <.dm_mdi name="alert-circle" class="w-4 h-4" />
+                <.dm_icon name="ui:error-circle" class="w-4 h-4" />
                 {@error}
               </div>
             </div>
@@ -166,7 +166,9 @@ defmodule Sigma.Web.HomeLive do
       <div :if={@live_action == :index} class="mt-16 grid grid-cols-1 md:grid-cols-3 gap-8 border-t border-outline-variant pt-12">
         <.dm_card class="h-full">
           <div class="flex flex-col items-center text-center p-6">
-            <.dm_mdi name="lightbulb-outline" class="w-8 h-8 text-warning mb-4" />
+            <%!-- TODO(upstream): duskmoon-dev/design#7. Use the lightbulb when published. --%>
+            <%!-- WORKAROUND(upstream): duskmoon-dev/design#7. Brain identifies the reasoner meanwhile. --%>
+            <.dm_icon name="ui:brain" class="w-8 h-8 text-warning mb-4" />
             <h3 class="font-bold text-lg mb-2">Multi-Turn Reasoner</h3>
             <p class="text-on-surface-variant text-sm leading-relaxed">
               ∑ thinks in steps, explains its plan, and iterates until the task is complete.
@@ -175,7 +177,7 @@ defmodule Sigma.Web.HomeLive do
         </.dm_card>
         <.dm_card class="h-full">
           <div class="flex flex-col items-center text-center p-6">
-            <.dm_mdi name="shield-check-outline" class="w-8 h-8 text-success mb-4" />
+            <.dm_icon name="ui:shield-check" class="w-8 h-8 text-success mb-4" />
             <h3 class="font-bold text-lg mb-2">Human-in-the-Loop</h3>
             <p class="text-on-surface-variant text-sm leading-relaxed">
               Restricted operations like bash commands or file edits require your explicit approval.
@@ -184,7 +186,7 @@ defmodule Sigma.Web.HomeLive do
         </.dm_card>
         <.dm_card class="h-full">
           <div class="flex flex-col items-center text-center p-6">
-            <.dm_mdi name="source-branch" class="w-8 h-8 text-primary mb-4" />
+            <.dm_icon name="ui:git-branch" class="w-8 h-8 text-primary mb-4" />
             <h3 class="font-bold text-lg mb-2">Time-Travel Debugging</h3>
             <p class="text-on-surface-variant text-sm leading-relaxed">
               Fork any session at any point to explore multiple solutions simultaneously.

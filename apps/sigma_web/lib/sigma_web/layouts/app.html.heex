@@ -7,13 +7,15 @@
   </:after_title>
   <:user_profile>
     <div class="flex items-center gap-2 ml-2 pl-2 md:gap-4 md:ml-6 md:pl-6 border-l border-primary-container/30">
+      <%!-- TODO(upstream): duskmoon-dev/design#18. Use solid Home and Bug when selected once published. --%>
+      <%!-- WORKAROUND(upstream): duskmoon-dev/design#18. Keep outlines and the active background. --%>
       <.dm_link
         navigate={~p"/"}
         aria-label="Home"
         title="Home"
         class={["flex items-center justify-center p-2 rounded-full hover:bg-primary-content/10 transition-colors", @active_tab == :home && "text-primary-content bg-primary-content/20", @active_tab != :home && "text-primary-content/70 hover:text-primary-content"]}
       >
-        <.dm_mdi name={if @active_tab == :home, do: "home", else: "home-outline"} class="w-6 h-6" />
+        <.dm_icon name="ui:home" class="w-6 h-6" />
       </.dm_link>
       <.dm_link
         navigate={~p"/settings"}
@@ -21,7 +23,7 @@
         title="Settings"
         class={["flex items-center justify-center p-2 rounded-full hover:bg-primary-content/10 transition-colors", @active_tab == :settings && "text-primary-content bg-primary-content/20", @active_tab != :settings && "text-primary-content/70 hover:text-primary-content"]}
       >
-        <.dm_mdi name={if @active_tab == :settings, do: "cog", else: "cog-outline"} class="w-6 h-6" />
+        <.dm_icon name="ui:settings" variant={if @active_tab == :settings, do: "solid", else: "outline"} class="w-6 h-6" />
       </.dm_link>
       <%= if assigns[:logs_available] do %>
         <button
@@ -35,7 +37,7 @@
             !assigns[:show_logs] && "text-primary-content/70 hover:text-primary-content"
           ]}
         >
-          <.dm_mdi name={if assigns[:show_logs], do: "bug", else: "bug-outline"} class="w-6 h-6" />
+          <.dm_icon name="ui:bug" class="w-6 h-6" />
         </button>
       <% end %>
     </div>

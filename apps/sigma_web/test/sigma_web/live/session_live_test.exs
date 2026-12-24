@@ -1122,6 +1122,15 @@ defmodule Sigma.Web.SessionLiveTest do
     assert html =~ ~s(href="/repository/#{@encoded_workdir}/skills")
     assert_session_sidebar_order(html)
 
+    document = Floki.parse_document!(html)
+
+    for icon <- ~w(copy edit git-branch refresh play folder laptop shield) do
+      assert [svg] = Floki.find(document, "defs #message-icon-#{icon}")
+      assert Floki.attribute(svg, "data-icon") == ["ui:#{icon}"]
+    end
+
+    assert [] = Floki.find(document, ~s([data-icon-missing], [data-icon-provider^="legacy-"]))
+
     assert html =~ ~s(id="session-panels")
     assert html =~ ~s(phx-hook="SessionPanels")
     assert html =~ ~s(data-session-panel="navigation")
@@ -1463,6 +1472,11 @@ defmodule Sigma.Web.SessionLiveTest do
     assert html =~ ~s(popovertarget="session-menu-UFIjNQ")
     assert html =~ ~s(data-anchor="#session-menu-btn-UFIjNQ")
     refute html =~ ~s(data-anchor="#session-menu-btn-PR#5")
+
+    assert html
+           |> Floki.parse_document!()
+           |> Floki.find("#session-menu-UFIjNQ [data-menu-icon]")
+           |> Floki.attribute("data-icon") == ~w(ui:edit ui:git-branch ui:archive ui:trash)
   end
 
   test "renders basename session id with hash", %{conn: conn} do

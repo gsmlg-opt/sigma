@@ -251,10 +251,11 @@ defmodule Sigma.Web.PluginsSettingsLiveTest do
     assert has_element?(view, "[role=tab]", "Plugins")
 
     document = Floki.parse_document!(render(view))
-    icons = ~w(check-circle-outline close-circle-outline pencil-outline delete-outline download)
+    icons = ~w(add edit trash download check-circle close-circle globe warning-triangle)
 
     for icon <- icons do
-      assert [_] = Floki.find(document, "defs #settings-grid-icon-#{icon}")
+      assert [svg] = Floki.find(document, "defs #settings-grid-icon-#{icon}")
+      assert Floki.attribute(svg, "data-icon") == ["ui:#{icon}"]
     end
 
     assert Enum.map(grid_rows(view, "plugin-marketplaces-grid"), & &1["url"]) ==

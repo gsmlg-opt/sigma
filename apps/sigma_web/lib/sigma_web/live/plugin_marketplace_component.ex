@@ -211,7 +211,7 @@ defmodule Sigma.Web.PluginMarketplaceComponent do
           <.dm_btn id="plugins-clear-selection" type="button" variant="ghost" size="sm" phx-click="clear_plugin_selection" phx-target={@myself} disabled={@selection_count == 0 or @busy != nil}>Clear<%= if @selection_count > 0, do: " (#{@selection_count})" %></.dm_btn>
         <% end %>
         <.dm_btn id="refresh-plugin-catalogs" type="button" variant="ghost" shape="circle" class="ml-auto p-0" phx-click="refresh_catalogs" phx-target={@myself} disabled={@loading or @busy != nil} aria-label="Refresh plugin catalogs" title="Refresh plugin catalogs">
-          <.dm_mdi name="refresh" width="20" height="20" />
+          <.dm_icon name="ui:refresh" width="20" height="20" />
         </.dm_btn>
       </div>
       <p :if={@loading} role="status">Loading plugins…</p>

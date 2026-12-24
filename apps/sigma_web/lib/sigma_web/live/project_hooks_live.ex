@@ -56,7 +56,7 @@ defmodule Sigma.Web.ProjectHooksLive do
 
             <.dm_link navigate={~p"/settings/hooks"} class="btn btn-ghost btn-sm shrink-0">
               <div class="flex items-center gap-2">
-                <.dm_mdi name="hook" class="w-4 h-4" />
+                <.dm_icon name="ui:hook" class="w-4 h-4" />
                 <span>Global Hooks</span>
               </div>
             </.dm_link>

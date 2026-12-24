@@ -25,7 +25,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
         aria-label={catalog_title(@catalog)}
         aria-expanded={to_string(@panel_open?)}
       >
-        <.dm_mdi name="console-line" class="h-4 w-4" />
+        <.dm_icon name="ui:terminal" class="h-4 w-4" />
         <span class="sr-only">{catalog_title(@catalog)}</span>
       </.dm_btn>
       <span
@@ -74,7 +74,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
       <div id="session-terminal-resize-handle" class="sigma-terminal-resize-handle" aria-hidden="true"></div>
       <div class="sigma-terminal-toolbar">
         <div class="sigma-terminal-title" title={catalog_title(@catalog)}>
-          <.dm_mdi name="console-line" class="h-4 w-4" />
+          <.dm_icon name="ui:terminal" class="h-4 w-4" />
           <span :if={@entries == []}>Terminals</span>
           <span class="sr-only" role="status">{catalog_title(@catalog)}</span>
         </div>
@@ -98,11 +98,11 @@ defmodule Sigma.Web.SessionTerminalComponents do
             <span class="sr-only">{state_label(entry)}. {control_label(entry)}. {exit_label(entry)}</span>
           </button>
         </div>
-        <.terminal_icon_button :if={not @unavailable?} id="session-terminal-create-btn" event="terminal_create" label="Create terminal" icon="plus" />
+        <.terminal_icon_button :if={not @unavailable?} id="session-terminal-create-btn" event="terminal_create" label="Create terminal" icon="ui:add" />
         <div class="sigma-terminal-actions">
-          <.terminal_icon_button id="session-terminal-height-btn" label="Adjust terminal height, current automatic" icon="arrow-expand-vertical" action="height" action_value="automatic" />
-          <.terminal_icon_button id="session-terminal-maximize-btn" label="Maximize terminal" icon="arrow-expand-all" action="maximize" action_value="restored" pressed="false" />
-          <.terminal_icon_button id="session-terminal-collapse-btn" event="terminal_collapse" label="Collapse terminal panel" icon="chevron-down" action="collapse" />
+          <.terminal_icon_button id="session-terminal-height-btn" label="Adjust terminal height, current automatic" icon="ui:expand" action="height" action_value="automatic" />
+          <.terminal_icon_button id="session-terminal-maximize-btn" label="Maximize terminal" icon="ui:maximize" action="maximize" action_value="restored" pressed="false" />
+          <.terminal_icon_button id="session-terminal-collapse-btn" event="terminal_collapse" label="Collapse terminal panel" icon="ui:chevron-down" action="collapse" />
         </div>
       </div>
 
@@ -113,7 +113,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
       <div :if={not @unavailable? and @entries == []} class="sigma-terminal-empty">
         <p>No retained terminals.</p>
         <.dm_btn id="session-terminal-empty-create-btn" type="button" phx-click="terminal_create" variant="outline" size="sm">
-          <.dm_mdi name="plus" class="h-4 w-4" /> Create terminal
+          <.dm_icon name="ui:add" class="h-4 w-4" /> Create terminal
         </.dm_btn>
       </div>
 
@@ -158,7 +158,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
               />
               <div class="sigma-terminal-rename-actions">
                 <.dm_btn type="submit" variant="primary" size="xs" shape="square" aria-label="Save terminal name" title="Save terminal name">
-                  <.dm_mdi name="check" class="h-4 w-4" />
+                  <.dm_icon name="ui:check" class="h-4 w-4" />
                   <span class="sr-only">Save terminal name</span>
                 </.dm_btn>
                 <.dm_btn
@@ -172,7 +172,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
                   aria-label="Cancel terminal rename"
                   title="Cancel terminal rename"
                 >
-                  <.dm_mdi name="close" class="h-4 w-4" />
+                  <.dm_icon name="ui:close" class="h-4 w-4" />
                   <span class="sr-only">Cancel terminal rename</span>
                 </.dm_btn>
               </div>
@@ -192,11 +192,12 @@ defmodule Sigma.Web.SessionTerminalComponents do
             </div>
           </div>
           <div class="sigma-terminal-run-actions">
-            <.terminal_icon_button :if={not renaming?(entry)} id={"terminal-rename-#{value(entry, :terminal_id)}"} event="terminal_rename" label={"Rename #{value(entry, :label, "terminal")}"} icon="pencil" value={value(entry, :terminal_id)} />
-            <.terminal_icon_button :if={state(entry) == "running" and value(entry, :controller?) != true} id={"terminal-control-#{value(entry, :terminal_id)}"} event="terminal_take_control" label={"Take control of #{value(entry, :label, "terminal")}"} icon="keyboard" value={value(entry, :terminal_id)} />
-            <.terminal_icon_button :if={restartable?(entry)} id={"terminal-restart-#{value(entry, :terminal_id)}"} event="terminal_restart" label={"Restart #{value(entry, :label, "terminal")}; prior screen will be cleared"} icon="restart" value={value(entry, :terminal_id)} confirm="Restart this terminal? The prior run's visible screen will be cleared and commands will not be replayed." />
-            <.terminal_icon_button :if={state(entry) == "cleanup_failed"} id={"terminal-cleanup-retry-#{value(entry, :terminal_id)}"} event="terminal_cleanup_retry" label={"Retry cleanup for #{value(entry, :label, "terminal")}"} icon="refresh" value={value(entry, :terminal_id)} />
-            <.terminal_icon_button id={"terminal-close-#{value(entry, :terminal_id)}"} event="terminal_close" label={"Close #{value(entry, :label, "terminal")}"} icon="close" value={value(entry, :terminal_id)} confirm={close_confirmation(entry)} />
+            <.terminal_icon_button :if={not renaming?(entry)} id={"terminal-rename-#{value(entry, :terminal_id)}"} event="terminal_rename" label={"Rename #{value(entry, :label, "terminal")}"} icon="ui:edit" value={value(entry, :terminal_id)} />
+            <.terminal_icon_button :if={state(entry) == "running" and value(entry, :controller?) != true} id={"terminal-control-#{value(entry, :terminal_id)}"} event="terminal_take_control" label={"Take control of #{value(entry, :label, "terminal")}"} icon="ui:keyboard" value={value(entry, :terminal_id)} />
+            <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use restart when published. --%>
+            <.terminal_icon_button :if={restartable?(entry)} id={"terminal-restart-#{value(entry, :terminal_id)}"} event="terminal_restart" label={"Restart #{value(entry, :label, "terminal")}; prior screen will be cleared"} icon="ui:refresh" value={value(entry, :terminal_id)} confirm="Restart this terminal? The prior run's visible screen will be cleared and commands will not be replayed." />
+            <.terminal_icon_button :if={state(entry) == "cleanup_failed"} id={"terminal-cleanup-retry-#{value(entry, :terminal_id)}"} event="terminal_cleanup_retry" label={"Retry cleanup for #{value(entry, :label, "terminal")}"} icon="ui:refresh" value={value(entry, :terminal_id)} />
+            <.terminal_icon_button id={"terminal-close-#{value(entry, :terminal_id)}"} event="terminal_close" label={"Close #{value(entry, :label, "terminal")}"} icon="ui:close" value={value(entry, :terminal_id)} confirm={close_confirmation(entry)} />
           </div>
         </header>
         <p :if={state(entry) == "cleanup_failed"} class="sigma-terminal-notice is-error" role="status">Cleanup needs confirmation before this terminal can be removed.</p>
@@ -220,7 +221,7 @@ defmodule Sigma.Web.SessionTerminalComponents do
   defp terminal_icon_button(assigns) do
     ~H"""
     <.dm_btn id={@id} type="button" phx-click={@event} phx-value-terminal_id={@value} data-terminal-action={@action} data-terminal-action-value={@action_value} variant="ghost" size="xs" shape="square" aria-label={@label} aria-pressed={@pressed} title={@label} confirm={@confirm} confirm_title="Confirm terminal action">
-      <.dm_mdi name={@icon} class="h-4 w-4" />
+      <.dm_icon name={@icon} class="h-4 w-4" />
       <span class="sr-only" data-terminal-action-label={@action != nil}>{@label}</span>
     </.dm_btn>
     """

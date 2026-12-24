@@ -60,7 +60,8 @@ defmodule Sigma.Web.ProjectSettingsLive do
           <.dm_card :if={@repo} variant="bordered" class="mb-8 bg-surface-container-low">
             <:title>
               <div class="flex items-center gap-3 py-1">
-                <.dm_mdi name="folder-edit-outline" class="w-5 h-5 text-primary" />
+                <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-edit when published. --%>
+                <.dm_icon name="ui:edit" class="w-5 h-5 text-primary" />
                 <span class="font-bold text-lg">General</span>
               </div>
             </:title>
@@ -87,7 +88,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
 
               <div class="space-y-3">
                 <div class="flex items-center gap-2 text-on-surface">
-                  <.dm_mdi name="server-network-outline" class="w-5 h-5 text-primary" />
+                  <.dm_icon name="ui:server-network" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">MCP Servers</span>
                 </div>
 
@@ -153,7 +154,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
               </div>
 
               <div :if={@error} class="bg-error/10 border border-error rounded-lg p-3 text-error text-sm flex items-center gap-2">
-                <.dm_mdi name="alert-circle" class="w-4 h-4" />
+                <.dm_icon name="ui:error-circle" class="w-4 h-4" />
                 {@error}
               </div>
 
@@ -171,7 +172,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
           <.dm_card :if={@repo} variant="bordered" class="bg-surface-container-low border-error/40">
             <:title>
               <div class="flex items-center gap-3 py-1">
-                <.dm_mdi name="alert-octagon-outline" class="w-5 h-5 text-error" />
+                <.dm_icon name="ui:warning-triangle" class="w-5 h-5 text-error" />
                 <span class="font-bold text-lg">Danger Zone</span>
               </div>
             </:title>
@@ -187,7 +188,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
                 confirm="Remove this repository from the list? Session files will be kept on disk."
                 confirm_title="Remove Repository"
               >
-                <:prefix><.dm_mdi name="delete-outline" class="w-4 h-4" /></:prefix>
+                <:prefix><.dm_icon name="ui:trash" class="w-4 h-4" /></:prefix>
                 Remove Repository
               </.dm_btn>
             </div>

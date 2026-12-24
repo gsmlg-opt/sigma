@@ -812,7 +812,7 @@ defmodule Sigma.Web.SessionLive do
       <aside id="session-navigation" data-session-panel="navigation" aria-label="Session navigation" class="sigma-session-sidebar hidden w-64 shrink-0 flex-col border-r border-outline-variant bg-surface-container-low text-on-surface md:flex">
         <div class="border-b border-outline-variant p-4">
           <div class="mb-1 flex items-center gap-2">
-            <.dm_mdi name="folder-outline" class="h-4 w-4 opacity-70" />
+            <.dm_icon name="ui:folder" class="h-4 w-4 opacity-70" />
             <span class="text-xs font-bold uppercase tracking-widest opacity-70">Workspace</span>
           </div>
           <h2 class="truncate text-sm font-semibold" title={@workdir}>{Path.basename(@workdir)}</h2>
@@ -834,28 +834,28 @@ defmodule Sigma.Web.SessionLive do
               navigate={~p"/repository/#{@encoded_repository}/settings"}
               class="btn btn-ghost w-full justify-start"
             >
-              <.dm_mdi name="cog-outline" class="mr-1 h-4 w-4" /> Settings
+              <.dm_icon name="ui:settings" class="mr-1 h-4 w-4" /> Settings
             </.dm_link>
             <.dm_link
               id="session-sidebar-skills"
               navigate={~p"/repository/#{@encoded_repository}/skills"}
               class="btn btn-ghost w-full justify-start"
             >
-              <.dm_mdi name="auto-fix" class="mr-1 h-4 w-4" /> Skills
+              <.dm_icon name="ui:sparkles" class="mr-1 h-4 w-4" /> Skills
             </.dm_link>
             <.dm_link
               id="session-sidebar-new-session"
               navigate={~p"/repository/#{@encoded_repository}/sessions/new"}
               class="btn btn-primary w-full justify-start"
             >
-              <.dm_mdi name="plus" class="mr-1 h-4 w-4" /> New Session
+              <.dm_icon name="ui:add" class="mr-1 h-4 w-4" /> New Session
             </.dm_link>
             <.dm_link
               id="session-sidebar-session-list"
               navigate={~p"/repository/#{@encoded_repository}"}
               class="btn btn-ghost w-full justify-start"
             >
-              <.dm_mdi name="format-list-bulleted" class="mr-1 h-4 w-4" /> Session List
+              <.dm_icon name="ui:list" class="mr-1 h-4 w-4" /> Session List
             </.dm_link>
             <.dm_btn
               id="session-terminal-sidebar-open-btn"
@@ -864,7 +864,7 @@ defmodule Sigma.Web.SessionLive do
               variant="ghost"
               class="w-full justify-start"
             >
-              <.dm_mdi name="console-line" class="mr-1 h-4 w-4" /> Terminal
+              <.dm_icon name="ui:terminal" class="mr-1 h-4 w-4" /> Terminal
             </.dm_btn>
           </nav>
         </div>
@@ -897,12 +897,12 @@ defmodule Sigma.Web.SessionLive do
                   "bg-primary text-primary-content font-bold"]}
                 aria-current="page"
               >
-                <.dm_mdi name="chat-outline" class="h-4 w-4 shrink-0 opacity-70" />
+                <.dm_icon name="ui:chat" class="h-4 w-4 shrink-0 opacity-70" />
                 <span class="min-w-0 truncate text-xs" title={session_id}>{session_display_title(s.title, session_id)}</span>
                 <span :if={unnamed_session?(s.title, session_id)} class="font-mono text-[10px] opacity-70">{short_session_id(session_id)}</span>
-                <.dm_mdi
+                <.dm_icon
                   :if={s[:parent_session_id]}
-                  name="source-branch"
+                  name="ui:git-branch"
                   class="h-3 w-3 shrink-0 opacity-70"
                   title={"Forked from #{s.parent_session_id}"}
                 />
@@ -913,12 +913,12 @@ defmodule Sigma.Web.SessionLive do
                 navigate={~p"/repository/#{@encoded_repository}/sessions/#{session_id}"}
                 class="flex min-w-0 flex-1 items-center justify-start gap-2 truncate rounded-lg px-3 py-2 text-on-surface transition-colors hover:bg-surface-container-high"
               >
-                <.dm_mdi name="chat-outline" class="h-4 w-4 shrink-0 opacity-70" />
+                <.dm_icon name="ui:chat" class="h-4 w-4 shrink-0 opacity-70" />
                 <span class="min-w-0 truncate text-xs" title={session_id}>{session_display_title(s.title, session_id)}</span>
                 <span :if={unnamed_session?(s.title, session_id)} class="font-mono text-[10px] opacity-70">{short_session_id(session_id)}</span>
-                <.dm_mdi
+                <.dm_icon
                   :if={s[:parent_session_id]}
-                  name="source-branch"
+                  name="ui:git-branch"
                   class="h-3 w-3 shrink-0 opacity-70"
                   title={"Forked from #{s.parent_session_id}"}
                 />
@@ -934,7 +934,7 @@ defmodule Sigma.Web.SessionLive do
                 class="mr-1 shrink-0 opacity-70 transition-opacity hover:opacity-100 focus-visible:opacity-100"
                 aria-label={"Actions for #{session_display_title(s.title, session_id)}"}
               >
-                <.dm_mdi name="dots-vertical" class="h-4 w-4" />
+                <.dm_icon name="ui:more-vertical" class="h-4 w-4" />
               </.dm_btn>
               <.dm_menu
                 :if={not is_renaming}
@@ -942,10 +942,10 @@ defmodule Sigma.Web.SessionLive do
                 anchor={"##{menu_button_id}"}
                 placement="bottom-end"
               >
-                <.dm_menu_item value="rename" icon="pencil-outline" phx-click="session_menu_action" phx-value-session={session_id}>Rename</.dm_menu_item>
-                <.dm_menu_item value="fork" icon="source-branch" phx-click="session_menu_action" phx-value-session={session_id}>Fork</.dm_menu_item>
-                <.dm_menu_item value="archive" icon="archive-outline" phx-click="session_menu_action" phx-value-session={session_id}>Archive</.dm_menu_item>
-                <.dm_menu_item value="delete" icon="delete-outline" phx-click="session_menu_action" phx-value-session={session_id}>Delete</.dm_menu_item>
+                <.dm_menu_item value="rename" icon="ui:edit" phx-click="session_menu_action" phx-value-session={session_id}>Rename</.dm_menu_item>
+                <.dm_menu_item value="fork" icon="ui:git-branch" phx-click="session_menu_action" phx-value-session={session_id}>Fork</.dm_menu_item>
+                <.dm_menu_item value="archive" icon="ui:archive" phx-click="session_menu_action" phx-value-session={session_id}>Archive</.dm_menu_item>
+                <.dm_menu_item value="delete" icon="ui:trash" phx-click="session_menu_action" phx-value-session={session_id}>Delete</.dm_menu_item>
               </.dm_menu>
             </li>
           </ul>
@@ -959,7 +959,7 @@ defmodule Sigma.Web.SessionLive do
           <div class="flex min-w-0 flex-wrap items-center justify-between gap-3">
             <div class="flex min-w-0 items-center gap-3">
               <button type="button" data-session-panel-toggle="navigation" aria-label="Toggle navigation" aria-controls="session-navigation" aria-expanded="false" class="rounded p-2 focus-visible:outline">
-                <.dm_mdi name="menu" class="h-5 w-5" />
+                <.dm_icon name="ui:menu" class="h-5 w-5" />
               </button>
               <span class={["sigma-session-status-dot", session_status_class(@session_ready, @turn_in_flight)]} />
               <div class="min-w-0">
@@ -1023,7 +1023,7 @@ defmodule Sigma.Web.SessionLive do
                 aria-label="Toggle session details"
                 class="rounded p-2 focus-visible:outline"
               >
-                <.dm_mdi name="chart-box-outline" class="h-4 w-4" />
+                <.dm_icon name="ui:chart-bar" class="h-4 w-4" />
               </button>
             </div>
           </div>
@@ -1031,7 +1031,7 @@ defmodule Sigma.Web.SessionLive do
 
         <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
           <defs>
-            <.dm_mdi :for={icon <- ~w(content-copy pencil-outline source-branch refresh play-outline)} id={"message-icon-#{icon}"} name={icon} width="24" height="24" />
+            <.dm_icon :for={icon <- ~w(copy edit git-branch refresh play folder laptop shield)} id={"message-icon-#{icon}"} name={"ui:#{icon}"} width="24" height="24" />
           </defs>
         </svg>
         <div class="sigma-session-transcript min-h-0 overflow-hidden">
@@ -1168,7 +1168,7 @@ defmodule Sigma.Web.SessionLive do
         <div class="mb-4 flex items-center justify-between gap-2">
           <h2 class="text-sm font-semibold text-on-surface">Session details</h2>
           <button type="button" data-session-panel-close aria-label="Close session details" class="rounded p-2 focus-visible:outline">
-            <.dm_mdi name="close" class="h-4 w-4" />
+            <.dm_icon name="ui:close" class="h-4 w-4" />
           </button>
         </div>
         <SessionSubagents.subagents
@@ -1275,7 +1275,7 @@ defmodule Sigma.Web.SessionLive do
       <.dm_modal :if={@pending_retry} id="retry-turn-modal" phx-hook="ModalHook">
         <:title>
           <div class="flex items-center gap-2">
-            <.dm_mdi name="backup-restore" class="h-5 w-5" />
+            <.dm_icon name="ui:refresh" class="h-5 w-5" />
             <span>Retry turn</span>
           </div>
         </:title>
@@ -1313,7 +1313,7 @@ defmodule Sigma.Web.SessionLive do
       <.dm_modal :if={@pending_fork} id="fork-session-modal" phx-hook="ModalHook">
         <:title>
           <div class="flex items-center gap-2">
-            <.dm_mdi name="source-branch" class="h-5 w-5" />
+            <.dm_icon name="ui:git-branch" class="h-5 w-5" />
             <span>Fork session</span>
           </div>
         </:title>
@@ -1477,7 +1477,7 @@ defmodule Sigma.Web.SessionLive do
       >
         <div class="mb-3 flex items-start gap-3">
           <div class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-content">
-            <.dm_mdi name="help" class="h-4 w-4" />
+            <.dm_icon name="ui:help-circle" class="h-4 w-4" />
           </div>
           <div class="min-w-0">
             <p class="text-xs font-semibold uppercase text-on-surface-variant">Agent question</p>
@@ -1628,7 +1628,8 @@ defmodule Sigma.Web.SessionLive do
       >
         <div class="mb-3 flex items-start gap-3">
           <div class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-content">
-            <.dm_mdi name="form-textbox" class="h-4 w-4" />
+            <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use form-input when published. --%>
+            <.dm_icon name="ui:text" class="h-4 w-4" />
           </div>
           <div class="min-w-0">
             <p class="text-xs font-semibold uppercase text-on-surface-variant">MCP request</p>

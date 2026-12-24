@@ -384,10 +384,10 @@ defmodule Sigma.Web.SessionObservability do
     ~H"""
     <div class="sigma-action-bar flex flex-wrap gap-2" role="group" aria-label="Turn actions">
       <button type="button" class="btn btn-ghost btn-xs" phx-click={@on_retry} disabled={@disabled} aria-label="Retry turn">
-        <.dm_mdi name="refresh" class="h-3 w-3" /> Retry
+        <.dm_icon name="ui:refresh" class="h-3 w-3" /> Retry
       </button>
       <button type="button" class="btn btn-ghost btn-xs" phx-click={@on_fork} disabled={@disabled} aria-label="Fork session">
-        <.dm_mdi name="source-branch" class="h-3 w-3" /> Fork
+        <.dm_icon name="ui:git-branch" class="h-3 w-3" /> Fork
       </button>
     </div>
     """

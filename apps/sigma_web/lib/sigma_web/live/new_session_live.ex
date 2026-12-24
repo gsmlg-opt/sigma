@@ -150,7 +150,7 @@ defmodule Sigma.Web.NewSessionLive do
             <.dm_card :if={!Enum.empty?(@branches)} variant="bordered" class="bg-surface-container-low">
               <:title>
                 <div class="flex items-center gap-2 text-on-surface py-1">
-                  <.dm_mdi name="source-branch" class="w-5 h-5 text-primary" />
+                  <.dm_icon name="ui:git-branch" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">Branch</span>
                 </div>
               </:title>
@@ -173,7 +173,8 @@ defmodule Sigma.Web.NewSessionLive do
             <.dm_card variant="bordered" class="bg-surface-container-low">
               <:title>
                 <div class="flex items-center gap-2 text-on-surface py-1">
-                  <.dm_mdi name="folder-cog-outline" class="w-5 h-5 text-primary" />
+                  <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-settings when published. --%>
+                  <.dm_icon name="ui:folder" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">Working Directory</span>
                 </div>
               </:title>
@@ -184,7 +185,7 @@ defmodule Sigma.Web.NewSessionLive do
                   current_mode={@mode}
                   label="Use project directory"
                   description={@workdir}
-                  icon="folder-outline"
+                  icon="ui:folder"
                 />
 
                 <.mode_option
@@ -194,7 +195,7 @@ defmodule Sigma.Web.NewSessionLive do
                   current_mode={@mode}
                   label="Create new worktree"
                   description={worktree_preview_path(assigns)}
-                  icon="folder-plus-outline"
+                  icon="ui:folder-add"
                 />
 
                 <.mode_option
@@ -204,7 +205,7 @@ defmodule Sigma.Web.NewSessionLive do
                   current_mode={@mode}
                   label="Use existing worktree"
                   description="Select from existing worktrees below"
-                  icon="folder-sync-outline"
+                  icon="ui:folder-open"
                 />
 
                 <!-- Worktree name input (when creating a new worktree) -->
@@ -259,7 +260,7 @@ defmodule Sigma.Web.NewSessionLive do
             <.dm_card :if={!Enum.empty?(@model_options)} variant="bordered" class="bg-surface-container-low">
               <:title>
                 <div class="flex items-center gap-2 text-on-surface py-1">
-                  <.dm_mdi name="hexagon-multiple-outline" class="w-5 h-5 text-primary" />
+                  <.dm_icon name="ui:layers" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">Model</span>
                 </div>
               </:title>
@@ -300,7 +301,7 @@ defmodule Sigma.Web.NewSessionLive do
             <.dm_card :if={map_size(@mcp_servers) > 0 or @plugin_mcp_servers != []} variant="bordered" class="bg-surface-container-low">
               <:title>
                 <div class="flex items-center gap-2 text-on-surface py-1">
-                  <.dm_mdi name="server-network-outline" class="w-5 h-5 text-primary" />
+                  <.dm_icon name="ui:server-network" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">MCP Servers</span>
                 </div>
               </:title>
@@ -363,7 +364,7 @@ defmodule Sigma.Web.NewSessionLive do
                 size="lg"
                 disabled={@session_options_loading}
               >
-                <:prefix><.dm_mdi name="plus" class="w-5 h-5" /></:prefix>
+                <:prefix><.dm_icon name="ui:add" class="w-5 h-5" /></:prefix>
                 Create Session
               </.dm_btn>
             </div>
@@ -392,7 +393,7 @@ defmodule Sigma.Web.NewSessionLive do
       ]}
     >
       <div class="flex items-start gap-3">
-        <.dm_mdi
+        <.dm_icon
           name={@icon}
           class={[
             "w-5 h-5 mt-0.5 shrink-0",

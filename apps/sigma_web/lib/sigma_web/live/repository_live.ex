@@ -78,7 +78,9 @@ defmodule Sigma.Web.RepositoryLive do
               :if={Enum.empty?(sessions)}
               class="text-center py-20 bg-surface-container-low rounded-3xl border-2 border-dashed border-outline-variant"
             >
-              <.dm_mdi name="message-off-outline" class="w-12 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
+              <%!-- TODO(upstream): duskmoon-dev/design#9. Adopt the workspace and session state icons as they ship. --%>
+              <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use chat until chat-off is available. --%>
+              <.dm_icon name="ui:chat" class="w-12 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
               <h3 class="text-xl font-semibold text-on-surface">No sessions yet</h3>
               <p class="text-on-surface-variant mt-2 max-w-sm mx-auto">
                 Start your first session to begin collaborating with ∑ on this project.
@@ -133,7 +135,7 @@ defmodule Sigma.Web.RepositoryLive do
                         title="Save title"
                         aria-label="Save title"
                       >
-                        <.dm_mdi name="check" class="w-4 h-4" />
+                        <.dm_icon name="ui:check" class="w-4 h-4" />
                       </.dm_btn>
                       <.dm_btn
                         id={"cancel-title-#{s.session_id}"}
@@ -146,7 +148,7 @@ defmodule Sigma.Web.RepositoryLive do
                         title="Cancel"
                         aria-label="Cancel rename"
                       >
-                        <.dm_mdi name="close" class="w-4 h-4" />
+                        <.dm_icon name="ui:close" class="w-4 h-4" />
                       </.dm_btn>
                     </div>
                   </form>
@@ -163,7 +165,7 @@ defmodule Sigma.Web.RepositoryLive do
                       title="Double-click to rename"
                     >
                       <div class="p-2 bg-primary/10 rounded-lg text-primary group-hover:bg-primary group-hover:text-primary-content transition-colors duration-300 shrink-0">
-                        <.dm_mdi name="chat-processing-outline" class="w-5 h-5" />
+                        <.dm_icon name="ui:chat-text" class="w-5 h-5" />
                       </div>
                       <span class="block min-w-0 truncate font-bold text-lg" title={s.session_id}>{s.title}</span>
                     </div>
@@ -179,7 +181,7 @@ defmodule Sigma.Web.RepositoryLive do
                         title="Rename session"
                         aria-label="Rename session"
                       >
-                        <.dm_mdi name="pencil-outline" class="w-4 h-4 text-on-surface-variant" />
+                        <.dm_icon name="ui:edit" class="w-4 h-4 text-on-surface-variant" />
                       </.dm_btn>
                       <.dm_btn
                         id={"delete-session-#{s.session_id}"}
@@ -192,7 +194,7 @@ defmodule Sigma.Web.RepositoryLive do
                         title="Delete session"
                         aria-label="Delete session"
                       >
-                        <.dm_mdi name="delete-outline" class="w-4 h-4 text-error" />
+                        <.dm_icon name="ui:trash" class="w-4 h-4 text-error" />
                       </.dm_btn>
                     </div>
                   </div>
@@ -338,7 +340,8 @@ defmodule Sigma.Web.RepositoryLive do
       >
         <:title>
           <div class="flex items-center gap-2 text-on-surface">
-            <.dm_mdi name="source-branch-remove" class="w-5 h-5 text-warning" />
+            <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use git-branch-remove when published. --%>
+            <.dm_icon name="ui:git-branch" class="w-5 h-5 text-warning" />
             <span>Clean Up Worktree</span>
           </div>
         </:title>
@@ -424,7 +427,7 @@ defmodule Sigma.Web.RepositoryLive do
       <.dm_modal :if={@deleting_session} id="delete-session-modal" phx-hook="ModalHook">
         <:title>
           <div class="flex items-center gap-2 text-error">
-            <.dm_mdi name="alert-circle-outline" class="w-6 h-6" />
+            <.dm_icon name="ui:error-circle" class="w-6 h-6" />
             <span>Delete Session</span>
           </div>
         </:title>

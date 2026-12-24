@@ -69,11 +69,11 @@ defmodule Sigma.Web.SessionCommandComponents do
       >
         <header class="flex items-center justify-between gap-2 border-b border-outline-variant bg-surface-container-low px-4 py-3">
           <div class="flex items-center gap-2">
-            <.dm_mdi name="information-outline" class="h-4 w-4 text-primary" />
+            <.dm_icon name="ui:info-circle" class="h-4 w-4 text-primary" />
             <h2 class="text-sm font-semibold">Session status</h2>
           </div>
           <.dm_btn id="status-close-btn" type="button" phx-click="close_command_overlays" variant="ghost" size="sm" aria-label="Close session status">
-            <.dm_mdi name="close" class="h-4 w-4" />
+            <.dm_icon name="ui:close" class="h-4 w-4" />
           </.dm_btn>
         </header>
 
@@ -256,7 +256,7 @@ defmodule Sigma.Web.SessionCommandComponents do
       >
         <header class="flex items-center justify-between gap-2 border-b border-outline-variant bg-surface-container-low px-4 py-3">
           <div class="flex items-center gap-2">
-            <.dm_mdi name="console-line" class="h-4 w-4 text-primary" />
+            <.dm_icon name="ui:terminal" class="h-4 w-4 text-primary" />
             <h2 class="text-sm font-semibold">Background terminals & processes</h2>
           </div>
           <div class="flex items-center gap-1.5">
@@ -264,7 +264,7 @@ defmodule Sigma.Web.SessionCommandComponents do
               Open Terminal Dock
             </.dm_btn>
             <.dm_btn id="ps-close-btn" type="button" phx-click="close_command_overlays" variant="ghost" size="sm" aria-label="Close processes drawer">
-              <.dm_mdi name="close" class="h-4 w-4" />
+              <.dm_icon name="ui:close" class="h-4 w-4" />
             </.dm_btn>
           </div>
         </header>

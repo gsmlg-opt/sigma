@@ -150,7 +150,8 @@ for (const [role, actions, expected] of [
       })
     await rewriter.transform(new Response(markup)).text()
     expect(labels).toEqual(expected)
-    expect(new Set(icons).size).toBe(expected.length)
+    const expectedIcons = role === "user" ? ["copy", "edit", "git-branch", "refresh"] : ["copy", "git-branch", "play"]
+    expect(icons).toEqual(expectedIcons.map((name) => `#message-icon-${name}`))
     expect(visibleText).toEqual([])
   })
 }
