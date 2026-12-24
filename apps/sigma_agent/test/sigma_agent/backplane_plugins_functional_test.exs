@@ -1080,6 +1080,7 @@ defmodule Sigma.Agent.BackplanePluginsFunctionalTest do
     assert Enum.filter(plugin_events(package), &(&1["method"] == "tools/call")) == calls
   end
 
+  @tag :enable_plugin_mcp
   test "installed inventory selects the newest completed release without writes or registry requests",
        c do
     first = package!(c)
