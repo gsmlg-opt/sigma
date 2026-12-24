@@ -1124,7 +1124,7 @@ defmodule Sigma.Web.SessionLiveTest do
 
     document = Floki.parse_document!(html)
 
-    for icon <- ~w(copy edit git-branch refresh play folder laptop shield) do
+    for icon <- ~w(copy edit git-branch refresh play folder laptop shield-alert) do
       assert [svg] = Floki.find(document, "defs #message-icon-#{icon}")
       assert Floki.attribute(svg, "data-icon") == ["ui:#{icon}"]
     end
@@ -1138,6 +1138,18 @@ defmodule Sigma.Web.SessionLiveTest do
     assert html =~ ~s(data-session-panel-toggle="details")
     assert html =~ ~s(data-session-panel-backdrop)
     assert html =~ ~s(aria-label="Close session details")
+  end
+
+  test "the debug icon follows the log drawer state", %{conn: conn} do
+    {:ok, view, _html} = live_loaded(conn, session_path(unique_session_id("log-icon")))
+    button = ~s(button[aria-label="Debug Logs"])
+    icon = button <> ~s( svg[data-icon="ui:bug"])
+
+    assert has_element?(view, ~s(#{icon}[data-icon-variant="outline"]))
+    view |> element(button) |> render_click()
+    assert has_element?(view, ~s(#{icon}[data-icon-variant="solid"]))
+    view |> element(button) |> render_click()
+    assert has_element?(view, ~s(#{icon}[data-icon-variant="outline"]))
   end
 
   @tag :tmp_dir

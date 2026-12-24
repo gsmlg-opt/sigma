@@ -328,8 +328,7 @@ defmodule Sigma.Web.SessionDiffComponents do
         </div>
 
         <div :if={@mode == "workspace" and @summary && @summary.status == :missing_directory} id="diff-missing-dir" class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-          <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-warning when published. --%>
-          <.dm_icon name="ui:warning-triangle" class="h-8 w-8 text-error" />
+          <.dm_icon name="ui:folder-warning" class="h-8 w-8 text-error" />
           <p class="text-sm font-semibold text-error">Workspace directory not found</p>
           <p class="max-w-md font-mono text-xs text-on-surface-variant">{@effective_cwd}</p>
         </div>

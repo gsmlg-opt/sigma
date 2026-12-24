@@ -1031,7 +1031,7 @@ defmodule Sigma.Web.SessionLive do
 
         <svg width="0" height="0" aria-hidden="true" class="absolute pointer-events-none">
           <defs>
-            <.dm_icon :for={icon <- ~w(copy edit git-branch refresh play folder laptop shield)} id={"message-icon-#{icon}"} name={"ui:#{icon}"} width="24" height="24" />
+            <.dm_icon :for={icon <- ~w(copy edit git-branch refresh play folder laptop shield-alert)} id={"message-icon-#{icon}"} name={"ui:#{icon}"} width="24" height="24" />
           </defs>
         </svg>
         <div class="sigma-session-transcript min-h-0 overflow-hidden">
@@ -1628,8 +1628,7 @@ defmodule Sigma.Web.SessionLive do
       >
         <div class="mb-3 flex items-start gap-3">
           <div class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-primary-content">
-            <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use form-input when published. --%>
-            <.dm_icon name="ui:text" class="h-4 w-4" />
+            <.dm_icon name="ui:form-input" class="h-4 w-4" />
           </div>
           <div class="min-w-0">
             <p class="text-xs font-semibold uppercase text-on-surface-variant">MCP request</p>

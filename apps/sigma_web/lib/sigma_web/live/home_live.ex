@@ -166,9 +166,7 @@ defmodule Sigma.Web.HomeLive do
       <div :if={@live_action == :index} class="mt-16 grid grid-cols-1 md:grid-cols-3 gap-8 border-t border-outline-variant pt-12">
         <.dm_card class="h-full">
           <div class="flex flex-col items-center text-center p-6">
-            <%!-- TODO(upstream): duskmoon-dev/design#7. Use the lightbulb when published. --%>
-            <%!-- WORKAROUND(upstream): duskmoon-dev/design#7. Brain identifies the reasoner meanwhile. --%>
-            <.dm_icon name="ui:brain" class="w-8 h-8 text-warning mb-4" />
+            <.dm_icon name="ui:lightbulb" class="w-8 h-8 text-warning mb-4" />
             <h3 class="font-bold text-lg mb-2">Multi-Turn Reasoner</h3>
             <p class="text-on-surface-variant text-sm leading-relaxed">
               ∑ thinks in steps, explains its plan, and iterates until the task is complete.

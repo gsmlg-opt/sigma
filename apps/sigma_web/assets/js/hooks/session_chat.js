@@ -52,8 +52,7 @@ function Settings({ metadata, bridge, conversationId, disabled }) {
       id: "access", label: "Access", value: metadata.accessLabel,
       choices: [{ value: metadata.accessLabel, label: metadata.accessLabel, description: metadata.accessDescription, tone: "warning" }]
     })
-    // WORKAROUND(upstream): duskmoon-dev/design#8. Use shield-alert when published.
-    groups.push({ id: "access", label: "Access", settingIds: ["access"], appearance: "access", icon: messageIcon("shield", 18) })
+    groups.push({ id: "access", label: "Access", settingIds: ["access"], appearance: "access", icon: messageIcon("shield-alert", 18) })
   }
   if (settings.some((setting) => setting.id === "model")) {
     groups.push({ id: "model", label: "Model settings", settingIds: ["model", "effort"], nestedSettingIds: ["model"], appearance: "model" })
@@ -528,7 +527,6 @@ function Message(props) {
     ...footer)
 }
 
-// TODO(upstream): duskmoon-dev/duskmoon-web#17. Check the built-in scroll icons after the Web upgrade.
 const chat = createDuskmoonReactChat({ Composer, renderMessage: Message, resumeFollowOnScroll: true })
 export const SigmaReactChat = {
   ...chat,

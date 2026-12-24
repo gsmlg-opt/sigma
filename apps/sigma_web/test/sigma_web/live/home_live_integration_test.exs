@@ -5,9 +5,16 @@ defmodule Sigma.Web.HomeLiveIntegrationTest do
   alias Sigma.Session.RepoManager
 
   test "renders home page grid", %{conn: conn} do
-    {:ok, _view, html} = live(conn, "/")
+    {:ok, view, html} = live(conn, "/")
     assert html =~ "Repositories"
     assert html =~ "Add Repository"
+
+    assert has_element?(
+             view,
+             ~s(a[aria-label="Home"] svg[data-icon="ui:home"][data-icon-variant="solid"])
+           )
+
+    assert has_element?(view, ~s(svg[data-icon="ui:lightbulb"]))
   end
 
   test "navigates to add repository page", %{conn: conn} do

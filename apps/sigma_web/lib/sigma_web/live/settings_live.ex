@@ -667,9 +667,7 @@ defmodule Sigma.Web.SettingsLive do
         :if={Enum.empty?(@providers)}
         class="rounded-2xl border border-dashed border-outline-variant bg-surface-container-low p-8 text-center"
       >
-        <%!-- TODO(upstream): duskmoon-dev/design#8. Use agent-off when published. --%>
-        <%!-- WORKAROUND(upstream): duskmoon-dev/design#8. Keep the agent and empty-state label together. --%>
-        <.dm_icon name="ui:agent" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
+        <.dm_icon name="ui:agent-off" class="w-10 h-10 mx-auto text-on-surface-variant opacity-40 mb-3" />
         <p class="font-semibold text-on-surface">No providers configured</p>
       </div>
 

@@ -81,8 +81,7 @@ defmodule Sigma.Web.ProjectSkillsLive do
               class={"btn btn-sm #{if @tab == :project, do: "btn-primary", else: "btn-ghost"}"}
             >
               <div class="flex items-center gap-2">
-                <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-code when published. --%>
-                <.dm_icon name="ui:folder" class="w-4 h-4" />
+                <.dm_icon name="ui:folder-code" class="w-4 h-4" />
                 <span>Project Skills</span>
                 <span class="badge badge-sm badge-ghost">
                   {@project_skill_count} / {@project_skill_total}

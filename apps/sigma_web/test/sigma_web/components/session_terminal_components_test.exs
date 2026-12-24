@@ -88,6 +88,9 @@ defmodule Sigma.Web.SessionTerminalComponentsTest do
     assert html =~ "exit 23"
     assert html =~ "Retry cleanup"
     assert html =~ "Restart Terminal 2; prior screen will be cleared"
+    document = Floki.parse_fragment!(html)
+    assert [_] = Floki.find(document, ~s(#terminal-restart-b svg[data-icon="ui:restart"]))
+    assert [_] = Floki.find(document, ~s(#terminal-cleanup-retry-c svg[data-icon="ui:refresh"]))
     assert html =~ "commands will not be replayed"
     refute html =~ ~s(id="terminal-control-b")
     assert html =~ "Close this live terminal?"

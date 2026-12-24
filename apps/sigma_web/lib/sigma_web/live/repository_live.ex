@@ -78,9 +78,7 @@ defmodule Sigma.Web.RepositoryLive do
               :if={Enum.empty?(sessions)}
               class="text-center py-20 bg-surface-container-low rounded-3xl border-2 border-dashed border-outline-variant"
             >
-              <%!-- TODO(upstream): duskmoon-dev/design#9. Adopt the workspace and session state icons as they ship. --%>
-              <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use chat until chat-off is available. --%>
-              <.dm_icon name="ui:chat" class="w-12 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
+              <.dm_icon name="ui:chat-off" class="w-12 h-12 mx-auto text-on-surface-variant mb-4 opacity-40" />
               <h3 class="text-xl font-semibold text-on-surface">No sessions yet</h3>
               <p class="text-on-surface-variant mt-2 max-w-sm mx-auto">
                 Start your first session to begin collaborating with ∑ on this project.
@@ -340,8 +338,7 @@ defmodule Sigma.Web.RepositoryLive do
       >
         <:title>
           <div class="flex items-center gap-2 text-on-surface">
-            <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use git-branch-remove when published. --%>
-            <.dm_icon name="ui:git-branch" class="w-5 h-5 text-warning" />
+            <.dm_icon name="ui:git-branch-remove" class="w-5 h-5 text-warning" />
             <span>Clean Up Worktree</span>
           </div>
         </:title>

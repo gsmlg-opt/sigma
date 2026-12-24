@@ -60,8 +60,7 @@ defmodule Sigma.Web.ProjectSettingsLive do
           <.dm_card :if={@repo} variant="bordered" class="mb-8 bg-surface-container-low">
             <:title>
               <div class="flex items-center gap-3 py-1">
-                <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-edit when published. --%>
-                <.dm_icon name="ui:edit" class="w-5 h-5 text-primary" />
+                <.dm_icon name="ui:folder-edit" class="w-5 h-5 text-primary" />
                 <span class="font-bold text-lg">General</span>
               </div>
             </:title>

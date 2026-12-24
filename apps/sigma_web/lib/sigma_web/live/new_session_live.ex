@@ -173,8 +173,7 @@ defmodule Sigma.Web.NewSessionLive do
             <.dm_card variant="bordered" class="bg-surface-container-low">
               <:title>
                 <div class="flex items-center gap-2 text-on-surface py-1">
-                  <%!-- WORKAROUND(upstream): duskmoon-dev/design#9. Use folder-settings when published. --%>
-                  <.dm_icon name="ui:folder" class="w-5 h-5 text-primary" />
+                  <.dm_icon name="ui:folder-settings" class="w-5 h-5 text-primary" />
                   <span class="font-semibold">Working Directory</span>
                 </div>
               </:title>
