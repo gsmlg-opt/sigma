@@ -38,6 +38,7 @@ defmodule Sigma.Web.MixProject do
       {:http_web_socket, "~> 1.0", only: :test},
       {:gaoxy_http, "~> 0.16"},
       {:websock_adapter, "~> 0.16", hex: :gaoxy_websock_adapter, override: true},
+      {:secrethub_sdk, "~> 1.0.0-rc.43"},
       {:samgita_protocol, "~> 0.6"},
       {:samgita_protocol_websocket, "~> 0.6"},
       {:gettext, "~> 1.1"},

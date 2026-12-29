@@ -270,3 +270,13 @@ MIT. See [LICENSE](LICENSE).
 [Duskmoon UI icons](https://github.com/duskmoon-dev/design/tree/main/icons/ui)
 by Duskmoon design / OpenAI are licensed separately under
 [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/).
+
+### Protocol credentials from SecretHub
+
+Set `SIGMA_PROTOCOL_TOKEN_SECRET` to a SecretHub path and field separated
+by `#`, for example `samgita.sigma.protocol#value`. Give the local SecretHub
+Agent read access and set `SECRET_HUB_AGENT_SOCKET_PATH` for a nondefault
+socket. Use the same 32–8192 byte bearer value on the client. Both protocol
+hosts read it on handshake. A missing managed value fails the handshake.
+Omit the reference to retain the existing protocol token configuration.
+Reconnect clients after rotation.
