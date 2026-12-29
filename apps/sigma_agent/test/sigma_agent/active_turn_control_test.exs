@@ -36,7 +36,12 @@ defmodule Sigma.Agent.ActiveTurnControlTest do
             receive do
               {:release_provider, response} ->
                 message = ai_message(response)
-                {[{:start, %{message | content: []}}, {:text_delta, 0, response, message}, {:done, :stop, message}], :done}
+
+                {[
+                   {:start, %{message | content: []}},
+                   {:text_delta, 0, response, message},
+                   {:done, :stop, message}
+                 ], :done}
 
               {:cancel, ^cancellation_ref} ->
                 {[{:provider_error, Sigma.Ai.ProviderError.from_reason(:cancelled)}], :done}
@@ -145,8 +150,11 @@ defmodule Sigma.Agent.ActiveTurnControlTest do
       cancellation_ref = Keyword.fetch!(opts, :signal)
 
       receive do
-        {:abort, ^cancellation_ref} -> {:error, :cancelled}
-        {:release_tool, ^id} -> {:ok, %{content: [%{type: :text, text: "released"}], details: %{}}}
+        {:abort, ^cancellation_ref} ->
+          {:error, :cancelled}
+
+        {:release_tool, ^id} ->
+          {:ok, %{content: [%{type: :text, text: "released"}], details: %{}}}
       end
     end
   end
@@ -212,9 +220,10 @@ defmodule Sigma.Agent.ActiveTurnControlTest do
              ["initial", "one", "two"]
   end
 
-  test "cancellation during provider streaming is idempotent and starts the preserved follow-up", %{
-    agent: agent
-  } do
+  test "cancellation during provider streaming is idempotent and starts the preserved follow-up",
+       %{
+         agent: agent
+       } do
     assert {:accepted, %{turn_id: turn_id}} = Sigma.Agent.prompt(agent, "initial")
     assert_receive {:provider_waiting, _provider, "initial"}
     assert {:queued_as_follow_up, _} = Sigma.Agent.follow_up(agent, "later")
@@ -333,10 +342,13 @@ defmodule Sigma.Agent.ActiveTurnControlTest do
 
   test "failed durable steering append keeps the queued message", %{agent: agent} do
     :sys.replace_state(agent, fn state ->
-      %{state | on_event: fn
-        {:message_end, %Message{content: "steer"}} -> {:error, :disk_full}
-        _event -> :ok
-      end}
+      %{
+        state
+        | on_event: fn
+            {:message_end, %Message{content: "steer"}} -> {:error, :disk_full}
+            _event -> :ok
+          end
+      }
     end)
 
     assert {:accepted, _} = Sigma.Agent.prompt(agent, "initial")
@@ -348,7 +360,11 @@ defmodule Sigma.Agent.ActiveTurnControlTest do
     assert %{steering_queue_count: 1} = Sigma.Agent.status(agent)
 
     assert Enum.map(:sys.get_state(agent).messages, & &1.role) == [:user, :assistant]
-    assert Enum.map(:sys.get_state(agent).messages, & &1.content) == ["initial", [%{type: :text, text: "response"}]]
+
+    assert Enum.map(:sys.get_state(agent).messages, & &1.content) == [
+             "initial",
+             [%{type: :text, text: "response"}]
+           ]
   end
 
   test "context reload is explicit and cannot change an active provider request", %{agent: agent} do
@@ -390,6 +406,173 @@ defmodule Sigma.Agent.ActiveTurnControlTest do
     assert %{follow_up_queue_count: 0} = Sigma.Agent.status(agent)
     send(follow_up_provider, :release_noncooperative)
     assert_receive {:agent_end, _messages}, 5_000
+  end
+
+  describe "pending follow-ups" do
+    test "stop and pause keeps A and B until removal and a single explicit resume", %{
+      agent: agent
+    } do
+      assert {:accepted, %{turn_id: turn}} = Sigma.Agent.prompt(agent, "initial")
+      assert_receive {:provider_waiting, _, "initial"}
+      assert {:queued_as_follow_up, a} = Sigma.Agent.follow_up(agent, "A")
+      assert {:queued_as_follow_up, b} = Sigma.Agent.follow_up(agent, "B")
+      assert {:error, :turn_mismatch} = Sigma.Agent.cancel_and_pause_queue(agent, "old")
+      assert {:ok, %{paused: false, revision: before}} = Sigma.Agent.prompt_queue(agent)
+
+      assert {:ok, %{paused: true, revision: paused}, :cancelling} =
+               Sigma.Agent.cancel_and_pause_queue(agent, turn)
+
+      assert_receive {:turn_cancelled}
+      assert {:ok, %{items: [first, second], revision: ^paused}} = Sigma.Agent.prompt_queue(agent)
+      assert {first.text, first.message_id, first.turn_id} == {"A", a.message_id, a.turn_id}
+      assert {second.text, second.message_id, second.turn_id} == {"B", b.message_id, b.turn_id}
+      refute_receive {:provider_waiting, _, _}, 100
+
+      remove = {:remove, a.message_id, nil}
+      assert {:error, :queue_changed} = Sigma.Agent.update_prompt_queue(agent, before, remove)
+      assert {:ok, %{revision: ready}} = Sigma.Agent.update_prompt_queue(agent, paused, remove)
+      assert {:error, :queue_changed} = Sigma.Agent.update_prompt_queue(agent, paused, :resume)
+      refute_receive {:prompt_consumed, :follow_up, _}, 100
+
+      assert {:ok, %{paused: false, follow_up: 0, revision: empty}} =
+               Sigma.Agent.update_prompt_queue(agent, ready, :resume)
+
+      assert_receive {:prompt_consumed, :follow_up, ^b}
+      assert_receive {:provider_waiting, provider, "B"}
+      assert {:error, :queue_changed} = Sigma.Agent.update_prompt_queue(agent, ready, :resume)
+
+      assert {:error, :prompt_not_found} =
+               Sigma.Agent.update_prompt_queue(agent, empty, {:remove, b.message_id, nil})
+
+      assert {:error, :turn_mismatch} = Sigma.Agent.cancel_and_pause_queue(agent, turn)
+      assert Process.alive?(provider)
+      send(provider, {:release_provider, "ok"})
+      assert_receive {:turn_completed, id} when id == b.turn_id
+      refute_receive {:provider_waiting, _, _}, 100
+      users = Enum.filter(Sigma.Agent.messages(agent), &(&1.role == :user))
+      assert Enum.map(users, & &1.content) == ["initial", "B"]
+    end
+
+    test "a separate send leaves the queue paused and competing resumes start its head once", %{
+      agent: agent
+    } do
+      assert {:accepted, %{turn_id: turn}} = Sigma.Agent.prompt(agent, "initial")
+      assert_receive {:provider_waiting, _, "initial"}
+      assert {:queued_as_follow_up, pending} = Sigma.Agent.follow_up(agent, "held")
+
+      assert {:ok, %{revision: revision}, :cancelling} =
+               Sigma.Agent.cancel_and_pause_queue(agent, turn)
+
+      assert_receive {:turn_cancelled}
+
+      assert {:accepted, %{turn_id: other}} = Sigma.Agent.prompt(agent, "direct")
+      assert_receive {:provider_waiting, direct, "direct"}
+      assert {:error, :session_busy} = Sigma.Agent.update_prompt_queue(agent, revision, :resume)
+      send(direct, {:release_provider, "done"})
+      assert_receive {:turn_completed, ^other}
+
+      assert {:ok, %{revision: ^revision, paused: true, total: 1}} =
+               Sigma.Agent.prompt_queue(agent)
+
+      refute_receive {:provider_waiting, _, _}, 100
+
+      results =
+        for _ <- 1..2 do
+          Task.async(fn -> Sigma.Agent.update_prompt_queue(agent, revision, :resume) end)
+        end
+        |> Task.await_many()
+
+      assert [{:error, :queue_changed}, {:ok, %{paused: false, follow_up: 0}}] =
+               Enum.sort(results)
+
+      assert_receive {:prompt_consumed, :follow_up, ^pending}
+      assert_receive {:provider_waiting, last, "held"}
+      send(last, {:release_provider, "done"})
+      assert_receive {:turn_completed, id} when id == pending.turn_id
+      refute_receive {:provider_waiting, _, _}, 100
+    end
+
+    test "edits and reorders preserve IDs, resource ownership and the active turn", %{
+      agent: agent
+    } do
+      assert {:accepted, %{turn_id: turn}} = Sigma.Agent.prompt(agent, "active")
+      assert_receive {:provider_waiting, active, "active"}
+      assert {:error, :queue_changed} = Sigma.Agent.cancel_and_pause_queue(agent, turn)
+      test = self()
+      resource = %{root: "/tmp/prepared", release: fn -> send(test, :released) end}
+
+      assert {:queued_as_follow_up, skill} =
+               Sigma.Agent.follow_up(agent, "expanded skill",
+                 original_user_text: "/skill example",
+                 prepared_resources: [resource]
+               )
+
+      assert {:queued_as_follow_up, a} = Sigma.Agent.follow_up(agent, "A")
+      assert {:queued_as_follow_up, b} = Sigma.Agent.follow_up(agent, "B")
+      assert {:ok, %{revision: r1, items: [item, _, _]} = page} = Sigma.Agent.prompt_queue(agent)
+      assert %{editable: false, text: "/skill example"} = item
+      refute inspect(page) =~ "expanded skill"
+      refute inspect(page) =~ "/tmp/prepared"
+
+      assert {:error, :prompt_not_editable} =
+               Sigma.Agent.update_prompt_queue(agent, r1, {:edit, skill.message_id, "replace"})
+
+      assert {:ok, %{revision: r2}} =
+               Sigma.Agent.update_prompt_queue(agent, r1, {:move, b.message_id, :up})
+
+      assert {:error, :queue_changed} =
+               Sigma.Agent.update_prompt_queue(agent, r1, {:edit, b.message_id, "stale"})
+
+      assert {:ok, %{revision: r3}} =
+               Sigma.Agent.update_prompt_queue(agent, r2, {:edit, b.message_id, "new B"})
+
+      refute_received :released
+
+      assert {:ok, _} =
+               Sigma.Agent.update_prompt_queue(agent, r3, {:remove, skill.message_id, nil})
+
+      assert_receive :released
+      send(active, {:release_provider, "done"})
+      assert_receive {:prompt_consumed, :follow_up, ^b}
+      assert_receive {:provider_waiting, second, "new B"}
+      send(second, {:release_provider, "done"})
+      assert_receive {:prompt_consumed, :follow_up, ^a}
+      assert_receive {:provider_waiting, third, "A"}
+      send(third, {:release_provider, "done"})
+      assert_receive {:turn_completed, id} when id == a.turn_id
+      refute_received :released
+    end
+
+    test "force cancellation and later follow-ups respect pause until explicitly resumed" do
+      {:ok, agent} =
+        start_agent(
+          model: %{id: "mock-model", api: "mock-api", provider: "mock-provider"},
+          provider: NonCooperativeProvider,
+          options: [test_pid: self()]
+        )
+
+      Sigma.Agent.subscribe(agent)
+      assert {:accepted, %{turn_id: turn}} = Sigma.Agent.prompt(agent, "blocked")
+      assert_receive {:noncooperative_provider_waiting, _}
+      assert {:queued_as_follow_up, first} = Sigma.Agent.follow_up(agent, "first")
+
+      assert {:ok, %{revision: rev}, :cancelling} =
+               Sigma.Agent.cancel_and_pause_queue(agent, turn)
+
+      assert {:error, :session_busy} = Sigma.Agent.update_prompt_queue(agent, rev, :resume)
+      assert_receive {:turn_cancelled}, 4_000
+
+      assert {:ok, _} =
+               Sigma.Agent.update_prompt_queue(agent, rev, {:remove, first.message_id, nil})
+
+      assert {:queued_as_follow_up, _} = Sigma.Agent.follow_up(agent, "later")
+      assert {:ok, %{paused: true, total: 1, revision: later}} = Sigma.Agent.prompt_queue(agent)
+      refute_receive {:noncooperative_provider_waiting, _}, 100
+      assert {:ok, _} = Sigma.Agent.update_prompt_queue(agent, later, :resume)
+      assert_receive {:noncooperative_provider_waiting, provider}
+      send(provider, :release_noncooperative)
+      assert_receive {:turn_completed, _}
+    end
   end
 
   defp start_agent(opts) do

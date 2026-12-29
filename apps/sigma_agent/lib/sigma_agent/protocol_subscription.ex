@@ -141,6 +141,7 @@ defmodule Sigma.Agent.ProtocolSubscription do
        max_sink_queue: Keyword.fetch!(opts, :max_sink_queue),
        capabilities: capabilities,
        turn_id: snapshot.turn_id,
+       queue_revision: snapshot.follow_up_queue_revision,
        snapshot: snapshot,
        ready?: false,
        pending: [],
@@ -513,6 +514,21 @@ defmodule Sigma.Agent.ProtocolSubscription do
   def handle_info({:turn_cancelled} = raw_event, state) do
     {event, turn_id} = ProtocolEventMapper.map(raw_event, state.session_id, state.turn_id)
     {:noreply, deliver(event, %{state | turn_id: turn_id, last_error: nil})}
+  end
+
+  def handle_info({:prompt_queue_changed, status}, state) do
+    if "prompt_queue.v1" in state.capabilities and state.queue_revision != status.revision do
+      {:ok, event} =
+        Envelope.event(
+          "prompt_queue.changed",
+          state.session_id,
+          Sigma.Protocol.PromptQueue.status(status)
+        )
+
+      {:noreply, deliver(event, %{state | queue_revision: status.revision})}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:subagent, attrs} = raw_event, state) do

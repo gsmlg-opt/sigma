@@ -721,7 +721,9 @@ defmodule Sigma.Web.SessionLive do
       |> assign(:agent, session_data.agent)
       |> assign(:prompt_counts, %{
         steering: status[:steering_queue_count] || 0,
-        follow_up: status[:follow_up_queue_count] || 0
+        follow_up: status[:follow_up_queue_count] || 0,
+        paused: status[:follow_up_queue_paused] || false,
+        revision: status[:follow_up_queue_revision]
       })
       |> assign(:agent_ref, agent_ref)
       |> assign(:context_token_count, session_data.context_token_count)
@@ -1034,7 +1036,7 @@ defmodule Sigma.Web.SessionLive do
             <.dm_icon :for={icon <- ~w(copy edit git-branch refresh play folder laptop shield-alert)} id={"message-icon-#{icon}"} name={"ui:#{icon}"} width="24" height="24" />
           </defs>
         </svg>
-        <div class="sigma-session-transcript min-h-0 overflow-hidden">
+        <div class="sigma-session-transcript flex min-h-0 flex-col overflow-hidden">
           <section :if={@history_preview != []} id="session-history-preview" aria-label="Saved conversation" class="h-full overflow-y-auto px-4 py-5 md:px-6">
             <p class="mb-4 text-xs text-on-surface-variant" role="status">Loading complete history…</p>
             <article :for={message <- @history_preview} data-history-message-id={message.id} class="mb-5 text-sm">
@@ -1054,6 +1056,17 @@ defmodule Sigma.Web.SessionLive do
             admission={@chat_initial.admission}
             label="Session conversation"
             class="h-full min-h-0 overflow-hidden px-4 py-5 md:px-6"
+          />
+          <.live_component
+            :if={@prompt_counts.follow_up > 0 or @prompt_counts.paused}
+            module={Sigma.Web.SessionPromptQueue}
+            id="session-prompt-queue"
+            session_id={@session_id}
+            workdir={@workdir}
+            sessions_dir={@sessions_dir}
+            revision={@prompt_counts.revision}
+            active_turn_id={if @turn_in_flight, do: @turn_id}
+            can_resume={not @turn_in_flight and can_submit?(assigns)}
           />
         </div>
 
@@ -1771,8 +1784,10 @@ defmodule Sigma.Web.SessionLive do
     end
   end
 
+  defp empty_prompt_counts, do: %{steering: 0, follow_up: 0, paused: false, revision: nil}
+
   defp chat_runtime(socket) do
-    counts = socket.assigns[:prompt_counts] || %{steering: 0, follow_up: 0}
+    counts = socket.assigns[:prompt_counts] || empty_prompt_counts()
     label = runtime_label(socket.assigns.runtime_status, socket.assigns.provider_retry)
 
     %{
@@ -1792,15 +1807,13 @@ defmodule Sigma.Web.SessionLive do
     }
   end
 
-  defp chat_admission(socket) do
-    %{
-      canSubmit:
-        session_ready?(socket) and not socket.assigns.pending_compaction and
-          not socket.assigns.model_unavailable and
-          socket.assigns[:pending_continue] != true and
-          not subagent_recovery_required?(socket.assigns[:subagents_recovery_error]),
-      allowWhileStreaming: true
-    }
+  defp chat_admission(socket),
+    do: %{canSubmit: can_submit?(socket.assigns), allowWhileStreaming: true}
+
+  defp can_submit?(assigns) do
+    assigns[:session_ready] == true and not assigns.pending_compaction and
+      not assigns.model_unavailable and assigns[:pending_continue] != true and
+      not subagent_recovery_required?(assigns[:subagents_recovery_error])
   end
 
   defp subagent_recovery_required?(reason),
@@ -3449,6 +3462,15 @@ defmodule Sigma.Web.SessionLive do
       end
     else
       {:reply, %{status: "error", message: "Conversation is unavailable."}, socket}
+    end
+  end
+
+  # A late click can arrive after the last item started and the queue panel
+  # unmounted. Keep the target and any conflict notice on the session itself.
+  def handle_event("queue.remove", %{"message" => id, "revision" => revision}, socket) do
+    case Sigma.Web.SessionPromptQueue.remove(socket, id, revision) do
+      {:ok, _} -> {:noreply, socket}
+      {:error, message} -> {:noreply, put_flash(socket, :error, message)}
     end
   end
 
@@ -5339,10 +5361,7 @@ defmodule Sigma.Web.SessionLive do
   end
 
   defp prompt_admission(socket, {:queued_as_follow_up, _info}) do
-    {:accepted, "queued_as_follow_up",
-     socket
-     |> assign(:turn_in_flight, true)
-     |> put_flash(:info, @follow_up_notice)}
+    {:accepted, "queued_as_follow_up", put_flash(socket, :info, @follow_up_notice)}
   end
 
   defp prompt_admission(socket, {:rejected, :model_unavailable}) do
@@ -5973,7 +5992,11 @@ defmodule Sigma.Web.SessionLive do
             :error,
             "The agent process crashed. Your session history is preserved — refresh to reconnect."
           )
-          |> assign(turn_in_flight: false, streaming_message_id: nil)
+          |> assign(
+            turn_in_flight: false,
+            streaming_message_id: nil,
+            prompt_counts: empty_prompt_counts()
+          )
 
         {:noreply, queue_chat_state(socket)}
 
@@ -6712,6 +6735,7 @@ defmodule Sigma.Web.SessionLive do
     |> assign(:agent, nil)
     |> assign(:agent_ref, nil)
     |> assign(:turn_in_flight, false)
+    |> assign(:prompt_counts, empty_prompt_counts())
     |> assign(:sent_steering, MapSet.new())
     |> assign(:turn_id, nil)
     |> assign(:streaming_message_id, nil)

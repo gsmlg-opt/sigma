@@ -167,6 +167,21 @@ defmodule Sigma.Agent do
     GenServer.call(pid, {:admit_prompt, prompt_text, opts, :follow_up}, :infinity)
   end
 
+  @doc "Reads a bounded page of pending follow-ups without exposing execution resources."
+  def prompt_queue(pid, offset \\ 0, revision \\ nil) when is_integer(offset) and offset >= 0 do
+    GenServer.call(pid, {:prompt_queue, offset, revision})
+  end
+
+  @doc "Stops the specified turn and holds its follow-ups until an explicit resume."
+  def cancel_and_pause_queue(pid, turn_id) when is_binary(turn_id) and turn_id != "" do
+    GenServer.call(pid, {:cancel_and_pause_queue, turn_id})
+  end
+
+  @doc "Changes pending follow-ups only. A consumed message can never cancel an active turn."
+  def update_prompt_queue(pid, revision, action) when is_binary(revision) do
+    GenServer.call(pid, {:update_prompt_queue, revision, action}, :infinity)
+  end
+
   def goal(pid) do
     with {:ok, handle} <- GenServer.call(pid, :goal_handle), do: GoalIntegration.get(handle)
   end
@@ -748,7 +763,8 @@ defmodule Sigma.Agent do
   def handle_call({:goal_reserve, thread, request}, _from, state) do
     counts = PromptQueue.counts(state.prompt_queue)
 
-    if is_nil(state.delete_operation) and goal_thread?(state, thread) and
+    if is_nil(state.delete_operation) and not state.prompt_queue.paused and
+         goal_thread?(state, thread) and
          request.host_generation == state.goal_generation and
          is_nil(state.current_turn_task) and is_nil(state.goal_admission) and
          state.turn_state.phase not in [:cancelling, :session_operation] and
@@ -1020,6 +1036,72 @@ defmodule Sigma.Agent do
 
       {result, state} ->
         {:reply, result, state}
+    end
+  end
+
+  def handle_call({:prompt_queue, offset, revision}, _from, state) do
+    queue = state.prompt_queue
+
+    if is_nil(revision) or revision == queue.revision do
+      {:reply, {:ok, PromptQueue.page(queue, offset)}, state}
+    else
+      {:reply, {:error, :queue_changed}, state}
+    end
+  end
+
+  def handle_call({:cancel_and_pause_queue, turn_id}, from, state) do
+    cond do
+      running_turn_id(state) != turn_id ->
+        {:reply, {:error, :turn_mismatch}, state}
+
+      state.prompt_queue.follow_up == [] ->
+        {:reply, {:error, :queue_changed}, state}
+
+      true ->
+        # The terminal callback cannot run between requesting cancellation and
+        # setting the pause. Failed or stale Stop requests never pause a queue.
+        case handle_call({:cancel, [expected_turn_id: turn_id]}, from, state) do
+          {:reply, {status, ^turn_id}, state} when status in [:cancelling, :already_cancelling] ->
+            state = put_prompt_queue(state, %{state.prompt_queue | paused: true})
+            {:reply, {:ok, queue_status(state), status}, state}
+
+          result ->
+            result
+        end
+    end
+  end
+
+  def handle_call({:update_prompt_queue, revision, action}, _from, state) do
+    queue = state.prompt_queue
+
+    cond do
+      revision != queue.revision ->
+        {:reply, {:error, :queue_changed}, state}
+
+      not is_nil(state.delete_operation) or state.turn_state.phase == :session_operation ->
+        {:reply, {:error, :session_busy}, state}
+
+      action == :resume and not queue.paused ->
+        {:reply, {:error, :queue_changed}, state}
+
+      action == :resume and
+          (TurnState.active?(state.turn_state) or not is_nil(running_turn_id(state))) ->
+        {:reply, {:error, :session_busy}, state}
+
+      action == :resume ->
+        state = start_next_follow_up(state, %{queue | paused: false})
+        {:reply, {:ok, queue_status(state)}, state}
+
+      true ->
+        case PromptQueue.change(queue, action) do
+          {:ok, queue, resources} ->
+            release_resources(resources)
+            state = put_prompt_queue(state, queue)
+            {:reply, {:ok, queue_status(state)}, state}
+
+          {:error, _} = error ->
+            {:reply, error, state}
+        end
     end
   end
 
@@ -2580,7 +2662,9 @@ defmodule Sigma.Agent do
       context_snapshot: state.context_snapshot,
       context_policy: current_context_policy(state),
       steering_queue_count: counts.steering,
-      follow_up_queue_count: counts.follow_up
+      follow_up_queue_count: counts.follow_up,
+      follow_up_queue_paused: state.prompt_queue.paused,
+      follow_up_queue_revision: state.prompt_queue.revision
     }
   end
 
@@ -2608,6 +2692,11 @@ defmodule Sigma.Agent do
 
       {:ok, _item} when is_nil(state.current_turn_task) and is_binary(expected_turn_id) ->
         reject_prompt(state, opts, :turn_mismatch)
+
+      {:ok, item}
+      when is_nil(state.current_turn_task) and requested_mode == :follow_up and
+             state.prompt_queue.paused ->
+        enqueue_prompt(state, item, :follow_up)
 
       {:ok, item} when is_nil(state.current_turn_task) ->
         state = state |> fence_goal_admission(:superseded) |> start_turn(item)
@@ -2651,8 +2740,22 @@ defmodule Sigma.Agent do
   defp put_prompt_queue(%{prompt_queue: queue} = state, queue), do: state
 
   defp put_prompt_queue(state, queue) do
-    notify_subscribers(state, {:prompt_queue_changed, PromptQueue.counts(queue)})
-    %{state | prompt_queue: queue}
+    previous = state.prompt_queue
+
+    queue =
+      if previous.follow_up == queue.follow_up and previous.paused == queue.paused do
+        queue
+      else
+        %{queue | revision: random_id(12)}
+      end
+
+    state = %{state | prompt_queue: queue}
+    notify_subscribers(state, {:prompt_queue_changed, queue_status(state)})
+    state
+  end
+
+  defp queue_status(%{prompt_queue: queue}) do
+    Map.merge(PromptQueue.counts(queue), %{revision: queue.revision, paused: queue.paused})
   end
 
   defp enqueue_prompt(state, item, mode) do
@@ -2687,6 +2790,7 @@ defmodule Sigma.Agent do
            turn_id: "turn_#{random_id(8)}",
            expected_turn_id: Keyword.get(opts, :expected_turn_id),
            content: content,
+           skill_invocation?: Keyword.get(opts, :skill_invocation, false),
            attachments: Keyword.get(opts, :attachments),
            retry_of_turn_id: Keyword.get(opts, :retry_of_turn_id),
            retry_admission_notify: Keyword.get(opts, :retry_admission_notify),
@@ -3151,10 +3255,18 @@ defmodule Sigma.Agent do
        when not is_nil(deletion),
        do: finish_delete_reservation(state)
 
+  defp maybe_start_follow_up(%{prompt_queue: %{paused: true}} = state, _outcome), do: state
+
   defp maybe_start_follow_up(state, outcome) when outcome in [:completed, :failed, :cancelled] do
-    case PromptQueue.pop(state.prompt_queue, :follow_up) do
-      {nil, _queue} ->
-        maybe_goal_idle(state)
+    start_next_follow_up(state, state.prompt_queue)
+  end
+
+  # Publish the final queue once, including when resume immediately consumes
+  # its head. There is no intermediate, unpaused queue for clients to act on.
+  defp start_next_follow_up(state, queue) do
+    case PromptQueue.pop(queue, :follow_up) do
+      {nil, queue} ->
+        state |> put_prompt_queue(queue) |> maybe_goal_idle()
 
       {item, queue} ->
         state = put_prompt_queue(state, queue)
@@ -3184,7 +3296,7 @@ defmodule Sigma.Agent do
         run_id: source
       })
 
-    if RootContinuation.automatic_eligible?(state, source, opts) do
+    if not state.prompt_queue.paused and RootContinuation.automatic_eligible?(state, source, opts) do
       {queued, queue} = PromptQueue.pop(state.prompt_queue, :follow_up)
 
       item =
@@ -3501,6 +3613,7 @@ defmodule Sigma.Agent do
     do: finish_delete_reservation(state)
 
   defp maybe_goal_idle(%{goal_integration: nil} = state), do: state
+  defp maybe_goal_idle(%{prompt_queue: %{paused: true}} = state), do: state
   defp maybe_goal_idle(%{goal_resume_pending: false} = state), do: state
   defp maybe_goal_idle(%{goal_idle_task: %Task{}} = state), do: state
 

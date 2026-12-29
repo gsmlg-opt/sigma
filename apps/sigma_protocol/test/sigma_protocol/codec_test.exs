@@ -71,7 +71,8 @@ defmodule Sigma.Protocol.CodecTest do
              "provider_hosted.v1",
              "provider_hosted.pages.v1",
              "plugins.install.v1",
-             "memory.v1"
+             "memory.v1",
+             "prompt_queue.v1"
            ]
   end
 

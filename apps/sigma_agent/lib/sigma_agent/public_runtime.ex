@@ -17,8 +17,11 @@ defmodule Sigma.Agent.PublicRuntime do
     Envelope,
     HostedResultPages,
     PluginInstallations,
+    PromptQueue,
     Questions
   }
+
+  @queue_commands PromptQueue.commands()
 
   @skill_callbacks %{
     "skill.invoke" => :skill_invoke,
@@ -269,6 +272,23 @@ defmodule Sigma.Agent.PublicRuntime do
 
   defp dispatch(%Envelope{type: "prompt.follow_up"} = command, context),
     do: admit_prompt(command, context, :follow_up)
+
+  defp dispatch(%Envelope{type: type} = command, context) when type in @queue_commands do
+    with {:ok, capabilities} <- negotiate_capabilities(command),
+         true <- "prompt_queue.v1" in capabilities,
+         # Codec normalizes atoms to strings. Direct callers must supply the
+         # same fields that the queue operation will actually read.
+         :ok <- PromptQueue.validate_request(type, command.payload),
+         {:ok, _} <- Codec.encode(command),
+         {:ok, agent} <- running_agent(command, context),
+         {:ok, event} <- queue_command(agent, command),
+         {:ok, _} <- Codec.encode(event) do
+      {:ok, event}
+    else
+      false -> {:error, {:required_capability_missing, "prompt_queue.v1"}}
+      {:error, _} = error -> error
+    end
+  end
 
   defp dispatch(%Envelope{type: "turn.cancel"} = command, context) do
     with {:ok, agent} <- running_agent(command, context),
@@ -608,7 +628,7 @@ defmodule Sigma.Agent.PublicRuntime do
                "enabledCapabilities" => capabilities,
                "cursor" => cursor,
                "watermark" => cursor,
-               "turn" => public_turn_snapshot(turn_snapshot),
+               "turn" => public_turn_snapshot(turn_snapshot, capabilities),
                "metrics" =>
                  ProtocolEventMapper.metrics_snapshot(
                    session_snapshot.metrics,
@@ -737,6 +757,35 @@ defmodule Sigma.Agent.PublicRuntime do
       %{release: release} when is_function(release, 0) -> release.()
       _resource -> :ok
     end)
+  end
+
+  defp queue_command(agent, %Envelope{type: "prompt_queue.list", payload: payload} = command) do
+    with {:ok, page} <-
+           Sigma.Agent.prompt_queue(
+             agent,
+             Map.get(payload, "offset", 0),
+             payload["expectedRevision"]
+           ) do
+      Envelope.event("prompt_queue.page", command.session_id, PromptQueue.page(page))
+    end
+  end
+
+  defp queue_command(agent, %Envelope{type: "turn.cancel_and_pause_queue"} = command) do
+    turn_id = command.payload["expectedTurnId"]
+
+    with {:ok, queue, status} <- Sigma.Agent.cancel_and_pause_queue(agent, turn_id) do
+      payload = Map.put(PromptQueue.status(queue), "cancellation", Atom.to_string(status))
+      Envelope.event("prompt_queue.changed", command.session_id, payload, turn_id: turn_id)
+    end
+  end
+
+  defp queue_command(agent, command) do
+    action = PromptQueue.action(command.type, command.payload)
+    revision = command.payload["expectedRevision"]
+
+    with {:ok, queue} <- Sigma.Agent.update_prompt_queue(agent, revision, action) do
+      Envelope.event("prompt_queue.changed", command.session_id, PromptQueue.status(queue))
+    end
   end
 
   defp cancel_session(agent, command, context) do
@@ -1202,7 +1251,7 @@ defmodule Sigma.Agent.PublicRuntime do
             end,
             fn cursor, turn_snapshot, snapshot ->
               runtime_status = Runtime.session_status(repo_path, command.session_id)
-              turn = public_turn_snapshot(turn_snapshot)
+              turn = public_turn_snapshot(turn_snapshot, requested_capabilities(command))
 
               with {:ok, event} <-
                      snapshot_event(
@@ -1248,7 +1297,7 @@ defmodule Sigma.Agent.PublicRuntime do
                  requested_capabilities(command)
                ) do
           runtime_status = Runtime.session_status(repo_path, command.session_id)
-          turn = agent_status(repo_path, command.session_id)
+          turn = agent_status(repo_path, command.session_id, requested_capabilities(command))
 
           snapshot_event(
             command.session_id,
@@ -1485,21 +1534,18 @@ defmodule Sigma.Agent.PublicRuntime do
   defp require_session_header(%{header: header}) when is_map(header), do: :ok
   defp require_session_header(_snapshot), do: {:error, :missing_session_header}
 
-  defp agent_status(repo_path, session_id) do
+  defp agent_status(repo_path, session_id, capabilities) do
     case Runtime.lookup(repo_path, session_id, :agent) do
-      agent when is_pid(agent) -> agent_status(agent)
+      agent when is_pid(agent) -> agent_status(agent, capabilities)
       nil -> %{"phase" => "stopped"}
     end
   end
 
-  defp agent_status(agent) do
-    status = Sigma.Agent.status(agent)
+  defp agent_status(agent, capabilities \\ []),
+    do: public_turn_snapshot(Sigma.Agent.status(agent), capabilities)
 
-    public_turn_snapshot(status)
-  end
-
-  defp public_turn_snapshot(status) do
-    %{
+  defp public_turn_snapshot(status, capabilities) do
+    turn = %{
       "phase" => Atom.to_string(status.phase),
       "turnId" => status.turn_id,
       "currentRequestId" => status.current_request_id,
@@ -1508,6 +1554,15 @@ defmodule Sigma.Agent.PublicRuntime do
       "steeringQueueCount" => status.steering_queue_count,
       "followUpQueueCount" => status.follow_up_queue_count
     }
+
+    if "prompt_queue.v1" in capabilities do
+      Map.merge(turn, %{
+        "followUpQueuePaused" => status.follow_up_queue_paused,
+        "followUpQueueRevision" => status.follow_up_queue_revision
+      })
+    else
+      turn
+    end
   end
 
   defp public_runtime_status(status) do

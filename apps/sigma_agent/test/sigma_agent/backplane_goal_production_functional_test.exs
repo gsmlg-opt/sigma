@@ -421,6 +421,29 @@ defmodule Sigma.Agent.BackplaneGoalProductionFunctionalTest do
     refute_receive {:goal_provider, _, _}, 100
   end
 
+  test "a paused queue keeps the active Goal idle until the queued user returns", c do
+    root = c.agent |> prompt!("Create a Goal and continue ordinary work") |> create!()
+    finish!(root, c)
+    automatic = provider!(@session)
+    assert {:queued_as_follow_up, pending} = Sigma.Agent.follow_up(c.agent, "Finish my work")
+
+    assert {:ok, %{revision: paused}, :cancelling} =
+             Sigma.Agent.cancel_and_pause_queue(c.agent, automatic.params.turn_id)
+
+    assert_receive {:agent_end, _}, 8_000
+    assert {:ok, %{goal: %{status: :active}}} = Sigma.Agent.goal(c.agent)
+    assert {:ok, %{paused: true, total: 1, revision: ^paused}} = Sigma.Agent.prompt_queue(c.agent)
+    refute_receive {:goal_provider, _, _}, 100
+
+    assert {:ok, _} = Sigma.Agent.update_prompt_queue(c.agent, paused, :resume)
+    follow_up = provider!(@session)
+    assert follow_up.params.turn_id == pending.turn_id
+    assert List.last(follow_up.params.context.messages).content == "Finish my work"
+    follow_up |> complete!() |> finish!(c)
+    assert {:ok, %{goal: %{status: :complete}}} = Sigma.Agent.goal(c.agent)
+    refute_receive {:goal_provider, _, _}, 100
+  end
+
   defp settled_preparation!(c, thread_id, run_id) do
     assert {:ok, store} = GoalStore.open(path: Path.join(c.path <> ".subagents", "goal"))
 

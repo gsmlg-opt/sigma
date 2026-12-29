@@ -51,6 +51,7 @@ defmodule Sigma.Web.ProtocolContext do
              "prompt.submit",
              "prompt.steer",
              "prompt.follow_up",
+             "prompt_queue.resume",
              "skill.invoke",
              "session.retry"
            ] do

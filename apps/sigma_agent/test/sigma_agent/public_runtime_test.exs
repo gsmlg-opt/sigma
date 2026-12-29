@@ -1400,12 +1400,227 @@ defmodule Sigma.Agent.PublicRuntimeTest do
     end
   end
 
+  describe "live prompt queue" do
+    test "negotiated stop, remove and resume deliver only B, even with a stale second client",
+         context do
+      id = "queue-controls"
+      {runtime, _, turn} = start_blocking_turn!(context, id)
+      caps = %{"requiredCapabilities" => ["prompt_queue.v1"]}
+      queue = fn type, params -> execute!(type, id, Map.merge(caps, params), runtime) end
+
+      assert {:ok, %{payload: %{"subscriptionId" => subscriber}}} =
+               execute!("subscription.attach", id, caps, runtime)
+
+      legacy = attach!(id, runtime)
+
+      assert {:ok, %{payload: %{"messageId" => a}}} =
+               execute!("prompt.follow_up", id, %{"content" => "A"}, runtime)
+
+      assert {:ok, %{payload: %{"messageId" => b, "turnId" => b_turn}}} =
+               execute!("prompt.follow_up", id, %{"content" => "B"}, runtime)
+
+      assert_receive {:sigma_protocol, ^subscriber,
+                      %{type: "prompt_queue.changed", payload: %{"total" => 1, "paused" => false}}}
+
+      assert_receive {:sigma_protocol, ^subscriber,
+                      %{type: "prompt_queue.changed", payload: %{"total" => 2} = notice}}
+
+      refute Map.has_key?(notice, "items")
+
+      assert {:error, %{error: %{code: "required_capability_missing"}}} =
+               execute!("turn.cancel_and_pause_queue", id, %{"expectedTurnId" => turn}, runtime)
+
+      assert {:error, %{error: %{code: "invalid_queue_request"}}} =
+               queue.("turn.cancel_and_pause_queue", %{})
+
+      assert {:ok, %{type: "prompt_queue.changed", turn_id: ^turn, payload: %{"paused" => true}}} =
+               queue.("turn.cancel_and_pause_queue", %{"expectedTurnId" => turn})
+
+      assert_receive {:sigma_protocol, ^subscriber,
+                      %{type: "prompt_queue.changed", payload: %{"total" => 2, "paused" => true}}}
+
+      assert_receive {:sigma_protocol, ^subscriber, %{type: "turn.cancelled", turn_id: ^turn}}
+
+      assert {:ok, %{type: "prompt_queue.page", payload: snapshot}} =
+               queue.("prompt_queue.list", %{})
+
+      assert snapshot["paused"]
+
+      assert [%{"messageId" => ^a, "text" => "A"}, %{"messageId" => ^b, "text" => "B"}] =
+               snapshot["items"]
+
+      assert {:ok, %{payload: %{"turn" => legacy_turn}}} =
+               execute!("session.status", id, %{}, runtime)
+
+      assert legacy_turn["followUpQueueCount"] == 2
+      refute Map.has_key?(legacy_turn, "followUpQueuePaused")
+      refute Map.has_key?(legacy_turn, "followUpQueueRevision")
+
+      for {type, params} <- [
+            {"subscription.attach", %{}},
+            {"session.status", %{}},
+            {"session.status", %{"subscriptionId" => subscriber}}
+          ] do
+        assert {:ok, %{payload: %{"turn" => current}}} = queue.(type, params)
+        assert current["followUpQueueCount"] == 2
+        assert current["followUpQueuePaused"]
+        assert current["followUpQueueRevision"] == snapshot["revision"]
+      end
+
+      refute_receive {:headless_provider_waiting, _}, 100
+
+      assert {:ok, %{payload: %{"revision" => revision, "total" => 1}}} =
+               queue.("prompt_queue.remove", %{
+                 "expectedRevision" => snapshot["revision"],
+                 "messageId" => a
+               })
+
+      assert_receive {:sigma_protocol, ^subscriber,
+                      %{
+                        type: "prompt_queue.changed",
+                        payload: %{"revision" => ^revision, "paused" => true}
+                      }}
+
+      assert {:error, %{error: %{code: "queue_changed"}}} =
+               queue.("prompt_queue.resume", %{"expectedRevision" => snapshot["revision"]})
+
+      assert {:ok, %{payload: %{"paused" => false, "total" => 0, "revision" => resumed}}} =
+               queue.("prompt_queue.resume", %{"expectedRevision" => revision})
+
+      assert_receive {:sigma_protocol, ^subscriber,
+                      %{type: "prompt_queue.changed", payload: next}}
+
+      assert %{"paused" => false, "total" => 0, "revision" => ^resumed} = next
+      assert_receive {:headless_provider_waiting, provider}
+
+      assert {:error, %{error: %{code: "queue_changed"}}} =
+               queue.("prompt_queue.remove", %{"expectedRevision" => revision, "messageId" => b})
+
+      send(provider, :release_headless_provider)
+      assert_receive {:sigma_protocol, ^subscriber, %{type: "turn.completed", turn_id: ^b_turn}}
+      refute_receive {:sigma_protocol, ^legacy, %{type: "prompt_queue.changed"}}, 100
+      refute_received {:headless_provider_waiting, _}
+      agent = Sigma.Agent.Runtime.lookup(context.repo, id, :agent)
+      users = Enum.filter(Sigma.Agent.messages(agent), &(&1.role == :user))
+      assert Enum.map(users, & &1.content) == ["wait", "B"]
+    end
+
+    test "legacy turn.cancel continues queued follow-ups in order", context do
+      id = "queue-legacy-cancel"
+      {runtime, _, turn} = start_blocking_turn!(context, id)
+
+      for text <- ["A", "B"] do
+        assert {:ok, %{payload: %{"status" => "queued_as_follow_up"}}} =
+                 execute!("prompt.follow_up", id, %{"content" => text}, runtime)
+      end
+
+      assert {:ok, %{payload: %{"cancellation" => %{"status" => "cancelling"}}}} =
+               execute!("turn.cancel", id, %{"expectedTurnId" => turn}, runtime)
+
+      for _ <- 1..2 do
+        assert_receive {:headless_provider_waiting, provider}, 5_000
+        send(provider, :release_headless_provider)
+      end
+
+      assert :ok = await_phase(context.repo, id, :completed, 5_000)
+      agent = Sigma.Agent.Runtime.lookup(context.repo, id, :agent)
+      users = Enum.filter(Sigma.Agent.messages(agent), &(&1.role == :user))
+      assert Enum.map(users, & &1.content) == ["wait", "A", "B"]
+      refute_received {:headless_provider_waiting, _}
+    end
+
+    test "queue pages bound escaped text, omit image bytes and reject stale edits", context do
+      id = "queue-pages"
+      {runtime, _, turn} = start_blocking_turn!(context, id)
+      agent = Sigma.Agent.Runtime.lookup(context.repo, id, :agent)
+
+      command = fn type, params ->
+        execute!(type, id, Map.put(params, "requiredCapabilities", ["prompt_queue.v1"]), runtime)
+      end
+
+      for _ <- 1..8 do
+        assert {:queued_as_follow_up, _} =
+                 Sigma.Agent.follow_up(agent, String.duplicate(<<1>>, 1_023) <> "中文")
+      end
+
+      assert {:queued_as_follow_up, image} =
+               Sigma.Agent.follow_up(agent, [
+                 %{type: :image, data: "image bytes"},
+                 %{type: :text, text: "caption"}
+               ])
+
+      assert {:queued_as_follow_up, last} = Sigma.Agent.follow_up(agent, "last")
+
+      assert {:ok, %{payload: %{"revision" => rev, "nextOffset" => 8} = first} = page} =
+               command.("prompt_queue.list", %{})
+
+      assert {:ok, encoded} = Codec.encode(page)
+      assert {:ok, ^page} = Codec.decode(encoded)
+
+      assert Enum.all?(
+               first["items"],
+               &(&1["truncated"] and not &1["editable"] and String.valid?(&1["text"]))
+             )
+
+      request = %{"expectedRevision" => rev, "offset" => 8}
+
+      assert {:ok, %{payload: %{"items" => [photo, text], "nextOffset" => nil}}} =
+               command.("prompt_queue.list", request)
+
+      assert %{"imageCount" => 1, "editable" => false, "text" => "caption"} = photo
+      refute inspect(photo) =~ "image bytes"
+      assert photo["messageId"] == image.message_id
+      assert text["messageId"] == last.message_id
+
+      params = %{"expectedRevision" => rev, "messageId" => last.message_id}
+
+      assert {:error, %{error: %{code: "invalid_queue_request"}}} =
+               command.("prompt_queue.list", %{"offset" => 8})
+
+      # The direct Elixir entry point must not interpret a missing string
+      # key as a request to move the item in the opposite direction.
+      assert {:error, %{error: %{code: "invalid_queue_request"}}} =
+               command.("prompt_queue.move", %{
+                 "expectedRevision" => rev,
+                 "messageId" => image.message_id,
+                 direction: "up"
+               })
+
+      assert {:error, %{error: %{code: "invalid_queue_move"}}} =
+               command.("prompt_queue.move", Map.put(params, "direction", "down"))
+
+      assert {:error, %{error: %{code: "invalid_queue_text"}}} =
+               command.("prompt_queue.edit", Map.put(params, "text", String.duplicate("文", 342)))
+
+      assert {:ok, %{payload: %{"revision" => edited}}} =
+               command.("prompt_queue.edit", Map.put(params, "text", "updated"))
+
+      assert {:error, %{error: %{code: "queue_changed"}}} = command.("prompt_queue.list", request)
+
+      assert {:ok, %{payload: %{"revision" => moved}}} =
+               command.(
+                 "prompt_queue.move",
+                 Map.merge(params, %{"expectedRevision" => edited, "direction" => "up"})
+               )
+
+      assert {:ok, %{payload: %{"items" => [%{"text" => "updated"}, ^photo]}}} =
+               command.("prompt_queue.list", %{request | "expectedRevision" => moved})
+
+      assert {:ok, _, _} = Sigma.Agent.cancel_and_pause_queue(agent, turn)
+      assert :ok = await_phase(context.repo, id, :cancelled, 5_000)
+    end
+  end
+
   defp start_blocking_turn!(context, session_id) do
     runtime_context =
       create_session!(context, session_id,
         provider: BlockingProvider,
         options: [test_pid: self()]
       )
+
+    # These turns can finish immediately after cancellation. Keep automatic
+    # title writes from racing the fixture's repository teardown.
+    assert :ok = Titles.set_manual(context.sessions_dir, session_id, "Blocking turn")
 
     assert {:ok, %{payload: %{"status" => "accepted", "turnId" => turn_id}}} =
              execute!("prompt.submit", session_id, %{"content" => "wait"}, runtime_context)

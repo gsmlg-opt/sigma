@@ -110,6 +110,7 @@ defmodule Sigma.Agent.SkillInvocationService do
 
   defp admit_prepared(agent, %{content: content, prepared_resources: resources}, request) do
     Sigma.Agent.follow_up(agent, content,
+      skill_invocation: true,
       prepared_resources: resources,
       original_user_text: "/skill #{request.reference || request.skill_id} #{request.arguments}"
     )

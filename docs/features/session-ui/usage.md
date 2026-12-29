@@ -19,9 +19,17 @@ arrives, choose how to deliver the saved draft.
 
 During a turn, **Steer current turn** sends a correction at the next provider
 or tool boundary. **Queue for next turn** saves a follow-up for later. Both
-counts update across tabs. **Stop** targets the displayed turn. If an admitted
+counts update across tabs. If an admitted
 correction expires or a prompt hook stops its delivery, the sending tab shows a
 warning and leaves newer drafts intact.
+
+**Stop** ends the displayed turn and lets queued messages run in order.
+**Stop & pause queue** holds them until you select **Resume queue**. The panel
+above the composer lets you review, move and remove pending messages and edit
+short plain text. If another tab changes the queue while you edit, compare the
+current text with your draft before saving again. A separate **Send** while
+idle leaves the queue paused. Refreshing the page reconnects to the live
+Agent's queue. Pending messages are lost when the Agent stops.
 
 Scrolling up pauses automatic following; **Jump to latest** resumes it. Message
 updates carry per-message sequences, and reconnect requests a canonical

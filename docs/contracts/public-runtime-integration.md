@@ -50,7 +50,8 @@
 | `subscription.detach` | 主动卸订阅（disconnect 时适配器也会卸） |
 | `prompt.submit` | 主路径：提交用户输入，得 `prompt.admitted` |
 | `prompt.steer` / `prompt.follow_up` | 运行中引导 / 排队 follow-up（可选） |
-| `turn.cancel` | **显式**取消当前 turn |
+| `turn.cancel` | 取消当前 turn，待发消息保持自动执行 |
+| `turn.cancel_and_pause_queue` / `prompt_queue.*` | 协商 `prompt_queue.v1` 后可停止并暂停队列、查看、编辑、重排、撤回和恢复 |
 | `permission.resolve` | 交互审批：`requestId` + `decision`（`allow` \| `deny`） |
 | `model.select` | 切换模型（需上下文提供 `model_resolver`） |
 | `session.retry` | 从持久化 turn checkpoint 创建 replacement branch；不是 Resend |
@@ -163,7 +164,8 @@ PublicRuntime.execute(cancel, context)
 4. 遇到 cursor 缺口或 `resync_required`，暂停 delta，执行带该 `subscriptionId` 的 `session.status`；用返回 snapshot 整体替换 projection，再从新 watermark 之后继续。
 5. 需要完整历史时用 `session.dump` / `session.export`（路径须在仓库或 `artifact_root` 内）。
 
-**取消 turn 只能**发 `turn.cancel`；不要把 disconnect 当成 cancel。
+断开连接不会取消 turn。普通停止使用 `turn.cancel`。需要同时保留待发消息并暂停自动执行时，使用
+[`turn.cancel_and_pause_queue`](protocol-v1.md#live-follow-up-queue) 并传入 `expectedTurnId`。
 
 ---
 

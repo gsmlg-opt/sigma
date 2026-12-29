@@ -383,6 +383,44 @@ defmodule Sigma.Agent.SkillInvocationTest do
     assert_receive {:resource_released, "api"}
   end
 
+  test "only the invocation service removes a managed queued skill and releases its preparation" do
+    agent = start_agent(BlockingProvider)
+    assert {:accepted, _} = Sigma.Agent.prompt(agent, "active")
+    assert_receive {:provider_waiting, active}
+    {_store, context} = invocation_context(agent)
+    resource = resource_probe("managed")
+
+    context =
+      Map.put(context, :skill_expander, fn _command, _opts ->
+        {:ok,
+         %{
+           content: "expanded instructions",
+           skill: %{ref: resource.ref, digest: resource.digest},
+           prepared_resources: [resource]
+         }}
+      end)
+
+    assert {:ok, %{payload: %{"state" => "queued", "invocationId" => invocation}}} =
+             SkillInvocationService.invoke(invocation_payload("queued-skill"), context)
+
+    assert {:ok, %{items: [item], revision: revision}} = Sigma.Agent.prompt_queue(agent)
+    assert %{managed: true, editable: false, text: "/skill repo:skill" <> _} = item
+
+    assert {:error, :managed_prompt} =
+             Sigma.Agent.update_prompt_queue(agent, revision, {:remove, item.message_id, nil})
+
+    refute_received {:resource_released, "managed"}
+
+    assert {:ok, %{payload: %{"state" => "cancelled"}}} =
+             SkillInvocationService.cancel(%{"invocationId" => invocation}, context)
+
+    assert_receive {:resource_released, "managed"}
+    assert {:ok, %{total: 0}} = Sigma.Agent.prompt_queue(agent)
+    assert Process.alive?(active)
+    send(active, :release_provider)
+    refute_receive {:resource_released, "managed"}, 100
+  end
+
   test "manual-only and disabled rejections record failure without provider calls" do
     agent = start_agent(CountingProvider)
     {store, context} = invocation_context(agent)

@@ -4,6 +4,7 @@ defmodule Sigma.Protocol.Codec do
   alias Sigma.Protocol.{Envelope, Error}
 
   @max_encoded_bytes 65_536
+  @queue_commands Sigma.Protocol.PromptQueue.commands()
   @version Envelope.version()
   # Structured native calls include message/content/arguments before their own
   # question/options containers; retain those values within a finite budget.
@@ -121,6 +122,9 @@ defmodule Sigma.Protocol.Codec do
   defp validate_payload(nil), do: {:ok, %{}}
   defp validate_payload(payload) when is_map(payload), do: {:ok, payload}
   defp validate_payload(_payload), do: {:error, :invalid_payload}
+
+  defp validate_command_payload(type, payload) when type in @queue_commands,
+    do: Sigma.Protocol.PromptQueue.validate_request(type, payload)
 
   defp validate_command_payload(type, payload)
        when type in ~w(memory.status memory.read memory.mode.set memory.reset) do

@@ -52,6 +52,7 @@ server's closed capability set in `capabilities`:
 - `provider_hosted.pages.v1`
 - `plugins.install.v1`
 - `memory.v1`
+- `prompt_queue.v1`
 
 `session_titles.v1` adds `title`, `titleSource`, `titleRevision` and
 `titleIncarnation` to session snapshots and delivers `session.title.changed`
@@ -475,6 +476,43 @@ code `prompt_rejected`, `details.reason` set to `turn_mismatch` and
 delivery, the same event carries reason `prompt_hook_rejected`. Match the id to
 the original admission. The turn has its own terminal event. Follow-ups keep
 their place in the queue.
+
+## Live follow-up queue
+
+Ordinary `turn.cancel` leaves automatic follow-up delivery enabled. To stop the
+displayed turn and hold its pending messages, request `prompt_queue.v1` in
+`requiredCapabilities` on **each** queue command. These commands require a
+running session Agent.
+
+| Command | Payload fields | Effect |
+| --- | --- | --- |
+| `turn.cancel_and_pause_queue` | `expectedTurnId` | Cancel the matching turn and pause its nonempty queue in the same Agent operation. Wait for the turn to settle before resuming. |
+| `prompt_queue.list` | Optional `offset` and `expectedRevision` | Read a `prompt_queue.page`. Use the returned revision for subsequent pages. |
+| `prompt_queue.remove` | `expectedRevision`, `messageId` | Withdraw a pending item. A consumed item can never cancel a running turn. |
+| `prompt_queue.edit` | `expectedRevision`, `messageId`, `text` | Replace editable plain text, preserving both IDs. Supply nonblank UTF-8 of at most 1,024 bytes. |
+| `prompt_queue.move` | `expectedRevision`, `messageId`, `direction` | Move one position, `up` or `down`. |
+| `prompt_queue.resume` | `expectedRevision` | Release the pause and start the first remaining item if present. Later items follow in order. |
+
+A page carries `revision`, `paused`, `total`, `offset`, `previousOffset`, `nextOffset`
+and up to eight `items`. A nonzero offset requires the matching revision. Each
+item has `messageId`, `turnId`, a 1,024-byte `text` preview, `truncated`,
+`imageCount`, `editable` and `managed`. Image bytes and prepared resources stay
+with the Agent. Manage `skill.invoke` items through the skill invocation API.
+
+Successful mutations return `prompt_queue.changed` with `revision`, `paused`
+and `total`. The stop response also carries the targeted turn ID and
+`cancellation` (`cancelling` or `already_cancelling`). Subscriptions that opt in
+receive queue changes without message bodies. On `subscription.attach` and
+`session.status`, the negotiated `turn` snapshot adds `followUpQueuePaused` and
+`followUpQueueRevision` to the existing count. Treat revisions as opaque.
+On `queue_changed`, reread the page and confirm the intended action against
+the new state. A mismatched stop reports `turn_mismatch`.
+
+While paused, explicit `prompt.follow_up` messages join the queue even when
+idle. An explicit idle `prompt.submit` starts a separate turn and leaves the
+queue paused. Steering retains its active-turn semantics. Disconnecting or
+reloading a client leaves the live queue intact. Stopping the Agent discards
+pending items and the pause. Reading or reopening history never submits them.
 
 ## Message deltas
 

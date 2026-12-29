@@ -42,7 +42,7 @@ defmodule Sigma.Protocol.Envelope do
     skill.invocation.cancel
     subscription.attach
     subscription.detach
-  )
+  ) ++ Sigma.Protocol.PromptQueue.commands()
 
   @events ~w(
     session.snapshot
@@ -50,6 +50,8 @@ defmodule Sigma.Protocol.Envelope do
     metrics.changed
     subagents.changed
     prompt.admitted
+    prompt_queue.page
+    prompt_queue.changed
     turn.started
     message.started
     message.delta
@@ -83,7 +85,7 @@ defmodule Sigma.Protocol.Envelope do
     skill.invocation.updated
   )
 
-  @capabilities ~w(session_titles.v1 metrics.v1 skills.v1 subagents.v1 subscription.cursor.v1 subscription.resync.v1 questions.v1 async_interactions.v1 async_interactions.pages.v1 async_interactions.uploads.v1 provider_hosted.v1 provider_hosted.pages.v1 plugins.install.v1 memory.v1)
+  @capabilities ~w(session_titles.v1 metrics.v1 skills.v1 subagents.v1 subscription.cursor.v1 subscription.resync.v1 questions.v1 async_interactions.v1 async_interactions.pages.v1 async_interactions.uploads.v1 provider_hosted.v1 provider_hosted.pages.v1 plugins.install.v1 memory.v1 prompt_queue.v1)
 
   @enforce_keys [:version, :id, :session_id, :timestamp, :type, :kind]
   defstruct [

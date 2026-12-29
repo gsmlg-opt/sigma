@@ -907,6 +907,144 @@ defmodule Sigma.Web.SessionLiveTest do
     end)
   end
 
+  describe "live follow-up queue" do
+    setup %{conn: conn} do
+      write_selectable_provider_configs()
+      id = unique_session_id("queue-controls")
+      Phoenix.PubSub.subscribe(Sigma.Web.PubSub, session_topic(@workdir, id))
+      previous = Application.get_env(:sigma_web, :mock_provider_module)
+      Application.put_env(:sigma_web, :blocking_provider_pid, self())
+      Application.put_env(:sigma_web, :mock_provider_module, BlockingTurnProvider)
+
+      on_exit(fn ->
+        Application.delete_env(:sigma_web, :blocking_provider_pid)
+        Application.put_env(:sigma_web, :mock_provider_module, previous)
+      end)
+
+      {:ok, view, _} = live_loaded(conn, session_path(id))
+      params = %{"id" => "messages", "conversation_id" => id}
+      render_hook(view, "chat.send", Map.merge(params, %{"text" => "first", "intent" => "send"}))
+      assert_reply(view, %{status: "ok", admission: "accepted"})
+      assert_receive {:web_provider_waiting, provider, "first"}, 5_000
+
+      for text <- ["A", "B"] do
+        render_hook(
+          view,
+          "chat.send",
+          Map.merge(params, %{"text" => text, "intent" => "follow_up"})
+        )
+
+        assert_reply(view, %{status: "ok", admission: "queued_as_follow_up"})
+      end
+
+      assert_eventually(fn -> has_element?(view, "#session-prompt-queue", "Queued · 2") end)
+      agent = Sigma.Agent.Runtime.lookup(@workdir, id, :agent)
+      assert {:ok, %{items: [a, b]}} = Sigma.Agent.prompt_queue(agent)
+      {:ok, observer, _} = live_loaded(conn, session_path(id))
+      %{id: id, view: view, observer: observer, a: a, b: b, provider: provider, agent: agent}
+    end
+
+    test "pause, reload, withdraw and resume synchronize across windows without sending A", ctx do
+      assert has_element?(ctx.observer, "#queued-#{ctx.a.message_id}", "A")
+      assert has_element?(ctx.observer, "#queued-#{ctx.b.message_id}", "B")
+      ctx.observer |> element("#stop-and-pause-queue") |> render_click()
+      assert_receive {:turn_cancelled}, 5_000
+      assert_eventually(fn -> has_element?(ctx.view, "#resume-queue:not([disabled])") end)
+
+      {:ok, reloaded, _} = live_loaded(ctx.conn, session_path(ctx.id))
+      assert has_element?(reloaded, "#session-prompt-queue", "Queue paused · 2")
+      refute_receive {:web_provider_waiting, _, _}, 100
+      reloaded |> element("#queue-remove-#{ctx.a.message_id}") |> render_click()
+
+      assert_eventually(fn ->
+        has_element?(ctx.view, "#session-prompt-queue", "Queue paused · 1")
+      end)
+
+      refute has_element?(ctx.view, "#queued-#{ctx.a.message_id}")
+      assert {:ok, %{revision: revision}} = Sigma.Agent.prompt_queue(ctx.agent)
+      ctx.view |> element("#resume-queue") |> render_click()
+      assert_receive {:web_provider_waiting, second, "B"}, 5_000
+      refute has_element?(ctx.observer, "#session-prompt-queue")
+
+      render_click(ctx.observer, "queue.remove", %{
+        "message" => ctx.b.message_id,
+        "revision" => revision
+      })
+
+      assert has_element?(ctx.observer, "#flash-error", "The queue changed")
+      refute has_element?(ctx.view, "#flash-error", "The queue changed")
+      send(second, :release_web_provider)
+      assert_receive {:turn_completed, turn} when turn == ctx.b.turn_id, 5_000
+      refute_receive {:web_provider_waiting, _, _}, 100
+      assert {:ok, %{items: [], paused: false}} = Sigma.Agent.prompt_queue(ctx.agent)
+    end
+
+    test "a stale editor can compare its draft and explicitly save against a newer revision",
+         ctx do
+      edit = "#queue-edit-#{ctx.b.message_id}"
+      ctx.view |> element(edit) |> render_click()
+      ctx.observer |> element(edit) |> render_click()
+
+      ctx.observer |> form("#queue-edit-form", text: "revised B") |> render_submit()
+      ctx.view |> form("#queue-edit-form", text: "my B") |> render_submit()
+      assert has_element?(ctx.view, "#session-prompt-queue [role=alert]", "The queue changed")
+      assert has_element?(ctx.view, "#queue-edit-form", "Currently queued · revised B")
+      assert has_element?(ctx.view, "#queue-edit-text", "my B")
+      assert {:ok, %{items: [_, %{text: "revised B"}]}} = Sigma.Agent.prompt_queue(ctx.agent)
+      ctx.view |> form("#queue-edit-form") |> render_submit()
+      ctx.view |> element("#queue-up-#{ctx.b.message_id}") |> render_click()
+
+      assert_eventually(fn ->
+        has_element?(ctx.observer, "#session-prompt-queue li:first-child", "my B")
+      end)
+
+      send(ctx.provider, :release_web_provider)
+      assert_receive {:web_provider_waiting, second, "my B"}, 5_000
+      send(second, :release_web_provider)
+      assert_receive {:web_provider_waiting, third, "A"}, 5_000
+      send(third, :release_web_provider)
+      assert_receive {:turn_completed, turn} when turn == ctx.a.turn_id, 5_000
+    end
+
+    test "an update in another window keeps the current page and its editor visible", ctx do
+      ctx.view |> element("#stop-and-pause-queue") |> render_click()
+      assert_receive {:turn_cancelled}, 5_000
+
+      for i <- 3..9 do
+        assert {:queued_as_follow_up, _} = Sigma.Agent.follow_up(ctx.agent, "Follow-up #{i}")
+      end
+
+      assert_eventually(fn ->
+        has_element?(ctx.view, "#session-prompt-queue", "Queue paused · 9")
+      end)
+
+      ctx.view |> element("#session-prompt-queue button", "Next") |> render_click()
+      assert {:ok, %{items: [ninth]}} = Sigma.Agent.prompt_queue(ctx.agent, 8)
+      ctx.view |> element("#queue-edit-#{ninth.message_id}") |> render_click()
+      ctx.observer |> element("#queue-down-#{ctx.a.message_id}") |> render_click()
+
+      assert_eventually(fn ->
+        has_element?(ctx.observer, "#session-prompt-queue li:first-child", "B")
+      end)
+
+      assert has_element?(ctx.view, "#queue-edit-text", "Follow-up 9")
+
+      ctx.view |> form("#queue-edit-form", text: "last draft") |> render_submit()
+      assert has_element?(ctx.view, "#queue-edit-form", "Currently queued · Follow-up 9")
+      assert has_element?(ctx.view, "#queue-edit-text", "last draft")
+      ctx.view |> element("#queue-edit-form button", "Cancel") |> render_click()
+      ctx.observer |> element("#queue-remove-#{ctx.a.message_id}") |> render_click()
+
+      assert_eventually(fn ->
+        has_element?(ctx.view, "#queued-#{ninth.message_id}", "Follow-up 9")
+      end)
+
+      assert has_element?(ctx.view, "#queued-#{ctx.b.message_id}")
+      refute has_element?(ctx.view, "#session-prompt-queue button", "Previous")
+      refute_receive {:web_provider_waiting, _, _}, 100
+    end
+  end
+
   test "React chat batches message replacements and recovers their sequence", %{conn: conn} do
     session_id = unique_session_id("react-sequence")
     {:ok, view, html} = live_loaded(conn, session_path(session_id))
