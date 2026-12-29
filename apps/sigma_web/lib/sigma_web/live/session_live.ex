@@ -808,6 +808,7 @@ defmodule Sigma.Web.SessionLive do
     assigns = assign_new(assigns, :goal_recovery, fn -> nil end)
     assigns = assign_new(assigns, :subagents_recovery_error, fn -> nil end)
     assigns = assign_new(assigns, :history_preview, fn -> [] end)
+    assigns = assign_new(assigns, :prompt_counts, &empty_prompt_counts/0)
 
     ~H"""
     <div id="session-panels" phx-hook="SessionPanels" class="sigma-session-shell relative flex h-[calc(100vh-64px)] overflow-hidden bg-surface text-on-surface font-sans">

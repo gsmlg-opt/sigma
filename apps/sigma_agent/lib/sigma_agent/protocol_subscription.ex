@@ -141,7 +141,7 @@ defmodule Sigma.Agent.ProtocolSubscription do
        max_sink_queue: Keyword.fetch!(opts, :max_sink_queue),
        capabilities: capabilities,
        turn_id: snapshot.turn_id,
-       queue_revision: snapshot.follow_up_queue_revision,
+       queue_revision: snapshot[:follow_up_queue_revision],
        snapshot: snapshot,
        ready?: false,
        pending: [],
