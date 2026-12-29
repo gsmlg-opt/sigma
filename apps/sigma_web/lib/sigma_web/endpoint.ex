@@ -22,7 +22,8 @@ defmodule Sigma.Web.Endpoint do
     at: "/",
     from: :sigma_web,
     gzip: false,
-    only: Sigma.Web.static_paths()
+    only: Sigma.Web.static_paths(),
+    only_matching: ["favicon-"]
 
   if code_reloading? do
     socket "/phoenix/live_reload/socket", Phoenix.LiveReloader.Socket

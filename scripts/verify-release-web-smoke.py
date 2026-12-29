@@ -16,8 +16,10 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "link" and "stylesheet" in attrs.get("rel", "").split():
-            self.assets.append(("stylesheet", attrs.get("href")))
+        if tag == "link":
+            for rel in attrs.get("rel", "").split():
+                if rel in {"stylesheet", "icon"}:
+                    self.assets.append((rel, attrs.get("href")))
         if tag == "script" and "src" in attrs:
             self.assets.append(("script", attrs["src"]))
         if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
@@ -67,8 +69,8 @@ def main():
     for value in expected:
         if value not in [line.strip() for line in details]:
             raise ValueError(f"version tooltip missing {value!r}")
-    if {kind for kind, _ in page.assets} != {"stylesheet", "script"}:
-        raise ValueError("page must link stylesheet and script assets")
+    if {kind for kind, _ in page.assets} != {"stylesheet", "script", "icon"}:
+        raise ValueError("page must link stylesheet, script and icon assets")
     for _, path in page.assets:
         if not path:
             raise ValueError("linked asset has no URL")
