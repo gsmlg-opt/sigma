@@ -15,6 +15,15 @@ defmodule Sigma.Web.Layouts.AppTest do
 
     document = LazyHTML.from_document(html)
 
+    brand = LazyHTML.query(document, ~s(a.appbar-brand[href="/"]))
+    assert brand |> LazyHTML.text() |> String.trim() == "Sigma"
+
+    assert brand
+           |> LazyHTML.query(
+             ~s(svg[data-icon="brand:sigma"][data-icon-variant="mono"][aria-hidden="true"])
+           )
+           |> Enum.count() == 1
+
     for label <- ["Home", "Settings", "Debug Logs"] do
       assert document
              |> LazyHTML.query("[aria-label='#{label}'][title='#{label}']")
@@ -33,6 +42,18 @@ defmodule Sigma.Web.Layouts.AppTest do
     assert document
            |> LazyHTML.query("#app-version-tooltip[role='tooltip']")
            |> Enum.count() == 1
+  end
+
+  test "the SVG favicon uses DuskMoon's compact Sigma mark" do
+    assert {:ok, %{shape: %{"svg" => svg}}} = Duskmoon.Icons.resolve("brand:sigma", "small")
+
+    favicon =
+      Application.app_dir(:sigma_web, "priv/static/favicon.svg")
+      |> File.read!()
+      |> Floki.parse_fragment!()
+
+    assert [_] = Floki.find(favicon, "svg > rect")
+    assert Floki.filter_out(favicon, "svg > rect") == Floki.parse_fragment!(svg)
   end
 
   test "development version includes the dev suffix and build details" do

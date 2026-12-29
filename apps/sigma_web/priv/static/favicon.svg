@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <rect width="100" height="100" rx="20" fill="#3b82f6"/>
-  <text x="50" y="70" font-family="serif" font-size="60" font-weight="bold" fill="white" text-anchor="middle">∑</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none" stroke="none">
+  <rect width="1024" height="1024" rx="208" fill="#ffffff"/>
+  <path fill="#25283d" fill-rule="evenodd" d="M128 112H864V256H368L576 512L368 768H864V912H128V768L384 512L128 256Z"/>
+  <path fill="#d6a13e" fill-rule="evenodd" d="M656 512L768 400H880V624H768Z"/>
 </svg>

@@ -446,7 +446,10 @@ defmodule Sigma.Web.SettingsLive do
     ~H"""
     <section class="max-w-3xl space-y-6">
       <header class="flex flex-wrap items-center gap-3">
-        <h2 class="text-2xl font-bold font-display">Backplane Memory</h2>
+        <h2 class="flex items-center gap-2 text-2xl font-bold font-display">
+          <.dm_icon name="brand:backplane-host-agent" variant="mono" class="size-7 shrink-0" />
+          Backplane Memory
+        </h2>
         <div id="memory-status" role="status">
           <%= case @status do %>
             <% :disabled -> %>
@@ -673,7 +676,10 @@ defmodule Sigma.Web.SettingsLive do
 
       <div id="providers-list" class="grid gap-4 lg:grid-cols-2">
         <.dm_card :for={row <- @providers} variant="bordered" class="bg-surface-container-low min-w-0">
-          <:title>{row.provider["name"] || row.id}</:title>
+          <:title class="flex min-w-0 items-center gap-2">
+            <.dm_icon :if={row.provider["kind"] == "backplane"} name="brand:backplane" variant="mono" class="size-6 shrink-0" />
+            <span class="min-w-0 break-words">{row.provider["name"] || row.id}</span>
+          </:title>
           <dl class="space-y-2 text-sm break-all">
             <div><dt class="text-on-surface-variant">API</dt><dd>{format_api_type(row.provider["api_type"])}</dd></div>
             <div><dt class="text-on-surface-variant">Connection kind</dt><dd>{row.provider["kind"] || "custom"}</dd></div>

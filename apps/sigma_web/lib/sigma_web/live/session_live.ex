@@ -2410,7 +2410,7 @@ defmodule Sigma.Web.SessionLive do
 
   # Only the explicit `:compaction_summary` role is a context compaction.
   defp message_author(:user), do: "You"
-  defp message_author(:assistant), do: "∑"
+  defp message_author(:assistant), do: "Sigma"
   defp message_author(:compaction_summary), do: "Context compaction"
   defp message_author(:tool_result), do: "Tool result"
   defp message_author(:system), do: "System"

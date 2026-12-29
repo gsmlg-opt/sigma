@@ -3,10 +3,15 @@
 ## Icons
 
 Use original [Duskmoon icons](https://duskmoon-dev.github.io/design/icons/) with
-canonical `ui:*` IDs. Use `<.dm_icon>` in HEEx. Chat and DataGrid controls reuse
+canonical `ui:*` IDs for controls and [`brand:*` IDs](https://duskmoon-dev.github.io/design/brands/)
+for product identities. Use `<.dm_icon>` in HEEx. Chat and DataGrid controls reuse
 the page's SVG definitions. Request missing artwork in
 [duskmoon-dev/design](https://github.com/duskmoon-dev/design/issues) and use a
 labeled Duskmoon alternative until the original ships.
+
+The app bar uses the `mono` variant of `brand:sigma` to inherit the theme color.
+Both favicons use its `small` variant on a white tile for contrast on dark tabs.
+Keep the SVG and ICO in sync when the mark changes.
 
 ## DataGrid actions
 

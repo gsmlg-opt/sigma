@@ -70,6 +70,11 @@ defmodule Sigma.Web.SettingsMemoryTest do
     {:ok, view, _} = live(ctx.conn, "/settings/memory")
     render_async(view)
 
+    assert has_element?(
+             view,
+             ~s(h2 svg[data-icon="brand:backplane-host-agent"][aria-hidden="true"])
+           )
+
     assert has_element?(view, "#memory-use-enabled[checked]")
     refute has_element?(view, "#memory-generate-enabled[checked]")
     assert has_element?(view, "#memory-status", "Off")

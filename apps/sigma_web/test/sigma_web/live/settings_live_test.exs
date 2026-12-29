@@ -129,6 +129,35 @@ defmodule Sigma.Web.SettingsLiveTest do
   end
 
   @tag :tmp_dir
+  test "provider cards identify Backplane by connection kind only", %{
+    conn: conn,
+    tmp_dir: tmp_dir
+  } do
+    with_agent_dir(tmp_dir, fn ->
+      for {name, kind} <- [{"Gateway", "backplane"}, {"Backplane alias", "custom"}] do
+        {:ok, _} =
+          Sigma.Session.ConfigManager.add_provider(%{
+            "name" => name,
+            "api_type" => "openai",
+            "kind" => kind
+          })
+      end
+
+      {:ok, view, _} = live(conn, "/settings/providers")
+      document = view |> render_async() |> Floki.parse_document!()
+      titles = Floki.find(document, "#providers-list .card-title")
+      assert length(titles) == 2
+
+      assert [marked] =
+               Enum.filter(titles, fn title ->
+                 Floki.find(title, ~s(svg[data-icon="brand:backplane"][aria-hidden="true"])) != []
+               end)
+
+      assert marked |> Floki.text() |> String.trim() == "Gateway"
+    end)
+  end
+
+  @tag :tmp_dir
   test "provider connections stay independent from models", %{conn: conn, tmp_dir: tmp_dir} do
     with_agent_dir(tmp_dir, fn ->
       {:ok, view, _} = live(conn, "/settings/providers")
