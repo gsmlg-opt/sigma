@@ -360,6 +360,178 @@ defmodule Sigma.Agent.BackplaneHostedProductionTest do
     end)
   end
 
+  test "a catalog hint alone cannot enable custom tools, and direct mode omits Code Mode",
+       %{tmp_dir: dir} do
+    for {mode, format, patch, expected} <- [
+          {"code_mode_only", nil, "freeform", ~w(exec_command write_stdin)},
+          {"direct", "text", "freeform", ~w(exec_command write_stdin apply_patch)},
+          {"direct", "text", "function", ~w(exec_command write_stdin)},
+          {"code_mode", "grammar", "freeform", ~w(exec_command write_stdin apply_patch exec wait)}
+        ] do
+      with_server(fn base_url, server ->
+        model =
+          Map.merge(@model, %{
+            "toolMode" => mode,
+            "applyPatchToolType" => patch,
+            "catalogCustomToolFormat" =>
+              format && OpenAIResponses.catalog_tool_format(format, base_url)
+          })
+
+        root = Path.join(dir, mode <> "-" <> patch)
+        File.mkdir_p!(root)
+
+        on_exit(fn ->
+          if pid = Runtime.lookup(root, :supervisor),
+            do: DynamicSupervisor.terminate_child(Sigma.Agent.DynamicSupervisor, pid)
+        end)
+
+        handle = session!(root, base_url, model: model)
+        assert {:accepted, _} = Sigma.Agent.prompt(handle.agent, "Show tools")
+        names = request!(server, 1) |> local_declarations() |> Enum.map(& &1["name"])
+
+        assert Enum.sort(
+                 Enum.filter(names, &(&1 in ~w(exec_command write_stdin apply_patch exec wait)))
+               ) == Enum.sort(expected)
+
+        finished!(handle.agent)
+      end)
+    end
+  end
+
+  test "managed children use the same Code Mode Only projection as the root",
+       %{tmp_dir: dir} do
+    spawn_call = %{
+      "type" => "function_call",
+      "name" => "spawn_agent",
+      "id" => "spawn",
+      "call_id" => "start-child",
+      "arguments" =>
+        Formata.JSON.encode!(%{
+          task_name: "worker",
+          message: "Check the tools",
+          fork_turns: "none"
+        }),
+      "status" => "completed"
+    }
+
+    with_server(
+      fn base_url, server ->
+        model =
+          Map.merge(@model, %{"toolMode" => "code_mode_only", "customToolFormat" => "grammar"})
+
+        handle = session!(dir, base_url, model: model)
+        assert {:accepted, _} = Sigma.Agent.prompt(handle.agent, "Delegate a check")
+        root = request!(server, 1)
+        # The child's first request may race the parent's spawn result.
+        {[child], [parent]} =
+          Enum.split_with([request!(server, 2), request!(server, 3)], fn req ->
+            not Enum.any?(req["tools"], &(&1["type"] == "web_search"))
+          end)
+
+        assert Formata.JSON.encode!(child["input"]) =~ "Check the tools"
+
+        assert Enum.any?(
+                 parent["input"],
+                 &(&1["type"] == "function_call_output" and &1["call_id"] == "start-child")
+               )
+
+        for request <- [root, child, parent] do
+          tools = Map.new(local_declarations(request), &{&1["name"], &1})
+          assert %{"format" => %{"type" => "grammar"}} = tools["exec"]
+          assert tools["exec"]["description"] =~ "tools.apply_patch(raw string)"
+          assert %{"type" => "function"} = tools["wait"]
+          refute Enum.any?(~w(apply_patch exec_command write_stdin), &Map.has_key?(tools, &1))
+        end
+
+        assert {:agent_end, _} = List.last(collect_turn())
+        assert Sigma.Agent.status(handle.agent).phase == :completed
+      end,
+      fn
+        1, _ -> [terminal([spawn_call], 1)]
+        index, _ -> response_frames(index)
+      end
+    )
+  end
+
+  @tag timeout: 60_000
+  test "Code Mode Only exposes exec and wait, runs nested patches and reopens without replay",
+       %{tmp_dir: dir} do
+    Sigma.Agent.TestCodeMode.assert_available!()
+    patch = "*** Begin Patch\n*** Add File: nested.txt\n+catalog patch\n*** End Patch\n"
+    code = "return await tools.apply_patch(#{Formata.JSON.encode!(patch)});"
+
+    model = Map.merge(@model, %{"toolMode" => "code_mode_only", "customToolFormat" => "text"})
+
+    with_server(
+      fn base_url, server ->
+        handle = session!(dir, base_url, model: model)
+        assert {:accepted, _} = Sigma.Agent.prompt(handle.agent, "Apply the patch")
+        request = request!(server, 1)
+        tools = Map.new(local_declarations(request), &{&1["name"], &1})
+        assert %{"type" => "custom", "format" => %{"type" => "text"}} = tools["exec"]
+        assert tools["exec"]["description"] =~ "tools.apply_patch(raw string)"
+        assert tools["exec"]["description"] =~ "tools.exec_command("
+        refute tools["exec"]["description"] =~ "history__list_windows"
+        assert %{"type" => "function"} = tools["wait"]
+        assert tools["list_windows"] && tools["read_file"] && tools["spawn_agent"]
+        refute Enum.any?(~w(apply_patch exec_command write_stdin), &Map.has_key?(tools, &1))
+        assert Enum.any?(request["tools"], &(&1["type"] == "web_search"))
+        result = request!(server, 2)["input"] |> List.last()
+        assert %{"type" => "custom_tool_call_output", "call_id" => "nested-patch"} = result
+        assert result["output"] =~ "applied"
+        assert {:agent_end, _} = List.last(collect_turn())
+        assert Sigma.Agent.status(handle.agent).phase == :completed
+        assert {:ok, _} = Writer.flush(handle.writer)
+        path = Path.join(dir, "nested.txt")
+        assert File.read!(path) == "catalog patch\n"
+        File.write!(path, "edited after patch\n")
+
+        assert :ok =
+                 DynamicSupervisor.terminate_child(
+                   Sigma.Agent.DynamicSupervisor,
+                   Runtime.lookup(dir, :supervisor)
+                 )
+
+        assert {:ok, snapshot} = Log.snapshot(transcript_path(dir))
+        assert Enum.count(snapshot.messages, &(Map.get(&1, :tool_name) == "exec")) == 1
+
+        reopened =
+          session!(dir, base_url,
+            model: model,
+            messages: snapshot.messages,
+            context_messages: snapshot.context_messages
+          )
+
+        refute_receive {:hosted_http, ^server, _, _, _}, 100
+        assert {:accepted, _} = Sigma.Agent.prompt(reopened.agent, "Read prior result")
+        assert Enum.count(request!(server, 3)["input"], &(&1 == result)) == 1
+        finished!(reopened.agent)
+        assert File.read!(path) == "edited after patch\n"
+      end,
+      fn
+        1, _ ->
+          [
+            terminal(
+              [
+                %{
+                  "type" => "custom_tool_call",
+                  "name" => "exec",
+                  "id" => "item1",
+                  "call_id" => "nested-patch",
+                  "input" => code,
+                  "status" => "completed"
+                }
+              ],
+              1
+            )
+          ]
+
+        index, _ ->
+          response_frames(index)
+      end
+    )
+  end
+
   test "real Runtime streams hosted observations and replays persisted native history after reopen",
        %{tmp_dir: dir} do
     with_server(fn base_url, server ->

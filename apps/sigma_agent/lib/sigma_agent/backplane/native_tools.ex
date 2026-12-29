@@ -18,17 +18,43 @@ defmodule Sigma.Agent.Backplane.NativeTools do
   @board_names ~w(collaboration::create_channel collaboration::get_channels collaboration::list_threads collaboration::search_posts collaboration::read_thread collaboration::read_post collaboration::subscribe collaboration::unsubscribe collaboration::post)
   @names ~w(exec_command write_stdin apply_patch update_plan view_image clock::curr_time clock::sleep exec wait request_user_input get_context_remaining new_context)
   @code_mode_names ~w(exec wait)
+  @local_coding_names ~w(exec_command write_stdin apply_patch)
+  @coding_names @local_coding_names ++ @code_mode_names
 
   def names, do: @names
 
-  def names(OpenAIResponses, model, options) do
-    case OpenAIResponses.custom_tool_format(model, options) do
-      :none -> @names -- ["apply_patch" | @code_mode_names]
-      _format -> @names
-    end
+  def names(provider, model, options) do
+    %{direct: direct, nested: nested} = coding_tools(provider, model, options)
+    Enum.filter(@names, &(&1 not in @coding_names or &1 in direct or &1 in nested))
   end
 
-  def names(_provider, _model, _options), do: @names
+  @doc "Effective coding tools before session-specific selection, shared with Settings."
+  def coding_tools(OpenAIResponses, model, options) do
+    {format, source} = OpenAIResponses.custom_tool_support(model, options)
+
+    # Runtime's patch contract takes raw patch text, never JSON function arguments.
+    patch? = format != :none and model["applyPatchToolType"] != "function"
+    local = if patch?, do: @local_coding_names, else: ~w(exec_command write_stdin)
+
+    {mode, direct, nested} =
+      cond do
+        format == :none or model["toolMode"] == "direct" -> {:direct, local, []}
+        model["toolMode"] == "code_mode_only" -> {:code_mode_only, @code_mode_names, local}
+        true -> {:code_mode, local ++ @code_mode_names, local}
+      end
+
+    %{format: format, source: source, mode: mode, direct: direct, nested: nested}
+  end
+
+  def coding_tools(_provider, _model, _options) do
+    %{
+      format: :native,
+      source: :provider,
+      mode: :code_mode,
+      direct: @coding_names,
+      nested: @local_coding_names
+    }
+  end
 
   def async_names, do: @async_names
   def resource_names, do: @mcp_names
@@ -66,13 +92,62 @@ defmodule Sigma.Agent.Backplane.NativeTools do
          {:ok, families} <- resource_family(selected, context, local_families(selected)),
          {:ok, families} <- extension_family(selected, context, families),
          {:ok, profile} <-
-           Codex.profile(:configured, context, %{authority | grants: selected},
-             families: families,
-             tools: selected
-           ),
+           build_profile(context, authority, families, selected, opts[:tool_mode]),
          {:ok, profile} <- TurnDiffDecorator.decorate(resource_context(profile, context), context) do
       ToolPostHooks.decorate(profile, hook_context)
     end
+  end
+
+  # Let Runtime project nested contracts and keep its direct-model-only tools
+  # (History and Notes) visible. Collaboration is composed separately by the host.
+  defp build_profile(context, authority, families, selected, mode) do
+    if mode == :code_mode_only and Enum.all?(@code_mode_names, &(&1 in selected)) do
+      targets = selected -- @code_mode_names
+
+      with {:ok, base} <- configured(context, authority, families -- [:code_mode], targets),
+           {:ok, profile} <-
+             Codex.profile(
+               :code_mode_only,
+               Map.put(context, :code_mode_contracts, base.accepted),
+               %{authority | grants: selected},
+               tools: selected
+             ) do
+        {:ok, profile |> Map.put(:hosted_tools, base.hosted_tools) |> describe_nested_tools()}
+      end
+    else
+      configured(context, authority, families, selected)
+    end
+  end
+
+  defp configured(context, authority, families, selected) do
+    Codex.profile(:configured, context, %{authority | grants: selected},
+      families: families,
+      tools: selected
+    )
+  end
+
+  defp describe_nested_tools(profile) do
+    signatures =
+      for %{exposure: :code_mode_only} = tool <- profile.accepted do
+        name = String.replace(tool.tool_name, "::", "__")
+
+        if tool.input_kind == :custom do
+          "tools.#{name}(raw string) — #{tool.description}"
+        else
+          "tools.#{name}(args) — #{tool.description}\nInput schema: #{Formata.JSON.encode!(tool.schema)}"
+        end
+      end
+
+    update_in(profile.registry.tools["exec"].description, fn description ->
+      Enum.join(
+        [
+          description,
+          "Use await with the following nested tools. Return the result or emit it with text()."
+          | signatures
+        ],
+        "\n"
+      )
+    end)
   end
 
   defp local_families(selected) do

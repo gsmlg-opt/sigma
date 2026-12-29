@@ -80,6 +80,99 @@ defmodule Sigma.Session.ModelsTest do
     assert saved["extra"]
   end
 
+  test "reviewed capabilities update the exact route and preserve local values" do
+    {:ok, _} =
+      Models.update("p", "known", %{
+        "name" => "My model",
+        "defaultContextLimit" => 512,
+        "customToolFormat" => "none"
+      })
+
+    {:ok, _} = Models.set_default("p", "known")
+    [_, row] = Models.list()
+
+    declaration = %{"format" => "text", "endpointSha256" => "endpoint"}
+
+    candidate = %{
+      "id" => "known",
+      "name" => "Catalog name",
+      "defaultContextLimit" => 2048,
+      "contextWindow" => 4096,
+      "customToolFormat" => "grammar",
+      "catalogCustomToolFormat" => declaration,
+      "toolMode" => "code_mode_only",
+      "vendor" => false
+    }
+
+    assert Models.capability_changes(row.metadata, candidate) == %{
+             "contextWindow" => 4096,
+             "catalogCustomToolFormat" => declaration,
+             "toolMode" => "code_mode_only"
+           }
+
+    assert {:error, :stale_model} =
+             Models.refresh_capabilities(row, %{candidate | "id" => "provider/known"})
+
+    assert [_, ^row] = Models.list()
+    assert {:ok, _} = Models.refresh_capabilities(row, candidate)
+    assert [%{model_id: "legacy"}, updated] = Models.list()
+    assert updated.name == "My model"
+    assert updated.default_context_limit == 512
+    assert updated.metadata["customToolFormat"] == "none"
+    assert updated.metadata["vendor"]
+    assert updated.metadata["catalogCustomToolFormat"] == declaration
+    assert updated.metadata["contextWindow"] == 4096
+    assert Models.capability_changes(updated.metadata, candidate) == %{}
+    assert ConfigManager.get_config()["default_model_id"] == "known"
+
+    assert {:ok, _} = Models.refresh_capabilities(updated, %{"id" => "known"})
+    assert {:ok, _} = Models.update("p", "known", %{"customToolFormat" => nil})
+    [_, reset] = Models.list()
+    refute Map.has_key?(reset.metadata, "catalogCustomToolFormat")
+    refute Map.has_key?(reset.metadata, "toolMode")
+    refute Map.has_key?(reset.metadata, "customToolFormat")
+    assert reset.metadata["contextWindow"] == 4096
+  end
+
+  test "a new list of reasoning levels retires its old default and withdrawn catalog hints" do
+    {:ok, _} =
+      Models.update("p", "known", %{
+        "reasoningEfforts" => ["high", "xhigh"],
+        "default_reasoning_level" => "xhigh",
+        "multiAgentReasoningEffort" => "xhigh",
+        "multiAgentVersion" => "v2",
+        "customToolFormat" => "text"
+      })
+
+    [_, row] = Models.list()
+    candidate = %{"id" => "known", "reasoningEfforts" => ["low", "high"]}
+
+    assert Models.capability_changes(row.metadata, candidate) == %{
+             "reasoningEfforts" => ["low", "high"],
+             "default_reasoning_level" => nil,
+             "multiAgentReasoningEffort" => nil,
+             "multiAgentVersion" => nil
+           }
+
+    assert {:ok, _} = Models.refresh_capabilities(row, candidate)
+    [_, updated] = Models.list()
+    assert updated.metadata["customToolFormat"] == "text"
+    refute Map.has_key?(updated.metadata, "multiAgentReasoningEffort")
+    refute Map.has_key?(updated.metadata, "default_reasoning_level")
+    assert Models.capability_changes(updated.metadata, candidate) == %{}
+  end
+
+  test "a stale capability preview never overwrites edits or re-adds a removed model" do
+    [_, row] = Models.list()
+    candidate = %{"id" => "known", "contextWindow" => 9999}
+    {:ok, _} = Models.update("p", "known", %{"contextWindow" => 3000})
+    assert {:error, :stale_model} = Models.refresh_capabilities(row, candidate)
+    assert [_, %{metadata: %{"contextWindow" => 3000}}] = Models.list()
+    {:ok, _} = Models.remove("p", "known")
+    assert {:error, :model_unavailable} = Models.refresh_capabilities(row, candidate)
+    assert [%{model_id: "legacy"}] = Models.list()
+  end
+
   test "a saved Chat Completions model is unavailable for sessions and can be removed" do
     path = Path.join(ConfigManager.agent_dir(), "models.json")
     config = path |> File.read!() |> Formata.JSON.decode!()

@@ -368,7 +368,10 @@ defmodule Sigma.Agent.Backplane.Engine do
 
     context = Map.put(context, :provider_hosted, hosted)
 
-    with {:ok, profile} <- NativeTools.profile(context, authority, hooks, tools: selected),
+    mode = NativeTools.coding_tools(state.provider, state.model, state.provider_options).mode
+
+    with {:ok, profile} <-
+           NativeTools.profile(context, authority, hooks, tools: selected, tool_mode: mode),
          do: {:ok, [profile]}
   end
 

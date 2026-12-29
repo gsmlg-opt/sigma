@@ -2,6 +2,7 @@ defmodule Sigma.Ai.ModelDiscovery do
   @moduledoc "Discovers model descriptors from a saved provider connection."
 
   alias Sigma.Ai.{ProviderAuth, ProviderEndpoint}
+  alias Sigma.Ai.Providers.OpenAIResponses
 
   @max_pages 20
   @openai_apis ["openai", "openai-responses"]
@@ -23,12 +24,22 @@ defmodule Sigma.Ai.ModelDiscovery do
       headers =
         if api == "anthropic", do: [{"anthropic-version", "2023-06-01"} | headers], else: headers
 
-      fetch(source, headers, opts, nil, MapSet.new(), [], @max_pages)
+      with {:ok, models} <- fetch(source, headers, opts, nil, MapSet.new(), [], @max_pages) do
+        base = ProviderEndpoint.invocation_base(config)
+        {:ok, Enum.map(models, &bind_transport(&1, api, base))}
+      end
     else
       false -> {:error, :unsupported}
       error -> error
     end
   end
+
+  defp bind_transport(%{"catalogCustomToolFormat" => format} = model, api, base)
+       when api in @openai_apis do
+    %{model | "catalogCustomToolFormat" => OpenAIResponses.catalog_tool_format(format, base)}
+  end
+
+  defp bind_transport(model, _, _), do: Map.delete(model, "catalogCustomToolFormat")
 
   defp models_url(config, api) do
     with {:ok, uri} <- ProviderEndpoint.parse(config) do
@@ -138,14 +149,7 @@ defmodule Sigma.Ai.ModelDiscovery do
           "name" => nonblank(model["display_name"]) || id
         }
 
-        {:ok,
-         descriptor
-         |> put_positive_integer("contextWindow", model["context_window"])
-         |> put_positive_integer("maxTokens", model["max_output_tokens"])
-         |> put_input(model["input_modalities"])
-         |> put_reasoning(model["supports_reasoning"])
-         |> put_reasoning_levels(model["supported_reasoning_levels"])
-         |> put_default_reasoning(model["default_reasoning_level"])}
+        {:ok, capabilities(descriptor, model)}
     end
   end
 
@@ -162,18 +166,42 @@ defmodule Sigma.Ai.ModelDiscovery do
           "name" => nonblank(model["name"]) || nonblank(model["display_name"]) || id
         }
 
-        window = model["contextWindow"] || model["context_window"]
-
-        descriptor =
-          if is_integer(window) and window > 0,
-            do: Map.put(descriptor, "contextWindow", window),
-            else: descriptor
-
-        [descriptor]
+        [capabilities(descriptor, model)]
     end
   end
 
   defp descriptor(_), do: []
+
+  # The catalog describes how a model uses tools. Only an explicit transport
+  # declaration tells us whether this endpoint accepts custom Responses tools.
+  # Store it separately so a saved customToolFormat always remains an override.
+  defp capabilities(descriptor, model) do
+    descriptor
+    |> put_positive_integer("contextWindow", model["contextWindow"] || model["context_window"])
+    |> put_positive_integer("maxTokens", model["max_output_tokens"])
+    |> put_input(model["input_modalities"])
+    |> put_reasoning(model["supports_reasoning"])
+    |> put_reasoning_levels(model["supported_reasoning_levels"])
+    |> put_default_reasoning(model["default_reasoning_level"])
+    |> put_choice("toolMode", model["tool_mode"], ~w(direct code_mode code_mode_only))
+    |> put_choice("applyPatchToolType", model["apply_patch_tool_type"], ~w(freeform function))
+    |> put_choice("multiAgentVersion", model["multi_agent_version"], ~w(v1 v2 v3))
+    |> put_choice(
+      "catalogCustomToolFormat",
+      model["custom_tool_format"] || model["customToolFormat"],
+      ~w(none text grammar)
+    )
+    |> put_multi_agent_effort(nonblank(model["multi_agent_reasoning_effort"]))
+  end
+
+  defp put_choice(descriptor, key, value, choices) do
+    if value in choices, do: Map.put(descriptor, key, value), else: descriptor
+  end
+
+  defp put_multi_agent_effort(descriptor, nil), do: descriptor
+
+  defp put_multi_agent_effort(descriptor, effort),
+    do: Map.put(descriptor, "multiAgentReasoningEffort", effort)
 
   defp put_positive_integer(descriptor, key, value) when is_integer(value) and value > 0,
     do: Map.put(descriptor, key, value)

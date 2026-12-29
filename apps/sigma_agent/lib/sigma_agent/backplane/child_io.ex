@@ -1110,7 +1110,13 @@ defmodule Sigma.Agent.Backplane.ChildIO do
                    :hook_specs,
                    Map.get(state.config, :hook_specs, [])
                  ),
-                 tools: selected
+                 tools: selected,
+                 tool_mode:
+                   NativeTools.coding_tools(
+                     state.config.provider,
+                     state.config.model,
+                     Map.get(state.config, :provider_options, [])
+                   ).mode
                ),
              authority <-
                Map.put(

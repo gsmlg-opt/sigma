@@ -40,14 +40,38 @@ defmodule Sigma.Ai.Providers.OpenAIResponses do
   end
 
   @doc "Resolves custom tool support for a configured Responses model and endpoint."
-  def custom_tool_format(model, options) do
-    case model[:custom_tool_format] || model["customToolFormat"] do
-      format when format in [:text, "text"] -> :text
-      format when format in [:grammar, "grammar"] -> :grammar
-      nil -> default_custom_tool_format(base_url(options))
-      _ -> :none
+  def custom_tool_format(model, options), do: elem(custom_tool_support(model, options), 0)
+
+  @doc "Keep a discovered format tied to the Responses endpoint that advertised it."
+  def catalog_tool_format(format, url) do
+    endpoint =
+      :crypto.hash(:sha256, String.trim_trailing(url, "/")) |> Base.encode16(case: :lower)
+
+    %{"format" => format, "endpointSha256" => endpoint}
+  end
+
+  @doc "Returns the effective custom tool format and its source for requests and Settings."
+  def custom_tool_support(model, options) do
+    override = model[:custom_tool_format] || model["customToolFormat"]
+    url = base_url(options)
+
+    case model["catalogCustomToolFormat"] do
+      _ when not is_nil(override) ->
+        {normalize_format(override), :override}
+
+      %{"format" => format} = declaration ->
+        if declaration == catalog_tool_format(format, url),
+          do: {normalize_format(format), :catalog},
+          else: default_custom_tool_format(url)
+
+      _ ->
+        default_custom_tool_format(url)
     end
   end
+
+  defp normalize_format(value) when value in [:text, "text"], do: :text
+  defp normalize_format(value) when value in [:grammar, "grammar"], do: :grammar
+  defp normalize_format(_), do: :none
 
   defp default_custom_tool_format(url) do
     case URI.parse(url) do
@@ -61,10 +85,10 @@ defmodule Sigma.Ai.Providers.OpenAIResponses do
         fragment: nil
       }
       when path in ["/v1", "/v1/"] ->
-        :grammar
+        {:grammar, :openai}
 
       _ ->
-        :none
+        {:none, :fallback}
     end
   end
 

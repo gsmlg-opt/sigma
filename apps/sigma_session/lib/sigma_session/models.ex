@@ -2,6 +2,14 @@ defmodule Sigma.Session.Models do
   @moduledoc "Explicit configured model collection, identified by provider/model pair."
   alias Sigma.Session.ConfigManager
 
+  # Names, budgets, customToolFormat overrides and vendor-specific settings are
+  # local. Discovery can only update these normalized catalog fields.
+  @catalog_hints ~w(toolMode applyPatchToolType multiAgentVersion multiAgentReasoningEffort
+                    catalogCustomToolFormat)
+  @catalog_fields ~w(contextWindow maxTokens input reasoning reasoningEfforts default_reasoning_level) ++
+                    @catalog_hints
+  @removable_fields ~w(customToolFormat default_reasoning_level) ++ @catalog_hints
+
   def list(config \\ ConfigManager.get_config()) do
     config
     |> Map.get("providers", %{})
@@ -71,7 +79,7 @@ defmodule Sigma.Session.Models do
       with {:ok, provider} <- provider(provider_id),
            {:ok, model} <- fetch_model(provider, model_id),
            {:ok, [updated]} <-
-             normalize_descriptors([Map.merge(descriptor(model), stringify(updates))]) do
+             normalize_descriptors([merge_updates(model, updates)]) do
         if updated["id"] == model_id do
           models =
             Enum.map(provider["models"], fn model ->
@@ -83,6 +91,59 @@ defmodule Sigma.Session.Models do
           {:error, :invalid_model_id}
         end
       end
+    end)
+  end
+
+  @doc "Preview only the capability changes for this exact route, without changing membership."
+  def capability_changes(%{"id" => id} = current, %{"id" => id} = candidate) do
+    # Sparse listings can omit limits. Tool hints belong to the latest catalog,
+    # and a replaced list of reasoning levels can invalidate a previous default.
+    levels = candidate["reasoningEfforts"]
+
+    candidate =
+      if is_list(levels) and current["default_reasoning_level"] not in levels,
+        do: Map.put_new(candidate, "default_reasoning_level", nil),
+        else: candidate
+
+    for key <- @catalog_fields,
+        key in @catalog_hints or Map.has_key?(candidate, key),
+        current[key] != candidate[key],
+        into: %{},
+        do: {key, candidate[key]}
+  end
+
+  @doc "Apply a reviewed catalog update only while the saved model still matches its preview."
+  def refresh_capabilities(
+        %{provider_id: pid, model_id: id, metadata: expected},
+        %{"id" => id} = candidate
+      ) do
+    ConfigManager.transaction(fn ->
+      with {:ok, provider} <- provider(pid),
+           true <- available_provider?(provider),
+           {:ok, current} <- fetch_model(provider, id),
+           true <- descriptor(current) == expected do
+        case capability_changes(expected, candidate) do
+          changes when map_size(changes) == 0 -> {:ok, ConfigManager.get_config()}
+          changes -> update(pid, id, changes)
+        end
+      else
+        false -> {:error, :stale_model}
+        {:error, _} = error -> error
+      end
+    end)
+  end
+
+  def refresh_capabilities(_, _), do: {:error, :stale_model}
+
+  defp merge_updates(model, updates) do
+    model = descriptor(model)
+
+    Enum.reduce(stringify(updates), model, fn
+      {key, nil}, acc when key in @removable_fields ->
+        Map.delete(acc, key)
+
+      {key, value}, acc ->
+        Map.put(acc, key, value)
     end)
   end
 

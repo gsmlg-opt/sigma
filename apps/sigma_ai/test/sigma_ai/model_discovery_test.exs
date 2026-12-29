@@ -2,9 +2,88 @@ defmodule Sigma.Ai.ModelDiscoveryTest do
   use ExUnit.Case, async: true
 
   alias Sigma.Ai.{ModelDiscovery, ProviderEndpoint}
+  alias Sigma.Ai.Providers.OpenAIResponses
 
   # Hermetic Sigma.Ai.HTTP transport: receives the normalized request.
   defp request_options(adapter), do: [transport: adapter]
+
+  test "catalog and named routes import tool declarations separately from custom transport" do
+    metadata = %{
+      "tool_mode" => "code_mode_only",
+      "apply_patch_tool_type" => "freeform",
+      "multi_agent_reasoning_effort" => "xhigh",
+      "multi_agent_version" => "v2",
+      "base_instructions" => "not a model capability",
+      "model_messages" => %{"instructions" => "do not store"}
+    }
+
+    for {base, key, identity} <- [
+          {"https://models.example/v1", "models", "slug"},
+          {"https://models.example/endpoints/one/v1", "data", "id"}
+        ] do
+      config = Map.merge(openai_config(), %{"base_url" => base, "kind" => "backplane"})
+
+      models = [
+        Map.put(metadata, identity, "org/model"),
+        %{identity => "text", "customToolFormat" => "text"},
+        %{identity => "grammar", "custom_tool_format" => "grammar"},
+        %{identity => "disabled", "custom_tool_format" => "none"},
+        %{
+          identity => "unknown",
+          "tool_mode" => "surprise",
+          "apply_patch_tool_type" => %{},
+          "custom_tool_format" => "automatic",
+          "multi_agent_reasoning_effort" => 1,
+          "multi_agent_version" => []
+        }
+      ]
+
+      adapter = fn _ -> {:ok, %{status: 200, body: %{key => models}}} end
+
+      assert {:ok, [model, text, grammar, disabled, ignored]} =
+               ModelDiscovery.discover(config, request_options(adapter))
+
+      assert model == %{
+               "id" => "org/model",
+               "name" => "org/model",
+               "toolMode" => "code_mode_only",
+               "applyPatchToolType" => "freeform",
+               "multiAgentReasoningEffort" => "xhigh",
+               "multiAgentVersion" => "v2"
+             }
+
+      assert OpenAIResponses.custom_tool_support(text, base_url: base) == {:text, :catalog}
+      assert OpenAIResponses.custom_tool_support(grammar, base_url: base) == {:grammar, :catalog}
+      assert OpenAIResponses.custom_tool_support(disabled, base_url: base) == {:none, :catalog}
+
+      assert OpenAIResponses.custom_tool_support(text, base_url: base <> "/other") ==
+               {:none, :fallback}
+
+      assert ignored == %{"id" => "unknown", "name" => "unknown"}
+    end
+  end
+
+  test "a model override wins over the catalog and endpoint default without inferring grammar" do
+    model = %{"toolMode" => "code_mode_only", "applyPatchToolType" => "freeform"}
+    proxy = [base_url: "https://models.example/v1"]
+    official = [base_url: "https://api.openai.com/v1"]
+    assert OpenAIResponses.custom_tool_format(model, proxy) == :none
+    assert OpenAIResponses.custom_tool_format(model, official) == :grammar
+
+    transport = fn _ ->
+      {:ok, %{status: 200, body: %{"data" => [%{"id" => "one", "custom_tool_format" => "text"}]}}}
+    end
+
+    config = Map.put(openai_config(), "base_url", official[:base_url])
+    assert {:ok, [declared]} = ModelDiscovery.discover(config, request_options(transport))
+    assert OpenAIResponses.custom_tool_format(declared, proxy) == :none
+    assert OpenAIResponses.custom_tool_format(declared, official) == :text
+
+    for {format, expected} <- [{"none", :none}, {"text", :text}, {"grammar", :grammar}] do
+      overridden = Map.put(declared, "customToolFormat", format)
+      assert OpenAIResponses.custom_tool_format(overridden, official) == expected
+    end
+  end
 
   defp header(request, name),
     do: for({key, value} <- request.headers, String.downcase(key) == name, do: value)

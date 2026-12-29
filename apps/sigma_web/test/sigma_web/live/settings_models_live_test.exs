@@ -211,6 +211,235 @@ defmodule Sigma.Web.SettingsModelsLiveTest do
     assert has_element?(view, "#models-add-selected[disabled]", "Add selected (0)")
   end
 
+  test "refresh previews exact catalog changes and retains local overrides until explicitly reset",
+       %{conn: conn, provider_id: pid, tmp_dir: dir} do
+    {:ok, _} = ConfigManager.update_provider(pid, %{"kind" => "backplane"})
+
+    {:ok, _} =
+      Models.add(pid, [
+        %{
+          "id" => "org/model",
+          "name" => "My model",
+          "defaultContextLimit" => 8192,
+          "contextWindow" => 16_384,
+          "customToolFormat" => "none",
+          "local" => true
+        }
+      ])
+
+    {:ok, _} = Models.set_default(pid, "org/model")
+    [original] = Models.list()
+
+    catalog([
+      %{
+        "slug" => "org/model",
+        "display_name" => "Catalog name",
+        "context_window" => 64_000,
+        "supported_reasoning_levels" => [%{"effort" => "high"}, %{"effort" => "xhigh"}],
+        "multi_agent_reasoning_effort" => "xhigh",
+        "multi_agent_version" => "v2",
+        "tool_mode" => "code_mode_only",
+        "custom_tool_format" => "text",
+        "apply_patch_tool_type" => "freeform"
+      }
+    ])
+
+    {:ok, view, _} = live(conn, "/settings/models")
+    assert has_element?(view, "#configured-models [data-coding-tools]", "JSON functions only")
+    refute has_element?(view, "#configured-models code", "apply_patch")
+    view |> element("[phx-click='refresh_model']") |> render_click()
+    render_async(view)
+    assert has_element?(view, "#model-capability-changes", "16384")
+    assert has_element?(view, "#model-capability-changes", "64000")
+    assert has_element?(view, "#model-capability-changes", "code_mode_only")
+    assert has_element?(view, "#model-capabilities-modal [data-coding-tools]", "Local override")
+    assert [^original] = Models.list()
+    view |> element("#model-cancel-refresh") |> render_click()
+    assert [^original] = Models.list()
+
+    view |> form("#models-provider-filter", %{"provider_id" => pid}) |> render_change()
+    view |> element("#models-discover") |> render_click()
+    render_async(view)
+    assert has_element?(view, "#models-add-selected[disabled]", "Add selected (0)")
+    view |> element("[phx-click='review_candidate']") |> render_click()
+    view |> element("#model-apply-refresh") |> render_click()
+    refute has_element?(view, "#model-capabilities-modal")
+
+    assert [%{model_id: "org/model", name: "My model", default_context_limit: 8192} = updated] =
+             Models.list()
+
+    assert updated.metadata["contextWindow"] == 64_000
+    assert updated.metadata["customToolFormat"] == "none"
+    assert updated.metadata["local"]
+    assert ConfigManager.get_config()["default_model_id"] == "org/model"
+    assert has_element?(view, "#configured-models", "high / xhigh")
+    refute has_element?(view, "#configured-models code", "apply_patch")
+
+    change_format(view, "")
+    assert has_element?(view, "#configured-models [data-coding-tools]", "Text")
+    assert has_element?(view, "#configured-models [data-coding-tools]", "Via exec")
+    assert has_element?(view, "#configured-models code", "apply_patch")
+    assert has_element?(view, "#configured-models code", "wait")
+    assert has_element?(view, "#configured-models", "Multi-agent (catalog) · v2 / xhigh effort")
+    assert has_element?(view, "#configured-models", "Catalog · code_mode_only / freeform patch")
+    snapshot = %{provider_id: pid, model_id: "org/model", cwd: dir, mcp_server_ids: []}
+    opts = ProtocolSessionOptions.resolve(snapshot, dir, dir, "updated", %{})
+    assert opts[:model]["toolMode"] == "code_mode_only"
+    assert opts[:provider].custom_tool_format(opts[:model], opts[:options]) == :text
+
+    change_format(view, "grammar")
+    assert has_element?(view, "#configured-models [data-coding-tools]", "Grammar")
+    assert has_element?(view, "#configured-models [data-coding-tools]", "Local override")
+    assert [final] = Models.list()
+    assert final.metadata["customToolFormat"] == "grammar"
+    assert final.metadata["catalogCustomToolFormat"]["format"] == "text"
+    assert final.default_context_limit == 8192
+    view |> element("[phx-click='refresh_model']") |> render_click()
+    assert render_async(view) =~ "up to date"
+  end
+
+  test "checking one model preserves a pending import and scopes the format to its endpoint",
+       %{conn: conn, provider_id: pid} do
+    {:ok, _} = ConfigManager.update_provider(pid, %{"kind" => "backplane"})
+    {:ok, _} = Models.add(pid, [%{"id" => "known"}])
+
+    catalog([
+      %{"slug" => "known", "custom_tool_format" => "grammar"},
+      %{"slug" => "selected"},
+      %{"slug" => "skipped"}
+    ])
+
+    {:ok, view, _} = live(conn, "/settings/models")
+    view |> form("#models-provider-filter", %{"provider_id" => pid}) |> render_change()
+    view |> element("#models-discover") |> render_click()
+    render_async(view)
+    view |> element("#candidate-skipped") |> render_click()
+    view |> element("[phx-click='refresh_model']") |> render_click()
+    render_async(view)
+    view |> element("#model-apply-refresh") |> render_click()
+    assert has_element?(view, "#configured-models [data-coding-tools]", "Grammar")
+    assert has_element?(view, "#models-add-selected", "Add selected (1)")
+    view |> element("#models-add-selected") |> render_click()
+    assert Enum.map(Models.list(), & &1.model_id) == ["known", "selected"]
+
+    {:ok, _} = ConfigManager.update_provider(pid, %{"base_url" => "https://other.test/v1"})
+    {:ok, refreshed, _} = live(conn, "/settings/models")
+    refute has_element?(refreshed, "#configured-models code", "apply_patch")
+
+    assert has_element?(
+             refreshed,
+             "#configured-models [data-coding-tools]",
+             "JSON functions only"
+           )
+
+    refreshed |> element("[phx-click='refresh_model'][phx-value-model='known']") |> render_click()
+    render_async(refreshed)
+    assert has_element?(refreshed, "#model-capability-changes", "grammar (previous endpoint)")
+    refreshed |> element("#model-apply-refresh") |> render_click()
+    assert has_element?(refreshed, "#configured-models [data-coding-tools]", "Grammar")
+  end
+
+  test "refresh never infers a provider-qualified route from a saved short ID",
+       %{conn: conn, provider_id: pid} do
+    {:ok, _} = ConfigManager.update_provider(pid, %{"kind" => "backplane"})
+    {:ok, _} = Models.add(pid, [%{"id" => "short"}])
+    catalog([%{"slug" => "provider/short", "tool_mode" => "code_mode_only"}])
+    {:ok, view, _} = live(conn, "/settings/models")
+    view |> element("[phx-click='refresh_model']") |> render_click()
+    assert render_async(view) =~ "No exact catalog match"
+    refute has_element?(view, "#model-apply-refresh")
+    assert [%{model_id: "short", metadata: metadata}] = Models.list()
+    refute metadata["toolMode"]
+    change_format(view, "text")
+    assert has_element?(view, "#configured-models code", "apply_patch")
+    assert [%{model_id: "short", metadata: %{"customToolFormat" => "text"}}] = Models.list()
+  end
+
+  test "a named Backplane endpoint refreshes only its own copy of a shared model ID",
+       %{conn: conn, provider_id: first, tmp_dir: dir} do
+    {:ok, _} = Models.add(first, [%{"id" => "shared"}])
+    [original] = Models.list()
+    base = "https://example.test/endpoints/second"
+
+    {:ok, config} =
+      ConfigManager.add_provider(%{
+        "name" => "Second",
+        "api_type" => "openai",
+        "kind" => "backplane",
+        "base_url" => base
+      })
+
+    [second] = Map.keys(config["providers"]) -- [first]
+    {:ok, _} = Models.add(second, [%{"id" => "shared", "name" => "Retain this name"}])
+
+    owner = self()
+
+    Application.put_env(:sigma_web, :model_discovery_options,
+      transport: fn request ->
+        send(owner, {:named_url, request.url})
+        model = %{"id" => "shared", "tool_mode" => "direct", "customToolFormat" => "text"}
+        {:ok, %{status: 200, body: %{"data" => [model]}}}
+      end
+    )
+
+    {:ok, view, _} = live(conn, "/settings/models")
+
+    view
+    |> element("[phx-click='refresh_model'][phx-value-provider='#{second}']")
+    |> render_click()
+
+    render_async(view)
+    assert_received {:named_url, "https://example.test/endpoints/second/v1/models"}
+    assert has_element?(view, "#model-capabilities-modal code", "apply_patch")
+    refute has_element?(view, "#model-capabilities-modal code", "wait")
+    view |> element("#model-apply-refresh") |> render_click()
+    assert original in Models.list()
+    assert Enum.find(Models.list(), &(&1.provider_id == second)).name == "Retain this name"
+    snapshot = %{provider_id: second, model_id: "shared", cwd: dir, mcp_server_ids: []}
+    opts = ProtocolSessionOptions.resolve(snapshot, dir, dir, "named", %{})
+    assert opts[:options][:base_url] == base <> "/v1"
+    assert opts[:provider].custom_tool_support(opts[:model], opts[:options]) == {:text, :catalog}
+    assert opts[:model]["toolMode"] == "direct"
+  end
+
+  test "an outdated connection or model invalidates an open capabilities preview",
+       %{conn: conn, provider_id: pid} do
+    {:ok, _} = ConfigManager.update_provider(pid, %{"kind" => "backplane"})
+    {:ok, _} = Models.add(pid, [%{"id" => "known"}])
+    catalog([%{"slug" => "known", "tool_mode" => "direct", "custom_tool_format" => "text"}])
+    {:ok, view, _} = live(conn, "/settings/models")
+
+    for change <- [
+          fn -> ConfigManager.update_provider(pid, %{"base_url" => "https://other.test/v1"}) end,
+          fn -> Models.update(pid, "known", %{"name" => "Changed in another tab"}) end
+        ] do
+      view |> element("[phx-click='refresh_model']") |> render_click()
+      render_async(view)
+      assert {:ok, _} = change.()
+      view |> element("#model-apply-refresh") |> render_click()
+      assert render(view) =~ "connection changed"
+      assert [%{metadata: metadata}] = Models.list()
+      refute metadata["catalogCustomToolFormat"]
+      refute metadata["toolMode"]
+    end
+
+    assert [%{name: "Changed in another tab"}] = Models.list()
+  end
+
+  defp catalog(models) do
+    Application.put_env(:sigma_web, :model_discovery_options,
+      transport: fn _ -> {:ok, %{status: 200, body: %{"models" => models}}} end
+    )
+  end
+
+  defp change_format(view, value) do
+    view |> element("[phx-click='edit_model']") |> render_click()
+
+    view
+    |> form("#model-edit-form", %{"model" => %{"customToolFormat" => value}})
+    |> render_submit()
+  end
+
   test "new sessions use the same Backplane API prefix as the imported catalog", %{
     conn: conn,
     provider_id: pid,
